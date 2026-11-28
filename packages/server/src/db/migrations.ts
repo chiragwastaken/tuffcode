@@ -495,6 +495,24 @@ CREATE TABLE remote_state (
 );
 `;
 
+const TURN_USAGE_SQL = `
+CREATE TABLE turn_usage (
+  turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  provider_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL,
+  cost_source TEXT NOT NULL CHECK (cost_source IN ('reported','estimated','unknown')),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_turn_usage_thread ON turn_usage(thread_id, created_at);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -585,5 +603,11 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 18,
     name: 'remote-access',
     sql: REMOTE_ACCESS_SQL,
+  },
+  // Version 19 is reserved for turn linkage (#147); this slice is 20.
+  {
+    version: 20,
+    name: 'turn-usage',
+    sql: TURN_USAGE_SQL,
   },
 ];

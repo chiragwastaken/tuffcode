@@ -375,6 +375,56 @@ describe('thread runner', () => {
     expect(messages[1]?.content).toBe('hello world');
   });
 
+  it('replaces cumulative usage frames with one row of the last values', async () => {
+    const f = setup();
+    const ended = waitForTurnEnd(f.bus);
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+
+    const first = {
+      type: 'usage',
+      turnId,
+      inputTokens: 100,
+      cachedInputTokens: 40,
+      cacheWriteInputTokens: 5,
+      outputTokens: 20,
+      reasoningOutputTokens: 8,
+      costUsd: 0.01,
+    } as unknown as AdapterEvent;
+    const second = {
+      type: 'usage',
+      turnId,
+      inputTokens: 150,
+      cachedInputTokens: 60,
+      cacheWriteInputTokens: 7,
+      outputTokens: 30,
+      reasoningOutputTokens: 12,
+      costUsd: 0.02,
+    } as unknown as AdapterEvent;
+
+    f.adapter.push({ type: 'turn.started', turnId }, first, second, {
+      type: 'turn.finished',
+      turnId,
+      reason: 'complete',
+    });
+    await ended;
+
+    const rows = f.ctx.repos.turnUsage.listByThread('thr_a');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      turnId,
+      threadId: 'thr_a',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      inputTokens: 150,
+      cachedInputTokens: 60,
+      cacheWriteInputTokens: 7,
+      outputTokens: 30,
+      reasoningOutputTokens: 12,
+      costUsd: 0.02,
+      costSource: 'reported',
+    });
+  });
+
   it('stamps a review comment delivered only when the turn completes', async () => {
     const f = setup();
     f.ctx.repos.comments.create({

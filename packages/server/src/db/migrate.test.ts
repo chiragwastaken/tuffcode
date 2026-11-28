@@ -23,7 +23,7 @@ describe('db migrations', () => {
       const versions = db.prepare('SELECT version FROM schema_migrations').all();
       expect(versions).toHaveLength(expected.length);
       expect(versions.map((row) => row['version'])).toEqual(expected);
-      expect(expected.at(-1)).toBe(18);
+      expect(expected.at(-1)).toBe(20);
 
       expect(db.prepare('PRAGMA journal_mode').get()?.['journal_mode']).toBe('wal');
       expect(db.prepare('PRAGMA foreign_keys').get()?.['foreign_keys']).toBe(1);
@@ -56,6 +56,7 @@ describe('db migrations', () => {
         'subagents',
         'subagent_reports',
         'mcp_servers',
+        'turn_usage',
       ]) {
         expect(tables).toContain(table);
       }
@@ -264,7 +265,7 @@ describe('db migrations', () => {
         now,
       );
 
-      expect(migrate(db)).toEqual([12, 13, 14, 15, 16, 17, 18]);
+      expect(migrate(db)).toEqual([12, 13, 14, 15, 16, 17, 18, 20]);
       // A second start must be a no-op, not a re-run that fails on an existing column.
       expect(migrate(db)).toEqual([]);
 

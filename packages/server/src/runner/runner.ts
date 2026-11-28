@@ -35,6 +35,19 @@ import {
 } from './turn-options.js';
 import type { Secrets } from '../secrets/bridge.js';
 
+/**
+ * Cache and reasoning counts carried by usage events once #89 lands. They stay optional
+ * here so this slice works on a base without that change.
+ */
+interface UsageDetails {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
+  reasoningOutputTokens?: number;
+  costUsd?: number;
+}
+
 export interface RunnerDeps {
   repos: Repos;
   bus: EventBus;
@@ -328,10 +341,36 @@ export function createRunner(deps: RunnerDeps): Runner {
     return next;
   }
 
+  /**
+   * Issue #89 adds these fields to the usage event. They are read defensively until
+   * that slice lands in the base; the adapter payload already carries them at runtime.
+   */
+  function persistUsage(threadId: string, event: AdapterEvent, createdAt: string): void {
+    if (event.type !== 'usage') return;
+    const thread = repos.threads.get(threadId);
+    if (thread === undefined) return;
+    const usage = event as AdapterEvent & UsageDetails;
+    repos.turnUsage.upsert({
+      turnId: event.turnId,
+      threadId,
+      providerId: thread.providerId,
+      modelId: thread.modelId,
+      inputTokens: usage.inputTokens ?? 0,
+      cachedInputTokens: usage.cachedInputTokens ?? 0,
+      cacheWriteInputTokens: usage.cacheWriteInputTokens ?? 0,
+      outputTokens: usage.outputTokens ?? 0,
+      reasoningOutputTokens: usage.reasoningOutputTokens ?? 0,
+      costUsd: usage.costUsd ?? null,
+      costSource: usage.costUsd === undefined ? 'unknown' : 'reported',
+      createdAt,
+    });
+  }
+
   function appendEvent(threadId: string, event: AdapterEvent): number {
     // One timestamp per event, so the persisted row and the live frame agree.
     const createdAt = nowIso();
     const seq = repos.events.append(threadId, event.type, event, createdAt);
+    persistUsage(threadId, event, createdAt);
     bus.emit({
       kind: 'event',
       type: 'thread.event',
