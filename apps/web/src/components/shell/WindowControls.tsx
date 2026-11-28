@@ -10,35 +10,23 @@ export type WindowControlsBridge = Required<
 >;
 
 export interface WindowControlsProps {
-  /** Renderer platform, for example `navigator.platform`; omit to read it. */
-  platform?: string;
   /** Native overlay visibility; omit to read `navigator.windowControlsOverlay`. */
   overlayVisible?: boolean;
   /** Desktop bridge; omit to read `window.tuffcode`, pass null to force hidden. */
   bridge?: WindowControlsBridge | null;
 }
 
-/** Linux and Windows both spell their platform differently in `navigator.platform`. */
-export function platformKind(platform: string | undefined): 'linux' | 'win32' | 'other' {
-  const value = platform?.toLowerCase() ?? '';
-  if (value.includes('linux')) return 'linux';
-  if (value.includes('win')) return 'win32';
-  return 'other';
-}
-
 /**
- * Linux always draws its own caption buttons: Electron reports
- * `windowControlsOverlay.visible` as true there even when it draws nothing (measured on
- * the `:1` session). Elsewhere the buttons exist only when no native overlay is present.
- * A missing desktop bridge still hides them, which keeps browser tabs clean.
+ * The caption buttons exist only for windows without a native overlay. A visible
+ * overlay means the platform draws its own buttons: on the `:1` session Linux reports
+ * visible true and Electron reserves 113 px for live native controls. A browser tab
+ * has no bridge, so it stays hidden there too.
  */
 export function canShowWindowControls(
-  platform: string | undefined,
   overlayVisible: boolean | undefined,
   bridge: WindowControlsBridge | null,
 ): bridge is WindowControlsBridge {
-  if (bridge === null) return false;
-  return platformKind(platform) === 'linux' || overlayVisible !== true;
+  return overlayVisible !== true && bridge !== null;
 }
 
 /** Routes one caption button to its bridge method. */
@@ -122,15 +110,13 @@ function WindowControlButtons({ bridge }: { bridge: WindowControlsBridge }) {
   );
 }
 
-export function WindowControls({ platform, overlayVisible, bridge }: WindowControlsProps) {
+export function WindowControls({ overlayVisible, bridge }: WindowControlsProps) {
   const resolvedBridge =
     bridge === undefined
       ? controlsBridge(typeof window === 'undefined' ? undefined : window.tuffcode)
       : bridge;
-  const resolvedPlatform =
-    platform ?? (typeof navigator === 'undefined' ? undefined : navigator.platform);
   const resolvedOverlay =
     overlayVisible === undefined ? nativeOverlayVisible() : overlayVisible;
-  if (!canShowWindowControls(resolvedPlatform, resolvedOverlay, resolvedBridge)) return null;
+  if (!canShowWindowControls(resolvedOverlay, resolvedBridge)) return null;
   return <WindowControlButtons bridge={resolvedBridge} />;
 }
