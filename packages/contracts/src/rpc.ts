@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { DiagnosticsSummarySchema } from './events.js';
 import {
   ApprovalChoiceSchema,
   AttachmentSchema,
@@ -835,6 +836,10 @@ export const methods = {
   'diagnostics.export': {
     params: EmptyObjectSchema,
     result: z.object({ path: z.string() }),
+  },
+  'diagnostics.get': {
+    params: threadIdParam,
+    result: DiagnosticsSummarySchema,
   },
 } satisfies Record<string, RpcMethodDefinition>;
 

@@ -1,6 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { DiagnosticsFileSummary } from '@tuffcode/contracts';
 import { logsDir } from '@tuffcode/shared';
+import { z } from 'zod';
 import { MIGRATIONS } from './db/index.js';
 import type { Repos } from './db/repos/index.js';
 import type { RpcHandler, RpcHandlers } from './rpc.js';
@@ -31,6 +33,8 @@ export interface DiagnosticsInput {
   runner: Pick<Runner, 'listActive'>;
   warnings?: () => readonly string[];
   secretBridgeAvailable: boolean;
+  /** Per-file counts for `diagnostics.get`; absent means the language servers are off. */
+  diagnostics?: (threadId: string) => { files: DiagnosticsFileSummary[] };
 }
 
 function threadCounts(repos: Repos): { total: number; byStatus: Record<string, number> } {
@@ -84,9 +88,15 @@ export function exportDiagnostics(input: DiagnosticsInput): { path: string } {
   return { path: file };
 }
 
-/** RPC handler map for `diagnostics.export`. */
+const DiagnosticsGetParams = z.object({ threadId: z.string() });
+
+/** RPC handler map for `diagnostics.export` and the read-only `diagnostics.get`. */
 export function createDiagnosticsHandlers(input: DiagnosticsInput): RpcHandlers {
   const handlers = new Map<string, RpcHandler>();
   handlers.set('diagnostics.export', () => exportDiagnostics(input));
+  handlers.set('diagnostics.get', (params) => {
+    const { threadId } = DiagnosticsGetParams.parse(params);
+    return input.diagnostics?.(threadId) ?? { files: [] };
+  });
   return handlers;
 }

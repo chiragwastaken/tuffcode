@@ -30,6 +30,7 @@ const IMPLEMENTED = [
   'comments.list',
   'comments.resolve',
   'diagnostics.export',
+  'diagnostics.get',
   'diff.get',
   'git.commit',
   'git.pr',

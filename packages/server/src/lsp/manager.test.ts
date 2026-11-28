@@ -579,6 +579,14 @@ describe('createLspManager', () => {
       }
     };
     const { spawn } = createSpawn(script);
+  it('coalesces published diagnostics into one per-file summary', async () => {
+    const root = await tempWorktree();
+    const filePath = join(await realpath(root), 'a.ts');
+    const summaries: {
+      worktree: string;
+      files: { path: string; errors: number; warnings: number; sources: string[] }[];
+    }[] = [];
+    const { spawn } = createSpawn(defaultScript);
     const manager = createLspManager({
       resolveCommand: lspOnly,
       spawn,
@@ -652,6 +660,18 @@ describe('createLspManager', () => {
     });
     expect(retry?.[0]?.message).toBe('b');
     expect(spawned).toHaveLength(2);
+      onSummary: (summary) => summaries.push(summary),
+    });
+
+    await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 1;' });
+    await vi.waitFor(() => {
+      expect(summaries.length).toBeGreaterThan(0);
+    });
+
+    expect(summaries.at(-1)?.files).toEqual([
+      { path: 'a.ts', errors: 1, warnings: 0, sources: ['typescript'] },
+    ]);
+    expect(manager.summaryFor(root).files).toEqual(summaries.at(-1)?.files);
     await manager.dispose();
   });
 

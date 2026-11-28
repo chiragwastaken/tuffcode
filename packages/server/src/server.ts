@@ -171,7 +171,24 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const secrets = createSecretBridge(options.parentPort);
   const resolveCommand = createResolveCommand();
   // Servers stay lazy: nothing spawns until the diagnostics slice asks for a file.
-  const lsp = createLspManager({ resolveCommand, logger });
+  const lsp = createLspManager({
+    resolveCommand,
+    logger,
+    onSummary: ({ worktree, files }) => {
+      const target = resolve(worktree);
+      for (const thread of repos.threads.list()) {
+        const project = repos.projects.get(thread.projectId);
+        const threadRoot = thread.worktreePath ?? project?.path;
+        if (threadRoot === undefined || resolve(threadRoot) !== target) continue;
+        bus.emit({
+          kind: 'event',
+          type: 'diagnostics.updated',
+          threadId: thread.id,
+          payload: { threadId: thread.id, files },
+        });
+      }
+    },
+  });
   // Read the setting per edit so turning it off takes effect without a restart.
   const postEditDiagnostics = createPostEditDiagnostics({
     manager: lsp,
@@ -300,6 +317,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     runner,
     warnings: () => warnings.list(),
     secretBridgeAvailable: secrets.available,
+    diagnostics: (threadId) => {
+      const thread = repos.threads.get(threadId);
+      if (thread === undefined) return { files: [] };
+      const project = repos.projects.get(thread.projectId);
+      const worktree = thread.worktreePath ?? project?.path;
+      return worktree === undefined ? { files: [] } : lsp.summaryFor(worktree);
+    },
   };
 
   const commands: RpcHandlers = new Map([
