@@ -60,6 +60,10 @@ export const RpcErrorCodeSchema = z.enum([
   'provider-unavailable',
   'permission-denied',
   'internal',
+  'no-active-turn',
+  'turn-mismatch',
+  'not-steerable',
+  'steer-limit',
 ]);
 export type RpcErrorCode = z.infer<typeof RpcErrorCodeSchema>;
 
@@ -266,6 +270,28 @@ export const methods = {
     }),
     // `queued` marks a send accepted while another turn was live; it runs on settle.
     result: z.object({ turnId: z.string(), queued: z.boolean().optional() }),
+  },
+  /**
+   * Adds a user message to the live turn's next tool step instead of starting a turn.
+   * `turnId` must name the run that is live now, so a stale composer is refused.
+   */
+  'threads.steer': {
+    params: z.object({
+      id: IdSchema,
+      turnId: IdSchema,
+      text: z.string().min(1).max(16000),
+    }),
+    result: z.object({ accepted: z.literal(true), turnId: z.string(), steerId: z.string() }),
+  },
+  /** Withdraws a steer that the live turn has not read yet. */
+  'threads.steerCancel': {
+    params: z.object({ id: IdSchema, turnId: IdSchema, steerId: IdSchema }),
+    result: EmptyObjectSchema,
+  },
+  /** The turn a thread is running right now; null when it is idle. */
+  'threads.active': {
+    params: threadIdParam,
+    result: z.object({ turnId: z.string().nullable() }),
   },
   'threads.interrupt': {
     params: idParam,

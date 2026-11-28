@@ -76,6 +76,17 @@ export interface AdapterCapabilities {
   approvals: boolean;
   resume: boolean;
   models: boolean;
+  /**
+   * True when `steer` adds a message to the turn that is already running. Optional so
+   * a vendor CLI that cannot do it keeps declaring only the flags it supports.
+   */
+  steer?: boolean;
+}
+
+/** One message a live turn reads before its next model request. */
+export interface SteerInput {
+  steerId: string;
+  text: string;
 }
 
 export interface AdapterSession {
@@ -85,6 +96,13 @@ export interface AdapterSession {
   send(text: string, ctx: TurnContext): AsyncIterable<AdapterEvent>;
   approve(approvalId: string, decision: ApprovalChoice): void;
   interrupt(): Promise<void>;
+  /**
+   * Queues a message for the next tool step of the turn that is streaming. Returns
+   * false when the session is gone or the turn already read its last step.
+   */
+  steer?(entry: SteerInput): boolean;
+  /** Drops a queued steer the turn has not read yet; false when it is not pending. */
+  cancelSteer?(steerId: string): boolean;
   /**
    * Trims the adapter's in-memory history to a summary plus the last two messages.
    * Only the harness adapters implement this; vendor CLIs report their own usage and

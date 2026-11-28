@@ -71,6 +71,27 @@ describe('adapter session contract', () => {
     session.approve('ap1', 'pending');
   });
 
+  it('reports whether a session can take a mid-turn message', () => {
+    const steerable: AdapterSession = {
+      ...session,
+      capabilities: { ...capabilities, steer: true },
+      steer(entry) {
+        return entry.text.length > 0;
+      },
+      cancelSteer(steerId) {
+        return steerId === 'str-1';
+      },
+    };
+
+    expect(steerable.capabilities.steer).toBe(true);
+    expect(steerable.steer?.({ steerId: 'str-1', text: 'focus on tests' })).toBe(true);
+    expect(steerable.steer?.({ steerId: 'str-2', text: '' })).toBe(false);
+    expect(steerable.cancelSteer?.('str-1')).toBe(true);
+    // A session without the method is a provider that cannot steer, not a type error.
+    expect(session.steer).toBeUndefined();
+    expect(session.capabilities.steer).toBeUndefined();
+  });
+
   it('types the dependency bag adapters receive', async () => {
     const logged: string[] = [];
     const logger: AdapterLogger = {

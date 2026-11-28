@@ -1,9 +1,11 @@
 import { join } from 'node:path';
 import type {
+  AdapterCapabilities,
   AdapterEvent,
   AdapterSession,
   ApprovalChoice,
   ServerEvent,
+  SteerInput,
   ThreadStatus,
   TurnContext,
 } from '@tuffcode/contracts';
@@ -12,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { storeAttachmentBytes } from '../attachments/store.js';
 import type { ProviderRecord } from '../db/repos/index.js';
 import { createEventBus, type EventBus } from '../events.js';
+import { RpcError } from '../errors.js';
 import { planPrompt } from '../prompt/service.js';
 import { createSecretBridge } from '../secrets/bridge.js';
 import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
@@ -40,6 +43,8 @@ interface FakeAdapterOptions {
   interrupt?: 'boundary' | 'failure' | 'silent';
   /** Park dispose until the test releases it, to model a slow teardown. */
   holdDispose?: boolean;
+  /** False models a provider that cannot take a mid-turn message. */
+  steer?: boolean;
 }
 
 /**
@@ -51,9 +56,11 @@ interface FakeAdapterOptions {
 class FakeAdapter implements AdapterSession {
   readonly id = 'sess_fake';
   readonly providerId = 'prv_test';
-  readonly capabilities = { tools: true, approvals: true, resume: false, models: false };
+  readonly capabilities: AdapterCapabilities;
   readonly sends: SendCall[] = [];
   readonly approvals: { approvalId: string; decision: ApprovalChoice }[] = [];
+  readonly steers: SteerInput[] = [];
+  readonly cancelledSteers: string[] = [];
   interrupts = 0;
   disposes = 0;
   compactCalls = 0;
@@ -66,6 +73,13 @@ class FakeAdapter implements AdapterSession {
 
   constructor(options: FakeAdapterOptions = {}) {
     this.interruptMode = options.interrupt ?? 'boundary';
+    this.capabilities = {
+      tools: true,
+      approvals: true,
+      resume: false,
+      models: false,
+      steer: options.steer ?? true,
+    };
     this.disposeGate = options.holdDispose === true ? Promise.withResolvers<void>() : null;
     this.disposeStarted = options.holdDispose === true ? Promise.withResolvers<void>() : null;
   }
@@ -135,6 +149,19 @@ class FakeAdapter implements AdapterSession {
 
   approve(approvalId: string, decision: ApprovalChoice): void {
     this.approvals.push({ approvalId, decision });
+  }
+
+  steer(entry: SteerInput): boolean {
+    this.steers.push(entry);
+    return true;
+  }
+
+  cancelSteer(steerId: string): boolean {
+    const index = this.steers.findIndex((entry) => entry.steerId === steerId);
+    if (index < 0) return false;
+    this.steers.splice(index, 1);
+    this.cancelledSteers.push(steerId);
+    return true;
   }
 
   async interrupt(): Promise<void> {
@@ -229,6 +256,16 @@ function turnEventTypes(f: Fixture, turnId: string): string[] {
     if ('turnId' in payload && payload.turnId === turnId) types.push(row.type);
   }
   return types;
+}
+
+/** The contract code a synchronous runner refusal carries. */
+function refusalCode(run: () => unknown): string | undefined {
+  try {
+    run();
+  } catch (error) {
+    return error instanceof RpcError ? error.code : undefined;
+  }
+  return undefined;
 }
 
 interface Fixture {
@@ -864,6 +901,110 @@ describe('thread runner', () => {
     expect(f.adapter.sends).toHaveLength(1);
     expect(f.turnStatus(queued.turnId)).toBeUndefined();
     expect(f.ctx.repos.messages.list('thr_a')).toHaveLength(2);
+  });
+
+  it('refuses a steer when no turn is live', async () => {
+    const f = setup();
+    expect(refusalCode(() => f.runner.steer('thr_a', 'turn_missing', 'hello'))).toBe(
+      'no-active-turn',
+    );
+    expect(refusalCode(() => f.runner.steer('thr_missing', 'turn_missing', 'hello'))).toBe(
+      'not-found',
+    );
+    expect(f.runner.activeTurn('thr_a')).toBeNull();
+  });
+
+  it('refuses a steer for a turn that is not the live one', async () => {
+    const f = setup();
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+    expect(f.runner.activeTurn('thr_a')).toBe(turnId);
+    expect(refusalCode(() => f.runner.steer('thr_a', 'turn_stale', 'hello'))).toBe(
+      'turn-mismatch',
+    );
+    expect(f.adapter.steers).toEqual([]);
+  });
+
+  it('refuses a steer when the provider cannot take one', async () => {
+    const f = setup({ adapter: new FakeAdapter({ steer: false }) });
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+    expect(refusalCode(() => f.runner.steer('thr_a', turnId, 'hello'))).toBe('not-steerable');
+    expect(f.adapter.steers).toEqual([]);
+  });
+
+  it('persists an accepted steer as a user row and an event with no turn row', async () => {
+    const f = setup();
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+
+    const result = f.runner.steer('thr_a', turnId, 'also check the docs');
+    expect(result.turnId).toBe(turnId);
+    expect(result.steerId).toMatch(/^str_/);
+    expect(f.adapter.steers).toEqual([{ steerId: result.steerId, text: 'also check the docs' }]);
+
+    const rows = f.ctx.repos.messages.list('thr_a');
+    expect(rows.filter((message) => message.id === `msg_${turnId}_${result.steerId}`)).toEqual([
+      expect.objectContaining({ role: 'user', content: 'also check the docs' }),
+    ]);
+    expect(turnEventTypes(f, turnId)).toContain('steer.accepted');
+    const accepted = storedEvents(f).find((row) => row.type === 'steer.accepted');
+    expect(accepted?.payload).toEqual({
+      type: 'steer.accepted',
+      turnId,
+      steerId: result.steerId,
+      text: 'also check the docs',
+    });
+    // A steer joins the live turn; it never allocates a turn of its own.
+    expect(f.ctx.repos.turns.listActive()).toHaveLength(1);
+  });
+
+  it('limits a turn to eight steering messages', async () => {
+    const f = setup();
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+    for (let index = 0; index < 8; index += 1) {
+      f.runner.steer('thr_a', turnId, `steer ${index}`);
+    }
+    expect(refusalCode(() => f.runner.steer('thr_a', turnId, 'overflow'))).toBe('steer-limit');
+    expect(f.adapter.steers).toHaveLength(8);
+  });
+
+  it('withdraws a pending steer and its user row', async () => {
+    const f = setup();
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+    const { steerId } = f.runner.steer('thr_a', turnId, 'never mind');
+
+    f.runner.steerCancel('thr_a', turnId, steerId);
+
+    expect(f.adapter.cancelledSteers).toEqual([steerId]);
+    expect(f.adapter.steers).toEqual([]);
+    expect(f.ctx.repos.messages.list('thr_a').map((message) => message.id)).not.toContain(
+      `msg_${turnId}_${steerId}`,
+    );
+    expect(turnEventTypes(f, turnId)).toContain('steer.cancelled');
+    expect(refusalCode(() => f.runner.steerCancel('thr_a', turnId, steerId))).toBe('not-found');
+  });
+
+  it('keeps the row of a steer the turn already read', async () => {
+    const f = setup();
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+    const { steerId } = f.runner.steer('thr_a', turnId, 'already read');
+    // The adapter drained it into the model request, so it no longer holds the entry.
+    f.adapter.steers.splice(0);
+
+    expect(refusalCode(() => f.runner.steerCancel('thr_a', turnId, steerId))).toBe('conflict');
+    expect(f.ctx.repos.messages.list('thr_a').map((message) => message.id)).toContain(
+      `msg_${turnId}_${steerId}`,
+    );
+    expect(turnEventTypes(f, turnId)).not.toContain('steer.cancelled');
+  });
+
+  it('refuses a steer once the turn was interrupted', async () => {
+    const f = setup();
+    const { turnId } = await f.runner.send('thr_a', 'long job');
+    f.runner.steer('thr_a', turnId, 'stop early');
+
+    await f.runner.interrupt('thr_a');
+
+    expect(f.runner.activeTurn('thr_a')).toBeNull();
+    expect(refusalCode(() => f.runner.steer('thr_a', turnId, 'too late'))).toBe('no-active-turn');
   });
 
   it('rejects a blank message and an unknown thread', async () => {

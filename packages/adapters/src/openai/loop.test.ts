@@ -3,7 +3,13 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AdapterDeps, AdapterEvent, AdapterLogger, TurnContext } from '@tuffcode/contracts';
+import type {
+  AdapterDeps,
+  AdapterEvent,
+  AdapterLogger,
+  SteerInput,
+  TurnContext,
+} from '@tuffcode/contracts';
 import { SUBAGENT_TOOL_PROFILES } from '@tuffcode/prompt';
 import type { ChatMessage, ChatRequestBody, ChatStreamer } from './client.js';
 import { createOpenAIChatAdapter } from './index.js';
@@ -178,6 +184,76 @@ describe('runTurn', () => {
     });
     expect(client.requests).toHaveLength(2);
     expect(messages.some((message) => message.role === 'tool')).toBe(true);
+  });
+
+  it('adds a steer after the tool result and before the next request', async () => {
+    const client = new FakeClient([
+      streamOf(toolCallPayload(0)),
+      streamOf([{ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }]),
+    ]);
+    const messages: ChatMessage[] = [{ role: 'user', content: 'go' }];
+    const drainCalls: number[] = [];
+    let pending: SteerInput[] = [{ steerId: 'str_1', text: 'also check the docs' }];
+    const events = await collect(
+      runTurn({
+        ctx: context(),
+        client,
+        messages,
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+        drainSteers: () => {
+          // The count proves the drain runs after the first request, never before it.
+          drainCalls.push(client.requests.length);
+          const drained = pending;
+          pending = [];
+          return drained;
+        },
+      }),
+    );
+
+    expect(drainCalls).toEqual([1]);
+    expect(client.requests).toHaveLength(2);
+    const first = client.requests[0]?.messages ?? [];
+    expect(first.at(-1)).toEqual({ role: 'user', content: 'go' });
+    const second = client.requests[1]?.messages ?? [];
+    const toolIndex = second.findIndex((message) => message.role === 'tool');
+    expect(toolIndex).toBeGreaterThanOrEqual(0);
+    expect(second[toolIndex + 1]).toEqual({ role: 'user', content: 'also check the docs' });
+    expect(second.at(-1)).toEqual({ role: 'user', content: 'also check the docs' });
+    expect(events.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'complete',
+    });
+  });
+
+  it('keeps the request shape when no steer is waiting', async () => {
+    const client = new FakeClient([
+      streamOf(toolCallPayload(0)),
+      streamOf([{ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }]),
+    ]);
+    const messages: ChatMessage[] = [{ role: 'user', content: 'go' }];
+    await collect(
+      runTurn({
+        ctx: context(),
+        client,
+        messages,
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+        drainSteers: () => [],
+      }),
+    );
+
+    expect(client.requests[1]?.messages.map((message) => message.role)).toEqual([
+      'system',
+      'user',
+      'assistant',
+      'tool',
+    ]);
   });
 
   it('stops a turn that never finishes with a visible reason', async () => {
@@ -1074,6 +1150,51 @@ describe('createOpenAIChatAdapter', () => {
     const content = body.messages.at(-1)?.content;
     expect(typeof content).toBe('string');
     expect(String(content)).toContain('[Image attached: shot.png - this model cannot view images]');
+    await adapter.dispose();
+  });
+
+  it('queues a steer for the next tool step and drops a cancelled one', async () => {
+    const bodies: { messages: { role: string; content: unknown }[] }[] = [];
+    const fetchFn = async (_input: string, init: RequestInit): Promise<Response> => {
+      // The fake transport only carries JSON the adapter itself wrote.
+      const body = JSON.parse(String(init.body)) as {
+        messages: { role: string; content: unknown }[];
+      };
+      bodies.push(body);
+      if (bodies.length === 1) {
+        // This is the live turn: one steer joins the next step, one is withdrawn.
+        adapter.steer?.({ steerId: 'str_keep', text: 'keep this' });
+        adapter.steer?.({ steerId: 'str_drop', text: 'drop this' });
+        adapter.cancelSteer?.('str_drop');
+        return new Response(streamOf(toolCallPayload(0)), { status: 200 });
+      }
+      return new Response(
+        streamOf([{ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }]),
+        { status: 200 },
+      );
+    };
+    const adapter = await createOpenAIChatAdapter(
+      {
+        id: 'p',
+        kind: 'openai-compatible',
+        label: 'Local',
+        config: { baseUrl: 'http://127.0.0.1:1234/v1' },
+        secret: null,
+      },
+      deps,
+      { fetchFn },
+    );
+
+    expect(adapter.capabilities.steer).toBe(true);
+    // No live request means nothing would ever read the message.
+    expect(adapter.steer?.({ steerId: 'str_early', text: 'early' })).toBe(false);
+
+    const events = await collect(adapter.send('go', context()));
+    expect(events.at(-1)).toMatchObject({ type: 'turn.finished', reason: 'complete' });
+
+    const second = bodies[1]?.messages ?? [];
+    expect(second.at(-1)).toEqual({ role: 'user', content: 'keep this' });
+    expect(JSON.stringify(second)).not.toContain('drop this');
     await adapter.dispose();
   });
 });

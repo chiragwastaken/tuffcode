@@ -44,6 +44,18 @@ export const AdapterEventSchema = z.discriminatedUnion('type', [
     text: z.string(),
   }),
   z.object({
+    /** The live turn took this message for its next tool step; no turn row was created. */
+    type: z.literal('steer.accepted'),
+    turnId: IdSchema,
+    steerId: IdSchema,
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal('steer.cancelled'),
+    turnId: IdSchema,
+    steerId: IdSchema,
+  }),
+  z.object({
     type: z.literal('tool.started'),
     turnId: IdSchema,
     toolCallId: z.string(),

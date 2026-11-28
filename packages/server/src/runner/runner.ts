@@ -59,6 +59,12 @@ export interface Runner {
   ): Promise<{ turnId: string; queued?: boolean }>;
   interrupt(threadId: string): Promise<void>;
   approve(threadId: string, approvalId: string, decision: ApprovalChoice): Promise<void>;
+  /** Adds a message to the live turn; throws when no turn or a different one is live. */
+  steer(threadId: string, turnId: string, text: string): { turnId: string; steerId: string };
+  /** Withdraws a steer the live turn has not read yet. */
+  steerCancel(threadId: string, turnId: string, steerId: string): void;
+  /** The turn running on a thread right now, or null when it is idle. */
+  activeTurn(threadId: string): string | null;
   disposeThread(threadId: string): Promise<void>;
   disposeAll(): Promise<void>;
   recoverOrphanedRuns(): void;
@@ -76,6 +82,17 @@ interface ActiveRun {
   turnId: string;
   controller: AbortController;
   adapterKey: string;
+  /** Steers accepted for this turn, in send order; they bound the per-turn limit. */
+  steers: SteerEntry[];
+}
+
+/** An ActiveRun whose adapter exists, so a steer has something to queue into. */
+type LiveRun = ActiveRun & { session: AdapterSession };
+
+/** One accepted steer, kept so it can be withdrawn before the turn reads it. */
+interface SteerEntry {
+  steerId: string;
+  text: string;
 }
 
 /**
@@ -120,6 +137,9 @@ const DELTA_FLUSH_MS = 50;
 
 /** A backlog deeper than this is a runaway client, not a user typing ahead. */
 const MAX_QUEUED_TURNS = 8;
+
+/** A live turn that keeps taking steers is a client bug, not a user mid-thought. */
+const MAX_STEERS_PER_TURN = 8;
 
 type SettleReason = 'complete' | 'interrupted' | 'error';
 
@@ -607,13 +627,28 @@ export function createRunner(deps: RunnerDeps): Runner {
   }
 
   /**
+   * The run a steer may join. A reserved turn has no adapter yet, so it cannot take a
+   * message, and a turn id that no longer matches the live run is a stale composer.
+   */
+  function requireActiveRun(threadId: string, turnId: string): LiveRun {
+    const run = active.get(threadId);
+    if (run === undefined || run.session === null) {
+      throw new RpcError('no-active-turn', 'no active turn to steer');
+    }
+    if (run.turnId !== turnId) {
+      throw new RpcError('turn-mismatch', `the active turn is ${run.turnId}, not ${turnId}`);
+    }
+    return run as LiveRun;
+  }
+
+  /**
    * Claims the thread's slot before the first await, so a second send cannot start a
    * turn on top of this one. `startTurn` fills the session in once the adapter exists;
    * until then the entry only marks which turn owns the thread.
    */
   function reserveTurn(threadId: string, turnId: string): AbortController {
     const controller = new AbortController();
-    active.set(threadId, { session: null, turnId, controller, adapterKey: '' });
+    active.set(threadId, { session: null, turnId, controller, adapterKey: '', steers: [] });
     return controller;
   }
 
@@ -825,7 +860,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         settleTurn(thread, turnId, 'interrupted', undefined);
         return { turnId };
       }
-      active.set(thread.id, { session, turnId, controller, adapterKey });
+      active.set(thread.id, { session, turnId, controller, adapterKey, steers: [] });
       setThreadStatus(thread, 'running');
       const state: TurnState = {
         text: '',
@@ -1055,6 +1090,64 @@ export function createRunner(deps: RunnerDeps): Runner {
       run.session.approve(approvalId, decision);
       repos.turns.setStatus(run.turnId, 'running');
       setThreadStatus(thread, 'running');
+    },
+
+    steer(threadId, turnId, text) {
+      const thread = repos.threads.get(threadId);
+      if (thread === undefined) throw notFound('thread not found');
+      const run = requireActiveRun(threadId, turnId);
+      const { session } = run;
+      if (session.capabilities.steer !== true || session.steer === undefined) {
+        throw new RpcError('not-steerable', 'this provider cannot steer a running turn');
+      }
+      if (run.steers.length >= MAX_STEERS_PER_TURN) {
+        throw new RpcError(
+          'steer-limit',
+          `a turn takes at most ${MAX_STEERS_PER_TURN} steering messages`,
+        );
+      }
+      const steerId = newId('str');
+      if (!session.steer({ steerId, text })) {
+        throw new RpcError('not-steerable', 'the turn is no longer taking steering messages');
+      }
+      // The adapter now owns the message, so a failed write must take it back out of
+      // the queue instead of leaving a steer that no row or event accounts for.
+      const messageId = `msg_${turnId}_${steerId}`;
+      try {
+        repos.messages.addIfAbsent({
+          id: messageId,
+          threadId,
+          role: 'user',
+          content: text,
+          createdAt: nowIso(),
+        });
+        appendEvent(threadId, { type: 'steer.accepted', turnId, steerId, text });
+      } catch (error) {
+        session.cancelSteer?.(steerId);
+        repos.messages.removeMany([messageId]);
+        throw error;
+      }
+      run.steers.push({ steerId, text });
+      return { turnId, steerId };
+    },
+
+    steerCancel(threadId, turnId, steerId) {
+      const run = requireActiveRun(threadId, turnId);
+      const index = run.steers.findIndex((entry) => entry.steerId === steerId);
+      // A steer the turn already read, or one that never existed, is not pending.
+      if (index < 0) throw notFound('steer not found');
+      // The adapter answers false when the turn already read the message. Its row is
+      // part of the conversation then, so withdrawing it would erase what the model saw.
+      if (run.session.cancelSteer?.(steerId) === false) {
+        throw conflict('the turn already read this steer');
+      }
+      run.steers.splice(index, 1);
+      repos.messages.removeMany([`msg_${turnId}_${steerId}`]);
+      appendEvent(threadId, { type: 'steer.cancelled', turnId, steerId });
+    },
+
+    activeTurn(threadId) {
+      return active.get(threadId)?.turnId ?? null;
     },
 
     async disposeThread(threadId) {
