@@ -368,6 +368,22 @@ jobs:
               --target "$GITHUB_SHA" --title "Nightly $version" \
               --notes "Automated nightly build $version from $GITHUB_SHA."
           fi
+
+      # The nightly tag is created by this workflow, so assert it exists on the
+      # remote after creation and before anything is uploaded.
+      - name: Assert the nightly tag exists on the remote
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$NIGHTLY_TAG" >/dev/null \
+            || { echo "::error::nightly tag $NIGHTLY_TAG does not exist on the remote"; exit 1; }
+          echo "nightly tag $NIGHTLY_TAG exists"
+
+      - name: Upload nightly assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
           gh release upload "$NIGHTLY_TAG" --repo "$REPO" --clobber \
             dist/nightly-linux/* dist/nightly-windows/*
 
