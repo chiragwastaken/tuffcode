@@ -144,6 +144,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # gh release resolves the repository from the checkout, and --verify-tag
+      # needs the tag locally, so the publish job checks out the tagged commit
+      # with full history even though it builds nothing. Without this, run
+      # 46203587641 failed with "fatal: not a git repository" on
+      # `gh release create`.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download both artifact sets
         uses: actions/download-artifact@v4
         with:
@@ -154,6 +164,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # --verify-tag is the guard that stops a missing tag from being
+          # created off the default branch and publishing a build under a
+          # typo'd name. Assert it explicitly first so the failure names the
+          # tag even if the checkout is ever dropped again.
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" >/dev/null \
+            || { echo "::error::tag $GITHUB_REF_NAME does not exist on the remote"; exit 1; }
           prerelease=""
           case "$GITHUB_REF_NAME" in
             *-*) prerelease="--prerelease" ;;
