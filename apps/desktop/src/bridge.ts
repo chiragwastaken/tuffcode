@@ -1,5 +1,5 @@
 import type { Logger } from '@tuffcode/shared';
-import type { SecretStore } from './secrets';
+import type { SecretStatus, SecretStore } from './secrets';
 
 export interface BootstrapInfo {
   port: number;
@@ -7,6 +7,8 @@ export interface BootstrapInfo {
   version: string;
   platform: string;
   home: string;
+  /** Backend and remedy for the secret store; never contains a secret value. */
+  secrets: SecretStatus;
 }
 
 export type Theme = 'dark' | 'light' | 'system';
@@ -222,15 +224,15 @@ function unavailableReply(
   secretStore: SecretStore,
   logger: SecretBridgeLogger | undefined,
 ): SecretReply | null {
-  let available: boolean;
+  let status: SecretStatus;
   try {
-    available = secretStore.available();
+    status = secretStore.status();
   } catch {
-    available = false;
+    status = { available: false, backend: 'unknown', error: UNAVAILABLE_ERROR };
   }
-  if (available) return null;
-  logger?.warn('refused a secret request because OS encryption is unavailable', { id });
-  return { id, ok: false, error: UNAVAILABLE_ERROR };
+  if (status.available) return null;
+  logger?.warn('refused a secret request because the secret backend is unavailable', { id });
+  return { id, ok: false, error: status.error ?? UNAVAILABLE_ERROR };
 }
 
 function resolveRequest(
