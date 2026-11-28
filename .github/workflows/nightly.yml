@@ -1,0 +1,386 @@
+name: Nightly
+
+on:
+  schedule:
+    # 03:00 UTC daily.
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A nightly supersedes the previous one, and a superseded run must not race the
+# newer one onto the same tag.
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+env:
+  # The nightly channel is a prerelease on a `nightly` tag, never `latest`, so
+  # stable clients and the stable update channel never see these builds.
+  NIGHTLY_TAG: nightly
+
+jobs:
+  linux:
+    name: Nightly Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The stamp is written before any build so the packaged package.json
+      # version, and therefore app.getVersion() and /health, carries it.
+      - name: Stamp the nightly version
+        shell: bash
+        run: |
+          base=$(node -p "require('./apps/desktop/package.json').version.split('-')[0]")
+          stamp="${base}-nightly.$(date -u +%Y%m%d).${GITHUB_SHA:0:7}"
+          STAMP="$stamp" node -e "
+            const fs = require('node:fs');
+            const file = 'apps/desktop/package.json';
+            const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+            pkg.version = process.env.STAMP;
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
+          "
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          echo "nightly version $stamp"
+
+      - name: Build server and renderer
+        run: |
+          pnpm build:server
+          pnpm --filter @tuffcode/desktop run build
+
+      # The linux targets and artifact names are CLI overrides so this works on
+      # main today. PR #50 moves them into electron-builder.yml with the same
+      # names, so the assets do not move when it lands. --publish never keeps
+      # electron-builder away from GitHub; the publish job owns the tag.
+      - name: Build AppImage and deb
+        run: |
+          pnpm --filter @tuffcode/desktop exec electron-builder --linux AppImage deb --publish never \
+            -c.linux.executableName=tuffcode \
+            -c.appImage.artifactName='Tuffcode-${version}-${arch}.AppImage' \
+            -c.deb.artifactName='Tuffcode_${version}_${arch}.deb'
+
+      - name: Write SHA256SUMS
+        run: |
+          cd apps/desktop/dist
+          sha256sum Tuffcode-*.AppImage Tuffcode_*.deb > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces, which the packaged
+      # Chromium sandbox needs on a runner that cannot use the setuid helper.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns > /dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      # Smoke: run the AppImage itself (extracted, so no libfuse2 needed), wait
+      # for the server handshake under TUFFCODE_HOME, and require /health to
+      # report the stamp.
+      - name: Smoke the AppImage
+        shell: bash
+        run: |
+          artifact=$(ls apps/desktop/dist/Tuffcode-*.AppImage | head -1)
+          echo "smoke $artifact, expecting $STAMP"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          xvfb-run -a -s "-screen 0 1920x1080x24" node - "$artifact" "$STAMP" <<'NODE'
+          const { spawn } = require('node:child_process');
+          const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+          const { tmpdir } = require('node:os');
+          const { join } = require('node:path');
+
+          const [artifact, expected] = process.argv.slice(2);
+          const home = mkdtempSync(join(tmpdir(), 'nightly-home-'));
+          const data = mkdtempSync(join(tmpdir(), 'nightly-data-'));
+          const child = spawn(artifact, [], {
+            env: {
+              ...process.env,
+              TUFFCODE_HOME: home,
+              LOCALAPPDATA: data,
+              APPDATA: data,
+              USERPROFILE: home,
+              HOME: home,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let output = '';
+          child.stdout.on('data', (chunk) => (output += chunk));
+          child.stderr.on('data', (chunk) => (output += chunk));
+
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          (async () => {
+            const deadline = Date.now() + 120_000;
+            let info;
+            while (Date.now() < deadline) {
+              try {
+                info = JSON.parse(readFileSync(join(home, 'server.json'), 'utf8'));
+                break;
+              } catch {
+                if (child.exitCode !== null) break;
+                await sleep(200);
+              }
+            }
+            if (info === undefined) {
+              console.error('smoke: server.json never appeared');
+              console.error(output);
+              child.kill('SIGKILL');
+              process.exit(1);
+            }
+            const response = await fetch('http://127.0.0.1:' + info.port + '/health', {
+              signal: AbortSignal.timeout(10_000),
+            });
+            const body = await response.json();
+            console.log('smoke: /health', JSON.stringify(body));
+            if (response.status !== 200 || body.ok !== true) {
+              console.error('smoke: /health is not ok');
+              child.kill('SIGKILL');
+              process.exit(1);
+            }
+            if (body.version !== expected) {
+              console.error('smoke: version ' + body.version + ' != ' + expected);
+              child.kill('SIGKILL');
+              process.exit(1);
+            }
+            console.log('smoke ok: ' + artifact + ' reports ' + body.version);
+            child.kill('SIGTERM');
+            await sleep(3_000);
+            if (child.exitCode === null) child.kill('SIGKILL');
+            rmSync(home, { recursive: true, force: true });
+            rmSync(data, { recursive: true, force: true });
+            process.exit(0);
+          })();
+          NODE
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-linux
+          path: |
+            apps/desktop/dist/Tuffcode-*.AppImage
+            apps/desktop/dist/Tuffcode_*.deb
+            apps/desktop/dist/SHA256SUMS
+            apps/desktop/dist/latest-linux.yml
+          if-no-files-found: error
+
+  windows:
+    name: Nightly Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Stamp the nightly version
+        shell: bash
+        run: |
+          base=$(node -p "require('./apps/desktop/package.json').version.split('-')[0]")
+          stamp="${base}-nightly.$(date -u +%Y%m%d).${GITHUB_SHA:0:7}"
+          STAMP="$stamp" node -e "
+            const fs = require('node:fs');
+            const file = 'apps/desktop/package.json';
+            const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+            pkg.version = process.env.STAMP;
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
+          "
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          echo "nightly version $stamp"
+
+      # build:win is --publish never; the publish job owns the tag.
+      - name: Build NSIS installer
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: pnpm --filter @tuffcode/desktop run build:win
+
+      - name: Write SHA256SUMS
+        shell: bash
+        run: |
+          cd apps/desktop/dist
+          sha256sum Tuffcode-Setup-*.exe > SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      # Smoke: install the NSIS build silently, run the installed app, and
+      # require /health to report the stamp.
+      - name: Smoke the installed build
+        shell: bash
+        run: |
+          installer=$(ls apps/desktop/dist/Tuffcode-Setup-*.exe | head -1)
+          echo "installing $installer"
+          "$installer" /S
+          installed="$LOCALAPPDATA/Programs/Tuffcode/Tuffcode.exe"
+          for _ in $(seq 1 60); do
+            [ -f "$installed" ] && break
+            sleep 2
+          done
+          if [ ! -f "$installed" ]; then
+            echo "::error::installed exe not found at $installed"
+            exit 1
+          fi
+          echo "smoke $installed, expecting $STAMP"
+          node - "$installed" "$STAMP" <<'NODE'
+          const { spawn } = require('node:child_process');
+          const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+          const { tmpdir } = require('node:os');
+          const { join } = require('node:path');
+
+          const [artifact, expected] = process.argv.slice(2);
+          const home = mkdtempSync(join(tmpdir(), 'nightly-home-'));
+          const data = mkdtempSync(join(tmpdir(), 'nightly-data-'));
+          const child = spawn(artifact, [], {
+            env: {
+              ...process.env,
+              TUFFCODE_HOME: home,
+              LOCALAPPDATA: data,
+              APPDATA: data,
+              USERPROFILE: home,
+              HOME: home,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let output = '';
+          child.stdout.on('data', (chunk) => (output += chunk));
+          child.stderr.on('data', (chunk) => (output += chunk));
+
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          (async () => {
+            const deadline = Date.now() + 120_000;
+            let info;
+            while (Date.now() < deadline) {
+              try {
+                info = JSON.parse(readFileSync(join(home, 'server.json'), 'utf8'));
+                break;
+              } catch {
+                if (child.exitCode !== null) break;
+                await sleep(200);
+              }
+            }
+            if (info === undefined) {
+              console.error('smoke: server.json never appeared');
+              console.error(output);
+              child.kill('SIGKILL');
+              process.exit(1);
+            }
+            const response = await fetch('http://127.0.0.1:' + info.port + '/health', {
+              signal: AbortSignal.timeout(10_000),
+            });
+            const body = await response.json();
+            console.log('smoke: /health', JSON.stringify(body));
+            if (response.status !== 200 || body.ok !== true) {
+              console.error('smoke: /health is not ok');
+              child.kill('SIGKILL');
+              process.exit(1);
+            }
+            if (body.version !== expected) {
+              console.error('smoke: version ' + body.version + ' != ' + expected);
+              child.kill('SIGKILL');
+              process.exit(1);
+            }
+            console.log('smoke ok: ' + artifact + ' reports ' + body.version);
+            spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+            await sleep(3_000);
+            rmSync(home, { recursive: true, force: true });
+            rmSync(data, { recursive: true, force: true });
+            process.exit(0);
+          })();
+          NODE
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows
+          path: |
+            apps/desktop/dist/Tuffcode-Setup-*.exe
+            apps/desktop/dist/latest.yml
+            apps/desktop/dist/*.blockmap
+            apps/desktop/dist/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: Publish nightly prerelease
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # Separate directories keep the two SHA256SUMS files apart; each job
+      # writes one covering its own artifacts.
+      - name: Download both artifact sets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Create or update the nightly prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          version=$(grep -m1 '^version:' dist/nightly-linux/latest-linux.yml | awk '{print $2}')
+          if [ -z "$version" ]; then
+            echo "::error::latest-linux.yml has no version"
+            exit 1
+          fi
+          if gh release view "$NIGHTLY_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release edit "$NIGHTLY_TAG" --repo "$REPO" --prerelease \
+              --title "Nightly $version" --notes "Automated nightly build $version from $GITHUB_SHA."
+          else
+            gh release create "$NIGHTLY_TAG" --repo "$REPO" --prerelease \
+              --target "$GITHUB_SHA" --title "Nightly $version" \
+              --notes "Automated nightly build $version from $GITHUB_SHA."
+          fi
+          gh release upload "$NIGHTLY_TAG" --repo "$REPO" --clobber \
+            dist/nightly-linux/* dist/nightly-windows/*
+
+      - name: Verify the prerelease and its checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$NIGHTLY_TAG" --repo "$REPO" --json isDraft --jq '.isDraft')
+          pre=$(gh release view "$NIGHTLY_TAG" --repo "$REPO" --json isPrerelease --jq '.isPrerelease')
+          echo "nightly release draft=$draft prerelease=$pre"
+          [ "$draft" = "false" ] || { echo "::error::nightly release is a draft"; exit 1; }
+          [ "$pre" = "true" ] || { echo "::error::nightly release is not a prerelease"; exit 1; }
+          assets=$(gh release view "$NIGHTLY_TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+          printf '%s\n' "$assets"
+          for name in latest.yml latest-linux.yml SHA256SUMS; do
+            grep -qx "$name" <<<"$assets" || { echo "::error::missing $name"; exit 1; }
+          done
+          grep -Eq '^Tuffcode-Setup-.*\.exe$' <<<"$assets" || { echo "::error::missing installer"; exit 1; }
+          grep -Eq '^Tuffcode-.*\.AppImage$' <<<"$assets" || { echo "::error::missing AppImage"; exit 1; }
+          grep -Eq '^Tuffcode_.*\.deb$' <<<"$assets" || { echo "::error::missing deb"; exit 1; }
+          # Verify the bytes GitHub stored, not just the names.
+          ( cd dist/nightly-linux && sha256sum -c SHA256SUMS )
+          ( cd dist/nightly-windows && sha256sum -c SHA256SUMS )
