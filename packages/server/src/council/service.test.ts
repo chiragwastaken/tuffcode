@@ -245,7 +245,7 @@ function fakeRunner(disposed: string[]): Runner {
     steer: () => ({ turnId: 'turn_unused', steerId: 'str_unused' }),
     steerCancel: () => undefined,
     sendNow: async () => ({ turnId: 'turn_send_now' }),
-  activeTurn: () => null,
+    activeTurn: () => null,
   };
 }
 
@@ -307,7 +307,7 @@ function approvalRunner(bus: EventBus, titles: Map<string, string>): Runner {
     steer: () => ({ turnId: 'turn_unused', steerId: 'str_unused' }),
     steerCancel: () => undefined,
     sendNow: async () => ({ turnId: 'turn_send_now' }),
-  activeTurn: () => null,
+    activeTurn: () => null,
   };
 }
 
