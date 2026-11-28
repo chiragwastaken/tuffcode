@@ -2,6 +2,23 @@ import type { BootstrapInfo, BootstrapResponse, TuffcodeBridge } from './types';
 
 /** Path the browser uses to learn how to reach the server that served the page. */
 export const BOOTSTRAP_PATH = '/bootstrap';
+
+/**
+ * A bootstrap 401 means this device's session is gone, not that the network failed.
+ * The boot path and the socket probe both use this to tell the two apart.
+ */
+export class BootstrapUnauthorizedError extends Error {
+  readonly status = 401;
+
+  constructor() {
+    super(`${BOOTSTRAP_PATH} answered with HTTP 401.`);
+    this.name = 'BootstrapUnauthorizedError';
+  }
+}
+
+export function isBootstrapUnauthorized(error: unknown): boolean {
+  return error instanceof BootstrapUnauthorizedError;
+}
 /** Socket path the server names in its bootstrap response, and the default. */
 export const WS_PATH = '/ws';
 
@@ -86,10 +103,32 @@ async function fetchBootstrap(fetchImpl: typeof fetch): Promise<BootstrapRespons
     credentials: 'include',
     headers: { accept: 'application/json' },
   });
+  if (response.status === 401) throw new BootstrapUnauthorizedError();
   if (!response.ok) {
     throw new Error(`${BOOTSTRAP_PATH} answered with HTTP ${response.status}.`);
   }
   return parseBootstrapResponse(await response.json());
+}
+
+/**
+ * True while /bootstrap still accepts this device's cookie. A network failure is not an
+ * answer, so it reports true and lets the socket client retry with backoff. The timeout
+ * keeps a blackholed network from stalling the reconnect schedule.
+ */
+export async function probeSession(
+  fetchImpl: typeof fetch = globalThis.fetch,
+  timeoutMs = 3_000,
+): Promise<boolean> {
+  try {
+    const response = await fetchImpl(BOOTSTRAP_PATH, {
+      credentials: 'include',
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.status !== 401;
+  } catch {
+    return true;
+  }
 }
 
 /**

@@ -315,6 +315,48 @@ test('reconnects after the network drops', async ({ page, context, browserName }
     .toBe('open');
 });
 
+test('shows signed out after a revoked session and stays there on reload', async ({ page }) => {
+  await openPaired(page);
+  const listed = await fetch(desktop('/remote/sessions'), {
+    headers: { authorization: `Bearer ${state().token}` },
+  });
+  const body = asRecord(await listed.json(), 'session list');
+  const sessions = Array.isArray(body['sessions']) ? body['sessions'] : [];
+  const seeded = sessions
+    .map((session) => asRecord(session, 'session'))
+    .find((session) => session['deviceName'] === 'Seeded phone');
+  if (seeded === undefined) throw new Error('the seeded session was not listed');
+  const id = seeded['id'];
+  if (typeof id !== 'string') throw new Error('the seeded session has no id');
+  const revoked = await fetch(desktop('/remote/sessions/revoke'), {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${state().token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ id }),
+  });
+  expect(await revoked.json()).toEqual({ revoked: 1 });
+
+  // The socket drops, the client probes /bootstrap, and a 401 replaces the app.
+  await expect(page.getByTestId('signed-out')).toBeVisible({ timeout: 20_000 });
+  await expect(
+    page.getByText('This device is no longer paired, open a new link from the desktop'),
+  ).toBeVisible();
+
+  // A reload must land on the same screen without dialing the socket at all.
+  let created = 0;
+  page.on('websocket', () => {
+    created += 1;
+  });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.getByTestId('signed-out')).toBeVisible({ timeout: 20_000 });
+  const settle = Promise.withResolvers<void>();
+  setTimeout(settle.resolve, 3_000);
+  await settle.promise;
+  expect(created, 'a signed-out page must not open a socket').toBe(0);
+});
+
 test('pairs a second device and revoke cuts only that one', async ({ browser }) => {
   const first = await browser.newContext();
   const second = await browser.newContext();
