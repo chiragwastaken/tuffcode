@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { RpcError } from '../errors.js';
-import { shellCandidates, resolveShell } from './shell.js';
+import { rawShellCandidates, shellCandidates, resolveShell } from './shell.js';
 
 function only(...available: string[]): (command: string) => boolean {
   return (command) => available.includes(command);
@@ -33,6 +33,12 @@ describe.runIf(process.platform === 'win32')('resolveShell (win32)', () => {
     expect(() => resolveShell(null, () => false)).toThrow(/no usable shell/);
     expect(() => resolveShell('C:\\gone\\nu.exe', () => false)).toThrow(
       /C:\\gone\\nu\.exe, pwsh\.exe, powershell\.exe, cmd\.exe/,
+    );
+  });
+
+  it('keeps the historical duplicated message when the configured shell repeats a fallback', () => {
+    expect(() => resolveShell('pwsh.exe', () => false)).toThrow(
+      /no usable shell found \(tried pwsh\.exe, pwsh\.exe, powershell\.exe, cmd\.exe\)/,
     );
   });
 });
@@ -88,6 +94,15 @@ describe('shellCandidates', () => {
       '/bin/bash',
       '/bin/sh',
       '/bin/zsh',
+    ]);
+  });
+
+  it('keeps repeats in the raw list that the tried message renders', () => {
+    expect(rawShellCandidates('pwsh.exe', null, 'win32')).toEqual([
+      'pwsh.exe',
+      'pwsh.exe',
+      'powershell.exe',
+      'cmd.exe',
     ]);
   });
 });

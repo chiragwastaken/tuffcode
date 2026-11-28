@@ -49,11 +49,12 @@ export function commandExists(command: string): boolean {
 }
 
 /**
- * Ordered shell candidates for `platform`: `settings.shell` when configured, then
- * `$SHELL` on POSIX, then the platform fallbacks. Duplicates are dropped so the
- * "tried" error lists each candidate once.
+ * Every shell candidate in priority order, repeats included: `settings.shell` when
+ * configured, then `$SHELL` on POSIX, then the platform fallbacks. `resolveShell`
+ * dedupes this list for probing but renders this exact order in its error, so a
+ * configured shell that repeats a fallback keeps the historical Windows message.
  */
-export function shellCandidates(
+export function rawShellCandidates(
   settingsShell: string | null,
   envShell: string | null | undefined = process.env.SHELL,
   platform: NodeJS.Platform = process.platform,
@@ -63,11 +64,18 @@ export function shellCandidates(
   if (configured.length > 0) candidates.push(configured);
   const fromEnv = platform === 'win32' ? '' : (envShell?.trim() ?? '');
   if (fromEnv.length > 0) candidates.push(fromEnv);
-  const fallbacks = platform === 'win32' ? WINDOWS_FALLBACK_SHELLS : POSIX_FALLBACK_SHELLS;
-  for (const fallback of fallbacks) {
-    if (!candidates.includes(fallback)) candidates.push(fallback);
-  }
+  candidates.push(...(platform === 'win32' ? WINDOWS_FALLBACK_SHELLS : POSIX_FALLBACK_SHELLS));
   return candidates;
+}
+
+/** Ordered shell candidates for `platform`, deduplicated so each shell is probed once. */
+export function shellCandidates(
+  settingsShell: string | null,
+  envShell: string | null | undefined = process.env.SHELL,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const candidates = rawShellCandidates(settingsShell, envShell, platform);
+  return candidates.filter((candidate, index) => candidates.indexOf(candidate) === index);
 }
 
 /**
@@ -84,5 +92,6 @@ export function resolveShell(
   for (const candidate of candidates) {
     if (shellExists(candidate)) return candidate;
   }
-  throw new RpcError('internal', `no usable shell found (tried ${candidates.join(', ')})`);
+  const tried = rawShellCandidates(settingsShell, envShell, process.platform);
+  throw new RpcError('internal', `no usable shell found (tried ${tried.join(', ')})`);
 }
