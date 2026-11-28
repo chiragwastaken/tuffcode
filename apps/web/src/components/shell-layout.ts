@@ -1,11 +1,23 @@
 import type { Project, Thread } from '@tuffcode/contracts';
 
-/** Width reserved for the native caption buttons (Windows 11 x64 titleBarOverlay). */
-export const WINDOW_CONTROLS_INSET_WIN32 = 140;
+/** The part of the titlebar the window controls overlay leaves to the page. */
+export interface TitlebarArea {
+  x: number;
+  width: number;
+}
 
-/** Right inset the header must keep free of controls for the platform's window chrome. */
-export function windowControlsInset(platform: string | null | undefined): number {
-  return platform === 'win32' ? WINDOW_CONTROLS_INSET_WIN32 : 0;
+/**
+ * Right inset the header must keep free for the native caption buttons: the gap
+ * between the titlebar area the overlay leaves to the page and the window edge. An
+ * absent or full-width area reserves nothing.
+ */
+export function windowControlsInset(
+  area: TitlebarArea | null | undefined,
+  viewportWidth: number,
+): number {
+  if (area === null || area === undefined) return 0;
+  const gap = viewportWidth - (area.x + area.width);
+  return Number.isFinite(gap) && gap > 0 ? Math.round(gap) : 0;
 }
 
 export type RootView =

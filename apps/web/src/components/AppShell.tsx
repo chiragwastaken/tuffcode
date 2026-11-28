@@ -56,6 +56,22 @@ function windowWidth(): number {
   return typeof window === 'undefined' ? 1280 : window.innerWidth;
 }
 
+interface OverlayGeometry {
+  getTitlebarAreaRect(): { x: number; y: number; width: number; height: number };
+}
+
+function isOverlayGeometry(value: unknown): value is OverlayGeometry {
+  if (typeof value !== 'object' || value === null) return false;
+  return typeof Reflect.get(value, 'getTitlebarAreaRect') === 'function';
+}
+
+/** The Window Controls Overlay API, or null when the platform has no native overlay. */
+function overlayGeometry(): OverlayGeometry | null {
+  if (typeof navigator === 'undefined') return null;
+  const overlay: unknown = Reflect.get(navigator, 'windowControlsOverlay');
+  return isOverlayGeometry(overlay) ? overlay : null;
+}
+
 export function AppShell() {
   const [sidebarOpen, setSidebarOpen] = useState(() => !isPhoneLayout(windowWidth()));
   const [dock, setDock] = useState<DockState>(() => loadDockState());
@@ -93,28 +109,27 @@ export function AppShell() {
 
   useNotifications();
 
+  // The native caption strip is measured, not assumed: the overlay reports the part of
+  // the titlebar left to the page, and the gap to the window edge is the inset. The CSS
+  // default keeps the env(titlebar-area-*) fallback for engines without the JS API.
   useLayoutEffect(() => {
     const element = document.documentElement;
-    const applyPlatform = (platform: string | undefined): void => {
-      if (!platform) return;
-      element.dataset.platform = platform;
-      element.style.setProperty('--window-controls-inset', `${windowControlsInset(platform)}px`);
+    const applyInset = (): void => {
+      const overlay = overlayGeometry();
+      if (overlay === null) {
+        element.style.removeProperty('--window-controls-inset');
+        return;
+      }
+      const area = overlay.getTitlebarAreaRect();
+      element.style.setProperty(
+        '--window-controls-inset',
+        `${windowControlsInset({ x: area.x, width: area.width }, window.innerWidth)}px`,
+      );
     };
-    if (bootstrap?.platform) {
-      applyPlatform(bootstrap.platform);
-      return;
-    }
-    let cancelled = false;
-    void window.tuffcode
-      ?.getBootstrap()
-      .then((info) => {
-        if (!cancelled) applyPlatform(info.platform);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [bootstrap?.platform]);
+    applyInset();
+    window.addEventListener('resize', applyInset);
+    return () => window.removeEventListener('resize', applyInset);
+  }, []);
 
   useEffect(() => {
     const onResize = (): void => setWidth(window.innerWidth);

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  WINDOW_CONTROLS_INSET_WIN32,
   isSettingsPath,
   resolveRootView,
   shellVisibility,
@@ -99,16 +98,23 @@ describe('resolveRootView', () => {
 });
 
 describe('windowControlsInset', () => {
-  it('reserves the caption button zone on win32', () => {
-    expect(windowControlsInset('win32')).toBe(140);
-    expect(WINDOW_CONTROLS_INSET_WIN32).toBe(140);
+  it('reserves the strip the overlay leaves for native caption buttons', () => {
+    expect(windowControlsInset({ x: 0, width: 987 }, 1100)).toBe(113);
   });
 
-  it('reserves nothing on other platforms', () => {
-    expect(windowControlsInset('darwin')).toBe(0);
-    expect(windowControlsInset('linux')).toBe(0);
-    expect(windowControlsInset(undefined)).toBe(0);
-    expect(windowControlsInset(null)).toBe(0);
+  it('reserves nothing without an overlay or when the area fills the window', () => {
+    expect(windowControlsInset(undefined, 1100)).toBe(0);
+    expect(windowControlsInset(null, 1100)).toBe(0);
+    expect(windowControlsInset({ x: 0, width: 1100 }, 1100)).toBe(0);
+  });
+
+  it('accounts for a left inset in the titlebar area', () => {
+    expect(windowControlsInset({ x: 80, width: 900 }, 1100)).toBe(120);
+  });
+
+  it('rounds fractional geometry and ignores an over-wide area', () => {
+    expect(windowControlsInset({ x: 0, width: 987.4 }, 1100)).toBe(113);
+    expect(windowControlsInset({ x: 0, width: 1200 }, 1100)).toBe(0);
   });
 });
 
