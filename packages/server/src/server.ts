@@ -32,6 +32,7 @@ import { createWarningLog, type DiagnosticsInput } from './diagnostics.js';
 import { createEventBus, type EventBus } from './events.js';
 import { createHttpServer as createHttpSurface } from './http.js';
 import { createLspManager } from './lsp/manager.js';
+import { createPostEditDiagnostics } from './lsp/post-edit.js';
 import { createMcpService, type McpService } from './mcp/service.js';
 import { createProvidersService, type ProvidersService } from './providers/service.js';
 import { createTerminalHandlers } from './pty/handlers.js';
@@ -171,6 +172,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const resolveCommand = createResolveCommand();
   // Servers stay lazy: nothing spawns until the diagnostics slice asks for a file.
   const lsp = createLspManager({ resolveCommand, logger });
+  // Read the setting per edit so turning it off takes effect without a restart.
+  const postEditDiagnostics = createPostEditDiagnostics({
+    manager: lsp,
+    enabled: () => repos.settings.get().lsp.postEdit,
+  });
   const warnings = createWarningLog();
   bus.subscribe((event) => {
     if (event.type === 'server.warning') warnings.push(event.payload.message);
@@ -228,6 +234,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     resolveCommand,
     extraTool: extraTools.run,
     mcpServers: () => mcp.launchMap(),
+    diagnostics: postEditDiagnostics,
     subagentControl: async (request) => {
       if (subagentsRef === undefined) throw new Error('subagent service is not ready');
       return subagentsRef.control(request);

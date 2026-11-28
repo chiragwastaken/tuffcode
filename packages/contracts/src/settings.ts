@@ -116,6 +116,14 @@ export const DEFAULT_NOTIFICATIONS: NotificationSettings = {
 /** Custom instructions are stored up to this length; the prompt budget is in the prompt package. */
 export const CUSTOM_INSTRUCTIONS_MAX_CHARS = 16000;
 
+export const LspSettingsSchema = z.object({
+  /** Append language server diagnostics to successful edit and write results. */
+  postEdit: z.boolean().default(true),
+});
+export type LspSettings = z.infer<typeof LspSettingsSchema>;
+
+export const DEFAULT_LSP_SETTINGS: LspSettings = { postEdit: true };
+
 const SettingsFields = {
   theme: ThemeSchema,
   shell: z.string().nullable(),
@@ -153,6 +161,7 @@ const SettingsFields = {
   showContextMeter: z.boolean(),
   paneLayout: z.unknown().optional(),
   remote: RemoteSettingsSchema,
+  lsp: LspSettingsSchema,
 };
 
 export const SettingsSchema = z.object({
@@ -197,6 +206,7 @@ export const SettingsSchema = z.object({
   showContextMeter: SettingsFields.showContextMeter.default(true),
   paneLayout: SettingsFields.paneLayout,
   remote: SettingsFields.remote.default(() => ({ ...DEFAULT_REMOTE_SETTINGS })),
+  lsp: SettingsFields.lsp.default(() => ({ ...DEFAULT_LSP_SETTINGS })),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

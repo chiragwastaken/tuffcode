@@ -1130,3 +1130,90 @@ describe('extra tool execution', () => {
     expect(result).toEqual({ output: 'unknown tool: deploy', isError: true });
   });
 });
+
+describe('post-write diagnostics', () => {
+  it('appends the port block to an edit and to a write', async () => {
+    const seen: { cwd: string; path: string; text: string }[] = [];
+    const withPort: AdapterDeps = {
+      ...deps,
+      diagnostics: async (input) => {
+        seen.push(input);
+        return 'diagnostics: no errors';
+      },
+    };
+    await writeFile(join(root, 'a.txt'), 'alpha' + LF);
+    const state = createToolSessionState();
+    await executeTool('read', { path: 'a.txt' }, context(), state, withPort);
+
+    const edit = await executeTool(
+      'edit',
+      { path: 'a.txt', old_string: 'alpha', new_string: 'beta' },
+      context(),
+      state,
+      withPort,
+    );
+    expect(edit.output).toBe(
+      'edited a.txt: replaced 1 occurrence(s)' + LF + LF + 'diagnostics: no errors',
+    );
+    expect(seen[0]).toEqual({ cwd: root, path: join(root, 'a.txt'), text: 'beta' + LF });
+
+    const write = await executeTool(
+      'write',
+      { path: 'b.txt', content: 'hello' + LF },
+      context(),
+      state,
+      withPort,
+    );
+    expect(write.output).toBe('wrote b.txt (6 bytes)' + LF + LF + 'diagnostics: no errors');
+    expect(seen[1]?.text).toBe('hello' + LF);
+  });
+
+  it('keeps a successful result when the port returns null or throws', async () => {
+    const nullPort: AdapterDeps = { ...deps, diagnostics: async () => null };
+    const throwingPort: AdapterDeps = {
+      ...deps,
+      diagnostics: async () => {
+        throw new Error('lsp exploded');
+      },
+    };
+    const state = createToolSessionState();
+
+    const written = await executeTool(
+      'write',
+      { path: 'a.txt', content: 'x' },
+      context(),
+      state,
+      nullPort,
+    );
+    expect(written).toEqual({ output: 'wrote a.txt (1 bytes)', isError: false });
+
+    const thrown = await executeTool(
+      'write',
+      { path: 'b.txt', content: 'y' },
+      context(),
+      state,
+      throwingPort,
+    );
+    expect(thrown).toEqual({ output: 'wrote b.txt (1 bytes)', isError: false });
+  });
+
+  it('does not call the port when the edit fails', async () => {
+    let calls = 0;
+    const withPort: AdapterDeps = {
+      ...deps,
+      diagnostics: async () => {
+        calls += 1;
+        return 'diagnostics: no errors';
+      },
+    };
+    const result = await executeTool(
+      'edit',
+      { path: 'missing.txt', old_string: 'a', new_string: 'b' },
+      context(),
+      createToolSessionState(),
+      withPort,
+    );
+    expect(result.isError).toBe(true);
+    expect(calls).toBe(0);
+  });
+});

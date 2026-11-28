@@ -70,6 +70,29 @@ function fail(output: string): ToolExecResult {
   return { output, isError: true };
 }
 
+/**
+ * Appends the harness diagnostics block to a successful write. A port that returns
+ * null or throws leaves the result untouched: diagnostics are a bonus, never a
+ * failure of the write that already succeeded.
+ */
+async function withDiagnostics(
+  output: string,
+  target: string,
+  text: string,
+  ctx: TurnContext,
+  deps: AdapterDeps,
+): Promise<string> {
+  const port = deps.diagnostics;
+  if (port === undefined) return output;
+  let block: string | null;
+  try {
+    block = await port({ cwd: ctx.cwd, path: target, text });
+  } catch {
+    return output;
+  }
+  return block === null ? output : output + LF + LF + block;
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -547,7 +570,7 @@ function countOccurrences(haystack: string, needle: string): number {
   }
 }
 
-const editTool: ToolExecutor = async (args, ctx, state) => {
+const editTool: ToolExecutor = async (args, ctx, state, deps) => {
   try {
     const target = resolvePath(ctx, args.path, 'path');
     const label = displayPath(ctx.cwd, target);
@@ -585,16 +608,25 @@ const editTool: ToolExecutor = async (args, ctx, state) => {
       const found = lfText.indexOf(oldLf);
       next = lfText.slice(0, found) + newLf + lfText.slice(found + oldLf.length);
     }
-    const outBytes = Buffer.from(applyEol(next, eol), 'utf8');
+    const outText = applyEol(next, eol);
+    const outBytes = Buffer.from(outText, 'utf8');
     await writeFile(target, outBytes);
     state.readSet.set(key, hashBytes(outBytes));
-    return ok(`edited ${label}: replaced ${replaced} occurrence(s)`);
+    return ok(
+      await withDiagnostics(
+        `edited ${label}: replaced ${replaced} occurrence(s)`,
+        target,
+        outText,
+        ctx,
+        deps,
+      ),
+    );
   } catch (error) {
     return fail(errorMessage(error));
   }
 };
 
-const writeTool: ToolExecutor = async (args, ctx, state) => {
+const writeTool: ToolExecutor = async (args, ctx, state, deps) => {
   try {
     const target = resolvePath(ctx, args.path, 'path');
     const label = displayPath(ctx.cwd, target);
@@ -608,10 +640,19 @@ const writeTool: ToolExecutor = async (args, ctx, state) => {
       if (existing !== null) eol = dominantEol(existing);
     }
     await mkdir(dirname(target), { recursive: true });
-    const bytes = Buffer.from(applyEol(content, eol), 'utf8');
+    const outText = applyEol(content, eol);
+    const bytes = Buffer.from(outText, 'utf8');
     await writeFile(target, bytes);
     state.readSet.set(readKey(target), hashBytes(bytes));
-    return ok(`wrote ${label} (${bytes.byteLength} bytes)`);
+    return ok(
+      await withDiagnostics(
+        `wrote ${label} (${bytes.byteLength} bytes)`,
+        target,
+        outText,
+        ctx,
+        deps,
+      ),
+    );
   } catch (error) {
     return fail(errorMessage(error));
   }
