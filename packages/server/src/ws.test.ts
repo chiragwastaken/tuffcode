@@ -347,6 +347,42 @@ describe('websocket transport', () => {
     }
   });
 
+  it('accepts an HTTPS proxy origin that names the public host', async () => {
+    const server = await boot(true, { publicUrl: 'https://box.ts.net' });
+    const token = await pairDevice(server);
+    const status = await rawUpgradeStatus(remotePortOf(server), {
+      Host: 'box.ts.net',
+      Origin: 'https://box.ts.net',
+      'x-forwarded-proto': 'https',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(status).toBe(101);
+  });
+
+  it('accepts an HTTPS proxy origin when the proxy rewrites Host to loopback', async () => {
+    const server = await boot(true, { publicUrl: 'https://box.ts.net' });
+    const token = await pairDevice(server);
+    const status = await rawUpgradeStatus(remotePortOf(server), {
+      Host: `127.0.0.1:${remotePortOf(server)}`,
+      Origin: 'https://box.ts.net',
+      'x-forwarded-proto': 'https',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(status).toBe(101);
+  });
+
+  it('still refuses a foreign HTTPS origin through the same proxy', async () => {
+    const server = await boot(true, { publicUrl: 'https://box.ts.net' });
+    const token = await pairDevice(server);
+    const status = await rawUpgradeStatus(remotePortOf(server), {
+      Host: 'box.ts.net',
+      Origin: 'https://evil.example',
+      'x-forwarded-proto': 'https',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(status).toBe(403);
+  });
+
   it('revokes a cookie session when the file token rotates', async () => {
     const server = await boot(true);
     const token = await pairDevice(server);
