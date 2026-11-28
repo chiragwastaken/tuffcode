@@ -1,5 +1,4 @@
-import { basename, isAbsolute } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { basename } from 'node:path';
 import type {
   ContentBlock,
   PermissionOption,
@@ -427,11 +426,12 @@ const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/;
 const WINDOWS_UNC_PATH = /^\\\\[^\\]/;
 
 /**
- * Builds a `file:` URL from an absolute path on any host. A Windows drive or UNC path is
- * recognized by its shape, not by the host platform, so a Windows project opened over a
- * share does not get the posix cwd prefixed. Relative paths are refused: the contract
- * gives attachment paths as absolute, and resolving against the wrong cwd is worse than
- * failing loudly.
+ * Builds a `file:` URL from an absolute path on any host. The input is classified by its
+ * own shape, never by the host platform: `pathToFileURL` resolves a leading `/` against
+ * the current drive on Windows, so every branch is encoded here. A Windows drive or UNC
+ * path therefore becomes the same URL on Linux, and a posix absolute path the same URL on
+ * Windows. Relative paths are refused: the contract gives attachment paths as absolute,
+ * and resolving against the wrong cwd is worse than failing loudly.
  */
 export function fileUrlForPath(path: string): string {
   if (WINDOWS_DRIVE_PATH.test(path)) {
@@ -442,7 +442,13 @@ export function fileUrlForPath(path: string): string {
     const [host, ...segments] = path.replace(/\\/g, '/').replace(/^\/+/, '').split('/');
     return `file://${host}/${segments.map(encodeURIComponent).join('/')}`;
   }
-  if (isAbsolute(path)) return pathToFileURL(path).href;
+  if (path.startsWith('/')) {
+    return `file://${path
+      .replace(/^\/+/, '/')
+      .split('/')
+      .map(encodeURIComponent)
+      .join('/')}`;
+  }
   throw new Error(`cannot build a file URL from a relative path: ${path}`);
 }
 
