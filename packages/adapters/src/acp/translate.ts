@@ -1,4 +1,4 @@
-import { basename } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
   ContentBlock,
@@ -423,6 +423,29 @@ export function translatePermissionRequest(
   };
 }
 
+const WINDOWS_DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+const WINDOWS_UNC_PATH = /^\\\\[^\\]/;
+
+/**
+ * Builds a `file:` URL from an absolute path on any host. A Windows drive or UNC path is
+ * recognized by its shape, not by the host platform, so a Windows project opened over a
+ * share does not get the posix cwd prefixed. Relative paths are refused: the contract
+ * gives attachment paths as absolute, and resolving against the wrong cwd is worse than
+ * failing loudly.
+ */
+export function fileUrlForPath(path: string): string {
+  if (WINDOWS_DRIVE_PATH.test(path)) {
+    const [drive, ...segments] = path.replace(/\\/g, '/').split('/');
+    return `file:///${drive}/${segments.map(encodeURIComponent).join('/')}`;
+  }
+  if (WINDOWS_UNC_PATH.test(path)) {
+    const [host, ...segments] = path.replace(/\\/g, '/').replace(/^\/+/, '').split('/');
+    return `file://${host}/${segments.map(encodeURIComponent).join('/')}`;
+  }
+  if (isAbsolute(path)) return pathToFileURL(path).href;
+  throw new Error(`cannot build a file URL from a relative path: ${path}`);
+}
+
 /**
  * Converts the turn text and attachments into ACP prompt content blocks. An image
  * becomes an `image` block when the agent declared the `image` prompt capability;
@@ -456,7 +479,7 @@ export function buildPromptBlocks(
     blocks.push({
       type: 'resource_link',
       name: basename(attachment.path),
-      uri: pathToFileURL(attachment.path).href,
+      uri: fileUrlForPath(attachment.path),
       ...(attachment.kind === 'image' ? { mimeType: attachment.mimeType ?? 'image/png' } : {}),
     });
   }
