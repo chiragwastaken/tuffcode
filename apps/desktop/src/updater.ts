@@ -199,7 +199,8 @@ async function promptRestart(version: string, window: BrowserWindow | null): Pro
     type: 'info' as const,
     title: 'Update ready',
     message: `Tuffcode ${version} is ready to install.`,
-    detail: 'Restart now to apply it. If you choose Later, it installs when you quit.',
+    detail:
+      'Restart now to apply it and relaunch Tuffcode. If you choose Later, it installs when you quit.',
     buttons: ['Restart now', 'Later'],
     defaultId: 0,
     cancelId: 1,
@@ -208,7 +209,13 @@ async function promptRestart(version: string, window: BrowserWindow | null): Pro
     window === null || window.isDestroyed()
       ? await dialog.showMessageBox(options)
       : await dialog.showMessageBox(window, options);
-  if (result.response === 0) autoUpdater.quitAndInstall();
+  if (result.response === 0) {
+    // BaseUpdater.quitAndInstall discards its isForceRunAfter argument unless isSilent
+    // is true, and installs with autoRunAppAfterInstall instead. Set that flag
+    // explicitly so the AppImage and deb updaters read true at install time.
+    autoUpdater.autoRunAppAfterInstall = true;
+    autoUpdater.quitAndInstall();
+  }
 }
 
 /** Runs one update check and reports what happened. Never throws. */

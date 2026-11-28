@@ -41,6 +41,7 @@ const updaterMock = vi.hoisted(() => {
     autoUpdater: {
       autoDownload: false,
       autoInstallOnAppQuit: false,
+      autoRunAppAfterInstall: false,
       allowPrerelease: false,
       allowDowngrade: false,
       // AppUpdater's channel setter always turns allowDowngrade on. Mirroring that here
@@ -62,7 +63,7 @@ const updaterMock = vi.hoisted(() => {
         >(),
       isUpdaterActive: vi.fn<() => boolean>(),
       setFeedURL: vi.fn<(options: { provider: string; url: string }) => void>(),
-      quitAndInstall: vi.fn<() => void>(),
+      quitAndInstall: vi.fn<(isSilent?: boolean, isForceRunAfter?: boolean) => void>(),
     },
   };
 });
@@ -140,6 +141,7 @@ beforeEach(() => {
   updaterMock.autoUpdater.autoInstallOnAppQuit = false;
   // Reset the channel first: its setter turns allowDowngrade on, so the flags are
   // cleared after it to give every test the same starting state.
+  updaterMock.autoUpdater.autoRunAppAfterInstall = false;
   updaterMock.autoUpdater.channel = null;
   updaterMock.autoUpdater.allowPrerelease = false;
   updaterMock.autoUpdater.allowDowngrade = false;
@@ -810,12 +812,29 @@ describe('setupUpdater', () => {
       type: 'info',
       title: 'Update ready',
       message: 'Tuffcode 0.1.4 is ready to install.',
-      detail: 'Restart now to apply it. If you choose Later, it installs when you quit.',
+      detail:
+        'Restart now to apply it and relaunch Tuffcode. If you choose Later, it installs when you quit.',
       buttons: ['Restart now', 'Later'],
       defaultId: 0,
       cancelId: 1,
     });
     expect(updaterMock.autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1);
+    expect(updaterMock.autoUpdater.quitAndInstall).toHaveBeenCalledWith();
+  });
+
+  it('sets autoRunAppAfterInstall before the install call reads it', async () => {
+    const { logger } = createLogger();
+    dialogMock.showMessageBox.mockResolvedValue({ response: 0 });
+    const seenAtInstall: boolean[] = [];
+    updaterMock.autoUpdater.quitAndInstall.mockImplementation(() => {
+      seenAtInstall.push(updaterMock.autoUpdater.autoRunAppAfterInstall);
+    });
+    setupUpdater(logger, { ...enabledOptions, getWindow: () => createWindow() });
+
+    updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(seenAtInstall).toEqual([true]);
   });
 
   it('keeps the update for quit when Later is chosen', async () => {
