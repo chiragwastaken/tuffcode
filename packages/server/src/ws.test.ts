@@ -371,6 +371,30 @@ describe('websocket transport', () => {
     expect(status).toBe(101);
   });
 
+  it('derives the upgrade scheme from a loopback proxy at a host other than the public one', async () => {
+    const server = await boot(true, { bindHost: '0.0.0.0', publicUrl: 'https://box.ts.net' });
+    const token = await pairDevice(server);
+    // The wildcard bind accepts this IP literal as Host, but the origin only matches
+    // when the forwarded scheme makes it the same origin as the request.
+    const host = `100.64.0.7:${remotePortOf(server)}`;
+    const accepted = await rawUpgradeStatus(remotePortOf(server), {
+      Host: host,
+      Origin: `https://${host}`,
+      'x-forwarded-proto': 'https',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(accepted).toBe(101);
+
+    // Without the forwarded scheme the listener is plain http, so the same host over
+    // https is a different origin and stays refused.
+    const refused = await rawUpgradeStatus(remotePortOf(server), {
+      Host: host,
+      Origin: `https://${host}`,
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(refused).toBe(403);
+  });
+
   it('still refuses a foreign HTTPS origin through the same proxy', async () => {
     const server = await boot(true, { publicUrl: 'https://box.ts.net' });
     const token = await pairDevice(server);
