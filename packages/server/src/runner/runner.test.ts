@@ -357,6 +357,21 @@ describe('thread runner', () => {
     );
     await ended;
 
+    // The event carried only inputTokens: every other count and the cost are pinned to
+    // their defaults, so the behavior holds before and after #89 adds the fields.
+    const usage = f.ctx.repos.turnUsage.listByThread('thr_a');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]).toMatchObject({
+      turnId,
+      inputTokens: 5,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      costUsd: null,
+      costSource: 'unknown',
+    });
+
     const rows = f.ctx.repos.events.since('thr_a', 0, 100);
     expect(rows.map((row) => row.type)).toEqual([
       'turn.started',
