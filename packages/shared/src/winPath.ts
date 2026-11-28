@@ -1,4 +1,5 @@
-import { isAbsolute, normalize, relative, resolve, sep } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
 const LONG_PATH_PREFIX = '\\\\?\\';
 const UNC_PREFIX = '\\\\';
@@ -35,15 +36,38 @@ export function toLongPath(input: string): string {
   return `${LONG_PATH_PREFIX}${normalized}`;
 }
 
-function canonical(input: string): string {
+/**
+ * Resolves a path that may not exist yet to its real form. Symlinks are followed, so a
+ * link inside a root that points elsewhere compares as its target. The nearest existing
+ * ancestor is resolved with `realpath` and the missing tail is re-appended, which also
+ * folds Windows 8.3 aliases (`RUNNER~1`) onto the directory they name.
+ */
+function realPath(input: string): string {
   const resolved = resolve(normalizePath(input));
-  return isWindows ? resolved.toLowerCase() : resolved;
+  const missing: string[] = [];
+  let current = resolved;
+  for (;;) {
+    try {
+      const real = realpathSync.native(current);
+      return normalizePath(join(real, ...missing.toReversed()));
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolved;
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+function canonical(input: string): string {
+  const real = realPath(input);
+  return isWindows ? real.toLowerCase() : real;
 }
 
 /**
  * True when `target` is `root` itself or a descendant of `root`. `..` segments are
- * resolved first, so an escaping relative path returns false. Case-insensitive on
- * Windows.
+ * resolved first and symlinks are followed, so an escaping relative path or a link that
+ * points outside the root returns false. Case-insensitive on Windows.
  */
 export function isInside(root: string, target: string): boolean {
   const base = canonical(root);
@@ -56,7 +80,9 @@ export function isInside(root: string, target: string): boolean {
 
 /**
  * Resolve `rel` against `root`, throwing when the result escapes the root. Used by
- * file tools that must never touch paths outside the worktree.
+ * file tools that must never touch paths outside the worktree. Containment compares real
+ * paths, so a symlink inside `root` that points outside is refused while one that
+ * resolves back inside still works.
  */
 export function resolveWithin(root: string, rel: string): string {
   const base = resolve(normalizePath(root));
