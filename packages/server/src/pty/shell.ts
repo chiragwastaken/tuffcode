@@ -4,8 +4,15 @@ import { RpcError } from '../errors.js';
 
 export type ShellExists = (command: string) => boolean;
 
-/** Fallback order from spec section 14, used after `settings.shell`. */
-export const FALLBACK_SHELLS: readonly string[] = ['pwsh.exe', 'powershell.exe', 'cmd.exe'];
+/** Windows fallback order from spec section 14, used after `settings.shell`. */
+export const WINDOWS_FALLBACK_SHELLS: readonly string[] = ['pwsh.exe', 'powershell.exe', 'cmd.exe'];
+
+/** POSIX fallback order, used after `settings.shell` and `$SHELL`. */
+export const POSIX_FALLBACK_SHELLS: readonly string[] = ['/bin/bash', '/bin/sh', '/bin/zsh'];
+
+/** Fallback order for the current platform, used after `settings.shell`. */
+export const FALLBACK_SHELLS: readonly string[] =
+  process.platform === 'win32' ? WINDOWS_FALLBACK_SHELLS : POSIX_FALLBACK_SHELLS;
 
 function isFile(path: string): boolean {
   try {
@@ -42,17 +49,38 @@ export function commandExists(command: string): boolean {
 }
 
 /**
- * Resolves the shell for a new pty: `settings.shell` when it exists, then
- * `pwsh.exe`, `powershell.exe`, `cmd.exe`. A configured shell that is not installed
- * falls through to the defaults instead of failing the open.
+ * Ordered shell candidates for `platform`: `settings.shell` when configured, then
+ * `$SHELL` on POSIX, then the platform fallbacks. Duplicates are dropped so the
+ * "tried" error lists each candidate once.
+ */
+export function shellCandidates(
+  settingsShell: string | null,
+  envShell: string | null | undefined = process.env.SHELL,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const candidates: string[] = [];
+  const configured = settingsShell?.trim() ?? '';
+  if (configured.length > 0) candidates.push(configured);
+  const fromEnv = platform === 'win32' ? '' : (envShell?.trim() ?? '');
+  if (fromEnv.length > 0) candidates.push(fromEnv);
+  const fallbacks = platform === 'win32' ? WINDOWS_FALLBACK_SHELLS : POSIX_FALLBACK_SHELLS;
+  for (const fallback of fallbacks) {
+    if (!candidates.includes(fallback)) candidates.push(fallback);
+  }
+  return candidates;
+}
+
+/**
+ * Resolves the shell for a new pty: `settings.shell` when it exists, then `$SHELL`
+ * on POSIX, then the platform fallback list. A configured shell that is not
+ * installed falls through to the defaults instead of failing the open.
  */
 export function resolveShell(
   settingsShell: string | null,
   shellExists: ShellExists = commandExists,
+  envShell: string | null | undefined = process.env.SHELL,
 ): string {
-  const configured = settingsShell?.trim() ?? '';
-  const candidates =
-    configured.length > 0 ? [configured, ...FALLBACK_SHELLS] : [...FALLBACK_SHELLS];
+  const candidates = shellCandidates(settingsShell, envShell);
   for (const candidate of candidates) {
     if (shellExists(candidate)) return candidate;
   }
