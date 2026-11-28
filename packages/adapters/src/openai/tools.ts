@@ -7,6 +7,7 @@ import type {
   ExtraToolName,
   ExtraToolRunner,
   PermissionMode,
+  ToolResultImage,
   TurnContext,
 } from '@tuffcode/contracts';
 import {
@@ -47,6 +48,11 @@ export interface ToolSessionState {
 export interface ToolExecResult {
   output: string;
   isError: boolean;
+  /**
+   * Images the tool produced, in memory only. The harness adapters inline them when the
+   * turn has vision and otherwise name them in a text note. Never persisted or logged.
+   */
+  images?: ToolResultImage[];
 }
 
 export type ToolExecutor = (

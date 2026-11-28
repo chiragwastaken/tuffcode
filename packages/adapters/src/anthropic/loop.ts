@@ -2,6 +2,7 @@ import type {
   AdapterDeps,
   AdapterEvent,
   ApprovalChoice,
+  ToolResultImage,
   TurnContext,
   TurnToolOptions,
 } from '@tuffcode/contracts';
@@ -10,8 +11,10 @@ import { newId } from '@tuffcode/shared';
 import {
   AnthropicRequestError,
   type AnthropicContentBlock,
+  type AnthropicImageBlock,
   type AnthropicMessage,
   type AnthropicRedactedThinkingBlock,
+  type AnthropicTextBlock,
   type AnthropicThinkingBlock,
   type AnthropicToolResultBlock,
   type AnthropicToolUseBlock,
@@ -40,6 +43,40 @@ import { isExtraToolName } from '../extra-tools.js';
 import { redactToolInput } from '../redact.js';
 
 const LF = String.fromCharCode(10);
+
+/** The note a non-vision model gets instead of an image it cannot see. */
+function skippedImageNotes(images: readonly ToolResultImage[]): string {
+  return images
+    .map(
+      (image, index) =>
+        `[Image skipped: ${image.name ?? `image ${index + 1}`} (${image.mediaType}); this model cannot receive images]`,
+    )
+    .join(LF);
+}
+
+/**
+ * Content for one `tool_result` block. Anthropic requires the tool result to answer its
+ * `tool_use` in the same user message, so the image block goes inside this block's
+ * content array rather than into a separate message.
+ */
+function toolResultContent(
+  result: ToolExecResult,
+  vision: boolean,
+): string | (AnthropicTextBlock | AnthropicImageBlock)[] {
+  const images = result.images ?? [];
+  if (images.length === 0) return result.output;
+  if (!vision) return `${result.output}${LF}${LF}${skippedImageNotes(images)}`;
+  const blocks: (AnthropicTextBlock | AnthropicImageBlock)[] = [
+    { type: 'text', text: result.output },
+  ];
+  for (const image of images) {
+    blocks.push({
+      type: 'image',
+      source: { type: 'base64', media_type: image.mediaType, data: image.data },
+    });
+  }
+  return blocks;
+}
 
 export interface RunTurnOptions {
   ctx: TurnContext;
@@ -540,7 +577,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
           batch.set(done.index, {
             type: 'tool_result',
             tool_use_id: block?.id ?? newId('call'),
-            content: done.result.output,
+            content: toolResultContent(done.result, ctx.vision),
             ...(done.result.isError ? { is_error: true } : {}),
           });
           yield {
@@ -622,7 +659,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
           toolResults.push({
             type: 'tool_result',
             tool_use_id: toolCallId,
-            content: result.output,
+            content: toolResultContent(result, ctx.vision),
             ...(result.isError ? { is_error: true } : {}),
           });
         }
