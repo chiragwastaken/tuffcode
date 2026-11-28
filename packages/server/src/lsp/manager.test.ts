@@ -1,11 +1,19 @@
 import { EventEmitter } from 'node:events';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LspChild, LspSpawn, LspSpawnOptions } from './client.js';
-import { createLspManager } from './manager.js';
+import { createLspManager, type LspManagerOptions } from './manager.js';
+
+/**
+ * Lifecycle tests pin the platform to linux: on win32 the client kills through
+ * `taskkill` instead of `child.kill`, which the fake child cannot observe. The
+ * Windows tree kill has its own test in client.test.ts with a mocked spawn.
+ */
+const createManager = (options: LspManagerOptions) =>
+  createLspManager(Object.assign({ platform: 'linux' as const }, options));
 
 interface FakeState {
   writes: Record<string, unknown>[];
@@ -230,7 +238,7 @@ describe('createLspManager', () => {
   it('spawns nothing until the first diagnostics request', async () => {
     const root = await tempWorktree();
     const { spawn, spawned } = createSpawn(defaultScript);
-    const manager = createLspManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
+    const manager = createManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
 
     expect(manager.stats()).toEqual({ servers: 0, keys: [] });
     expect(spawned).toHaveLength(0);
@@ -251,7 +259,7 @@ describe('createLspManager', () => {
     const real = await realpath(root);
     const filePath = join(real, 'a.ts');
     const { spawn, spawned } = createSpawn(defaultScript);
-    const manager = createLspManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
+    const manager = createManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
 
     await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 1;' });
     await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a: string = 1;' });
@@ -266,7 +274,7 @@ describe('createLspManager', () => {
     expect(writes[0]?.['params']).toMatchObject({
       processId: process.pid,
       rootUri: pathToFileURL(real).toString(),
-      workspaceFolders: [{ uri: pathToFileURL(real).toString(), name: real.split('/').at(-1) }],
+      workspaceFolders: [{ uri: pathToFileURL(real).toString(), name: basename(real) }],
     });
     expect(writes[2]?.['params']).toEqual({
       textDocument: {
@@ -287,7 +295,7 @@ describe('createLspManager', () => {
     const root = await tempWorktree();
     const filePath = join(await realpath(root), 'a.ts');
     const { spawn } = createSpawn(staleScript);
-    const manager = createLspManager({
+    const manager = createManager({
       resolveCommand: lspOnly,
       spawn,
       exitGraceMs: 0,
@@ -310,7 +318,7 @@ describe('createLspManager', () => {
       const root = await tempWorktree();
       const filePath = join(await realpath(root), 'a.ts');
       const { spawn, spawned } = createSpawn(versionedScript);
-      const manager = createLspManager({
+      const manager = createManager({
         resolveCommand: lspOnly,
         spawn,
         exitGraceMs: 0,
@@ -353,7 +361,7 @@ describe('createLspManager', () => {
     ]);
     const { spawn, spawned } = createSpawn(defaultScript);
     let clock = 1_000;
-    const manager = createLspManager({
+    const manager = createManager({
       resolveCommand: lspOnly,
       spawn,
       exitGraceMs: 0,
@@ -380,7 +388,7 @@ describe('createLspManager', () => {
     const root = await tempWorktree();
     const filePath = join(await realpath(root), 'a.ts');
     const { spawn, spawned } = createSpawn(versionedScript);
-    const manager = createLspManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
+    const manager = createManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
 
     await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 1;' });
     await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 2;' });
@@ -412,7 +420,7 @@ describe('createLspManager', () => {
       // Never answer initialize, so the cold start stays pending.
       if (message['method'] === 'initialize') return;
     });
-    const manager = createLspManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
+    const manager = createManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
     const controller = new AbortController();
 
     const pending = manager.diagnosticsFor({
@@ -442,7 +450,7 @@ describe('createLspManager', () => {
     ].join('\n');
     const runCommand = vi.fn(async () => ({ stdout }));
     const { spawn } = createSpawn(defaultScript);
-    const manager = createLspManager({
+    const manager = createManager({
       resolveCommand: tscOnly,
       spawn,
       runCommand,
@@ -477,7 +485,7 @@ describe('createLspManager', () => {
     const filePath = join(real, 'a.ts');
     const runCommand = vi.fn(async () => ({ stdout: 'a.ts(1,1): error TS2322: boom\n' }));
     const { spawn, spawned } = createSpawn(failingScript);
-    const manager = createLspManager({
+    const manager = createManager({
       resolveCommand: lspThenTsc,
       spawn,
       runCommand,
@@ -499,7 +507,7 @@ describe('createLspManager', () => {
   it('returns null for a language without a server and spawns nothing', async () => {
     const root = await tempWorktree();
     const { spawn, spawned } = createSpawn(defaultScript);
-    const manager = createLspManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
+    const manager = createManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
 
     expect(
       await manager.diagnosticsFor({ worktree: root, filePath: join(root, 'a.py'), text: '' }),
@@ -514,7 +522,7 @@ describe('createLspManager', () => {
     process.env.TUFFCODE_TOKEN = 'secret-token';
     try {
       const { spawn, calls } = createSpawn(defaultScript);
-      const manager = createLspManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
+      const manager = createManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
 
       await manager.diagnosticsFor({
         worktree: root,
@@ -540,7 +548,7 @@ describe('createLspManager', () => {
     const root = await tempWorktree();
     const filePath = join(root, 'a.ts');
     const { spawn, spawned } = createSpawn(defaultScript);
-    const manager = createLspManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
+    const manager = createManager({ resolveCommand: lspOnly, spawn, exitGraceMs: 0 });
 
     await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 1;' });
     await manager.dispose();

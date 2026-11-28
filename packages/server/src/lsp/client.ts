@@ -109,6 +109,7 @@ function defaultSpawn(
     cwd: options.cwd,
     env: options.env,
     windowsHide: true,
+    shell: false,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   // A write that races the child exit surfaces as EPIPE on stdin; without a
