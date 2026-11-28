@@ -104,6 +104,29 @@ describe('translateSessionUpdate', () => {
     ]);
   });
 
+  it('reports only the usage fields ACP sends', () => {
+    const update: SessionUpdate = {
+      sessionUpdate: 'usage_update',
+      used: 1200,
+      size: 200000,
+      cost: { amount: 0.012, currency: 'USD' },
+    };
+
+    const result = translateSessionUpdate(update, 'turn-1', emptyTranslationState);
+
+    expect(result.events).toEqual([
+      { type: 'usage', turnId: 'turn-1', inputTokens: 1200, costUsd: 0.012 },
+    ]);
+    // ACP reports context used and cost only; it has no cache or reasoning counts, so
+    // the adapter must not invent them.
+    expect(Object.keys(result.events[0] ?? {})).toEqual([
+      'type',
+      'turnId',
+      'inputTokens',
+      'costUsd',
+    ]);
+  });
+
   it('emits only appended text when a tool content collection grows', () => {
     const first: SessionUpdate = {
       sessionUpdate: 'tool_call_update',

@@ -243,7 +243,26 @@ describe('mapSdkMessage', () => {
 
     expect(events).toEqual([
       { type: 'text.delta', turnId: 'turn_1', text: 'Done.' },
-      { type: 'usage', turnId: 'turn_1', inputTokens: 1200, outputTokens: 85, costUsd: 0.0421 },
+      {
+        type: 'usage',
+        turnId: 'turn_1',
+        inputTokens: 1200,
+        outputTokens: 85,
+        cachedInputTokens: 900,
+        cacheWriteInputTokens: 100,
+        costUsd: 0.0421,
+      },
+    ]);
+  });
+
+  it('maps a result without cache counts to the plain usage only', () => {
+    const state = mappingState();
+    const events = loadFixture('usage-result-no-cache').flatMap((message) =>
+      mapSdkMessage(message, state),
+    );
+
+    expect(events).toEqual([
+      { type: 'usage', turnId: 'turn_1', inputTokens: 800, outputTokens: 40, costUsd: 0.011 },
     ]);
   });
 
