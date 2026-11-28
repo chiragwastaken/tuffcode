@@ -38,11 +38,11 @@ jobs:
       - name: Set version from tag
         shell: bash
         run: |
-          node -e "
+          VERSION="${GITHUB_REF_NAME#v}" node -e "
             const fs = require('node:fs');
             const file = 'apps/desktop/package.json';
             const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
-            pkg.version = process.env.GITHUB_REF_NAME.replace(/^v/, '');
+            pkg.version = process.env.VERSION;
             fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
           "
 
@@ -60,36 +60,176 @@ jobs:
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         run: pnpm --filter @tuffcode/desktop run build:win
 
-      # The release is created here, not by electron-builder, so a rerun on a
-      # tag whose release already exists is deterministic: reuse it when it is
-      # present and create it from the tag otherwise.
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            apps/desktop/dist/Tuffcode-Setup-*.exe
+            apps/desktop/dist/latest.yml
+            apps/desktop/dist/*.blockmap
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # A release must not carry a tree that fails its own gates.
+      - name: Check
+        run: pnpm check
+
+      - name: Test
+        run: pnpm test
+
+      - name: Set version from tag
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}" node -e "
+            const fs = require('node:fs');
+            const file = 'apps/desktop/package.json';
+            const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+            pkg.version = process.env.VERSION;
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
+          "
+
+      - name: Build server and renderer
+        run: |
+          pnpm build:server
+          pnpm --filter @tuffcode/desktop run build
+
+      # Same CLI overrides as the nightly workflow, so the asset names match
+      # whether or not PR #50's electron-builder.yml linux block is merged.
+      - name: Build AppImage and deb
+        run: |
+          pnpm --filter @tuffcode/desktop exec electron-builder --linux AppImage deb --publish never \
+            -c.linux.executableName=tuffcode \
+            -c.appImage.artifactName='Tuffcode-${version}-${arch}.AppImage' \
+            -c.deb.artifactName='Tuffcode_${version}_${arch}.deb'
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            apps/desktop/dist/Tuffcode-*.AppImage
+            apps/desktop/dist/Tuffcode_*.deb
+            apps/desktop/dist/latest-linux.yml
+            apps/desktop/dist/*.blockmap
+          if-no-files-found: error
+
+  # One publisher for both platforms: a release must never appear before
+  # latest-linux.yml exists, which a per-platform publish inside each build job
+  # cannot guarantee.
+  publish:
+    name: Publish release
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download both artifact sets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
       - name: Ensure release exists
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          prerelease=""
+          case "$GITHUB_REF_NAME" in
+            *-*) prerelease="--prerelease" ;;
+          esac
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft')
             echo "Release $GITHUB_REF_NAME already exists (draft: $draft); reusing it."
           else
             echo "Release $GITHUB_REF_NAME is missing; creating it."
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md."
+            gh release create "$GITHUB_REF_NAME" --verify-tag $prerelease \
+              --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md."
           fi
 
-      # Deterministic asset upload: --clobber replaces anything a previous run
-      # attached and adds whatever is missing.
+      # --clobber replaces anything a previous run attached and adds whatever is
+      # missing, so a rerun on the same tag is deterministic.
       - name: Upload release assets
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$GITHUB_REF_NAME" apps/desktop/dist/Tuffcode-Setup-*.exe apps/desktop/dist/latest.yml apps/desktop/dist/*.blockmap --clobber
+        run: |
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            dist/release-windows/* dist/release-linux/*
 
-      # Deleting and recreating a tag (v0.3.1) makes GitHub turn the existing
-      # release into a draft: the release object survives, the published flag
-      # does not. Assets then upload and verify fine while the release stays
-      # invisible to users and to electron-updater, so publishing gets its own
-      # step after the upload. An already published release is left untouched:
-      # no tag, asset, note or title change.
+      # Verify before publishing so a bad upload never becomes visible. The
+      # checksums are parsed out of the manifests and compared with the digest
+      # of the bytes that were just uploaded, not with the asset names alone.
+      - name: Verify assets and manifest checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          assets=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+          echo "Release $GITHUB_REF_NAME assets:"
+          printf '%s\n' "$assets"
+          missing=0
+          grep -Eq '^Tuffcode-Setup-.*\.exe$' <<<"$assets" || { echo "::error::missing Tuffcode-Setup-*.exe"; missing=1; }
+          grep -Eq '^Tuffcode-.*\.AppImage$' <<<"$assets" || { echo "::error::missing AppImage"; missing=1; }
+          grep -Eq '^Tuffcode_.*\.deb$' <<<"$assets" || { echo "::error::missing deb"; missing=1; }
+          for name in latest.yml latest-linux.yml; do
+            grep -qx "$name" <<<"$assets" || { echo "::error::missing $name"; missing=1; }
+          done
+          [ "$(grep -c '\.blockmap$' <<<"$assets")" -ge 2 ] || { echo "::error::expected a blockmap per platform"; missing=1; }
+          [ "$missing" -eq 0 ] || exit 1
+
+          # electron-updater stores the digest as base64 of the raw SHA-512, so
+          # convert sha512sum's hex before comparing.
+          verify_manifest() {
+            manifest=$1
+            file=$(awk '/^path:/{print $2}' "$manifest")
+            expected=$(awk '/^sha512:/{print $2}' "$manifest")
+            if [ -z "$file" ] || [ -z "$expected" ]; then
+              echo "::error::$manifest has no path or sha512"
+              return 1
+            fi
+            if [ ! -f "$file" ]; then
+              echo "::error::$manifest names $file, which is not in the asset set"
+              return 1
+            fi
+            actual=$(sha512sum "$file" | cut -d' ' -f1 | xxd -r -p | base64 -w0)
+            echo "$manifest: $file sha512 $actual"
+            if [ "$expected" != "$actual" ]; then
+              echo "::error::$file sha512 does not match $manifest"
+              return 1
+            fi
+          }
+
+          # Compare against the bytes the release actually serves, not the local
+          # build directory.
+          mkdir -p downloaded && cd downloaded
+          gh release download "$GITHUB_REF_NAME" --clobber
+          verify_manifest latest.yml
+          verify_manifest latest-linux.yml
+
+      # A draft is invisible to users and to electron-updater. Publishing gets
+      # its own step after the upload and the checksum check. An already
+      # published release is left untouched.
       - name: Publish release
         shell: bash
         env:
@@ -103,37 +243,15 @@ jobs:
             echo "Release $GITHUB_REF_NAME is already published; nothing to do."
           fi
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: tuffcode-windows-${{ github.ref_name }}
-          path: |
-            apps/desktop/dist/Tuffcode-Setup-*.exe
-            apps/desktop/dist/latest.yml
-            apps/desktop/dist/*.blockmap
-          if-no-files-found: error
-
-      # Fail the release if it is still a draft or any required asset is
-      # absent, and always print the state and assets that are present so a
-      # partial upload or an unpublished release is visible in the log.
-      - name: Verify release assets
+      - name: Verify published state
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft')
-          assets=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
-          echo "Release $GITHUB_REF_NAME (draft: $draft) assets:"
-          printf '%s\n' "$assets"
-          missing=0
+          pre=$(gh release view "$GITHUB_REF_NAME" --json isPrerelease --jq '.isPrerelease')
+          echo "Release $GITHUB_REF_NAME (draft: $draft, prerelease: $pre)"
           if [ "$draft" != "false" ]; then
             echo "::error::release $GITHUB_REF_NAME is still a draft (isDraft: $draft)"
-            missing=1
-          fi
-          grep -Eq '^Tuffcode-Setup-.*\.exe$' <<<"$assets" || { echo "::error::missing Tuffcode-Setup-*.exe"; missing=1; }
-          grep -Eq '^latest\.yml$' <<<"$assets" || { echo "::error::missing latest.yml"; missing=1; }
-          grep -Eq '\.blockmap$' <<<"$assets" || { echo "::error::missing blockmap"; missing=1; }
-          if [ "$missing" -ne 0 ]; then
-            echo "Release verification failed: the release is not published or assets are missing."
             exit 1
           fi
