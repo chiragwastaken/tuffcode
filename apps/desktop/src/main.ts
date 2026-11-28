@@ -33,6 +33,7 @@ import {
   WINDOW_CLOSE_CHANNEL,
   WINDOW_MINIMIZE_CHANNEL,
   WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
+  attachBrowserBridge,
   attachSecretBridge,
   createRetainer,
   deliverNotification,
@@ -42,6 +43,8 @@ import {
   parsePickFileRequest,
   parseTrayReport,
   type BootstrapInfo,
+  type BrowserHost,
+  type BrowserPage,
   type NotificationDelivery,
   type NotificationShowOutcome,
   type NotifyTestResult,
@@ -83,13 +86,19 @@ const currentDir = fileURLToPath(new URL('.', import.meta.url));
 const logger = createMainLogger();
 
 let mainWindow: BrowserWindow | null = null;
+let browserHost: BrowserHost | null = null;
 let server: RunningServer | null = null;
 let bootstrap: BootstrapInfo | null = null;
 
 // One shutdown path for a window close, a POSIX signal and a logind shutdown.
 const shutdown = createShutdownController({
   getServer: () => server,
-  stopServer: (running) => stopServer(running, logger),
+  // The bridge drives pages for the server child, so it is torn down with it.
+  stopServer: (running) => {
+    browserHost?.dispose();
+    browserHost = null;
+    return stopServer(running, logger);
+  },
   quit: () => app.quit(),
   logger,
 });
@@ -133,6 +142,36 @@ function linuxWindowIcon(): string | undefined {
     join(process.resourcesPath, 'icon.png'),
   ];
   return candidates.find((path) => existsSync(path));
+}
+
+/** The hidden page the browser bridge drives until the view slice (#67) owns one. */
+function createBrowserPage(): BrowserPage {
+  const window = new BrowserWindow({
+    show: false,
+    webPreferences: {
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+    },
+  });
+  const contents = window.webContents;
+  // Electron's webContents event overloads differ per name; the bridge only needs the signal.
+  const events = contents as unknown as { on(name: string, handler: () => void): void };
+  return {
+    loadURL: (url) => window.loadURL(url),
+    getURL: () => contents.getURL(),
+    getTitle: () => contents.getTitle(),
+    isLoading: () => contents.isLoading(),
+    canGoBack: () => contents.canGoBack(),
+    canGoForward: () => contents.canGoForward(),
+    on: (event, listener) => {
+      events.on(event, listener);
+    },
+    destroy: () => {
+      if (!window.isDestroyed()) window.destroy();
+    },
+  };
 }
 
 function createWindow(theme: ResolvedTheme): BrowserWindow {
@@ -590,6 +629,15 @@ async function bootstrapApplication(): Promise<void> {
   server = running;
   const secretStore = createSecretStore();
   attachSecretBridge(running.child, secretStore, logger);
+  browserHost = attachBrowserBridge(running.child, {
+    createPage: createBrowserPage,
+    notify: (message) => {
+      // Electron's utilityProcess message port has no targetOrigin; the rule targets window.postMessage.
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin
+      running.child.postMessage(message);
+    },
+    logger,
+  });
 
   const info = readBootstrap(running.port, secretStore.status());
   if (info === null) {

@@ -28,6 +28,7 @@ import {
 } from './auth.js';
 import { searchMemory } from './brain/search.js';
 import { createBrainStore } from './brain/store.js';
+import { createBrowserBridge, type Browser } from './browser/bridge.js';
 import { createRunningBudget } from './budget.js';
 import { createCommandHandlers } from './commands/handlers.js';
 import { recoverOrphanedGoals } from './council/recover.js';
@@ -80,7 +81,7 @@ export interface StartServerOptions {
   dbFile?: string;
   port?: number;
   writeServerJson?: boolean;
-  /** Electron's utilityProcess message port for the safeStorage bridge. */
+  /** Electron's utilityProcess message port for the safeStorage and browser bridges. */
   parentPort?: SecretPort;
   /** Handler maps owned by other slices, merged into the registry. */
   featureHandlers?: readonly RpcHandlers[];
@@ -105,6 +106,7 @@ export interface RunningServer {
   runner: Runner;
   providers: ProvidersService;
   secrets: Secrets;
+  browser: Browser;
   mcp: McpService;
   /** Effective remote access settings right now; replaced when the user saves. */
   readonly remote: RemoteSettings;
@@ -185,6 +187,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   // The bridge may answer slowly or never (a headless run has no port); the tool stays
   // absent until the read settles, and the read never rejects.
   void searchHolder.refresh().catch(() => undefined);
+  const browser = createBrowserBridge(options.parentPort);
   const resolveCommand = createResolveCommand();
   // Servers stay lazy: nothing spawns until the diagnostics slice asks for a file.
   const lsp = createLspManager({ resolveCommand, logger });
@@ -500,6 +503,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     await runner.disposeAll();
     mcp.dispose();
     secrets.dispose();
+    browser.dispose();
     await terminals.disposeAll();
     await lsp.dispose();
     await closeRemoteListener();
@@ -553,6 +557,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     runner,
     providers,
     secrets,
+    browser,
     mcp,
     get remote() {
       return remote;
