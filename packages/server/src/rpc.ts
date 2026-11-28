@@ -39,6 +39,7 @@ import {
   revertCheckpoint,
 } from './git/index.js';
 import { applyHunks, readThreadHunks } from './git/hunks.js';
+import { discoverInterfaces } from './interfaces.js';
 import { registerMcpRpc } from './mcp/rpc.js';
 import type { McpService } from './mcp/service.js';
 import { addProject, listProjects, refreshProject, removeProject } from './projects.js';
@@ -193,6 +194,9 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     deps.bus.emit({ kind: 'event', type: 'settings.updated', payload: settings });
     return settings;
   });
+  // Read only: the settings UI offers these addresses instead of free text. A paired
+  // device never calls it, so it stays out of REMOTE_ALLOWED_METHODS.
+  define('remote.interfaces', () => ({ candidates: discoverInterfaces() }));
 
   define('checkpoints.create', ({ threadId, label }) => {
     // The live turn is the one the checkpoint belongs to; between turns it stays null.

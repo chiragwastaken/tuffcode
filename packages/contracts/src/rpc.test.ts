@@ -626,6 +626,15 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     params: { providerId: 'prov-claude', refresh: true },
     result: { models: [model], source: 'sdk' },
   },
+  'remote.interfaces': {
+    params: {},
+    result: {
+      candidates: [
+        { name: 'eth0', address: '208.99.4.40', family: 'IPv4', class: 'lan' },
+        { name: 'docker0', address: '172.17.0.1', family: 'IPv4', class: 'virtual' },
+      ],
+    },
+  },
   'settings.get': { params: {}, result: DEFAULT_SETTINGS },
   'settings.set': {
     params: { patch: { theme: 'light', brainEnabled: false } },
@@ -877,6 +886,7 @@ const expectedMethods: RpcMethod[] = [
   'providers.remove',
   'providers.test',
   'providers.upsert',
+  'remote.interfaces',
   'settings.get',
   'settings.set',
   'skills.list',
@@ -986,8 +996,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 96 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(96);
+  it('exposes exactly 97 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(97);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);
