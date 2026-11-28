@@ -6,6 +6,7 @@ import { createSecretStore, SecretsCorruptError, SecretsUnavailableError } from 
 
 const safeStorageMock = vi.hoisted(() => ({
   isEncryptionAvailable: vi.fn<() => boolean>(),
+  getSelectedStorageBackend: vi.fn<() => string>(),
   encryptString: vi.fn<(value: string) => Buffer>(),
   decryptString: vi.fn<(value: Buffer) => string>(),
 }));
@@ -22,6 +23,7 @@ function temporaryStorePath(): string {
 
 beforeEach(() => {
   safeStorageMock.isEncryptionAvailable.mockReturnValue(true);
+  safeStorageMock.getSelectedStorageBackend.mockReturnValue('gnome_libsecret');
   safeStorageMock.encryptString.mockImplementation((value: string) =>
     Buffer.from(`encrypted:${Buffer.from(value, 'utf8').toString('base64')}`, 'utf8'),
   );
@@ -43,9 +45,53 @@ describe('createSecretStore', () => {
     const store = createSecretStore({ filePath });
 
     expect(store.available()).toBe(false);
+    expect(store.status()).toMatchObject({ available: false, backend: 'gnome_libsecret' });
     expect(() => store.write({ openai: 'sk-test' })).toThrow(SecretsUnavailableError);
+    expect(() => store.write({ openai: 'sk-test' })).toThrow(/gnome_libsecret/);
+    expect(() => store.write({ openai: 'sk-test' })).toThrow(/Start and unlock a keyring/);
     expect(existsSync(filePath)).toBe(false);
     expect(safeStorageMock.encryptString).not.toHaveBeenCalled();
+  });
+
+  it('refuses the basic_text backend even when encryption reports available', () => {
+    safeStorageMock.getSelectedStorageBackend.mockReturnValue('basic_text');
+    const filePath = temporaryStorePath();
+    const store = createSecretStore({ filePath });
+
+    expect(store.available()).toBe(false);
+    expect(store.status()).toMatchObject({ available: false, backend: 'basic_text' });
+    expect(store.status().error).toMatch(/basic_text/);
+    expect(store.status().error).toMatch(/Start and unlock a keyring/);
+    expect(() => store.write({ openai: 'sk-test' })).toThrow(/basic_text/);
+    expect(existsSync(filePath)).toBe(false);
+    expect(safeStorageMock.encryptString).not.toHaveBeenCalled();
+  });
+
+  it('refuses to read a basic_text store that already has a file', () => {
+    const filePath = temporaryStorePath();
+    createSecretStore({ filePath }).write({ openai: 'sk-test' });
+
+    safeStorageMock.getSelectedStorageBackend.mockReturnValue('basic_text');
+    const store = createSecretStore({ filePath });
+    expect(() => store.read()).toThrow(/basic_text/);
+  });
+
+  it.each(['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6', 'unknown'])(
+    'accepts the %s backend when encryption is available',
+    (backend) => {
+      safeStorageMock.getSelectedStorageBackend.mockReturnValue(backend);
+      const store = createSecretStore({ filePath: temporaryStorePath() });
+      expect(store.status()).toEqual({ available: true, backend, error: null });
+    },
+  );
+
+  it('reads the selected backend once per store', () => {
+    safeStorageMock.getSelectedStorageBackend.mockClear();
+    const store = createSecretStore({ filePath: temporaryStorePath() });
+    expect(safeStorageMock.getSelectedStorageBackend).toHaveBeenCalledTimes(1);
+
+    safeStorageMock.getSelectedStorageBackend.mockReturnValue('basic_text');
+    expect(store.status()).toEqual({ available: true, backend: 'gnome_libsecret', error: null });
   });
 
   it('encrypts the payload instead of writing plaintext', () => {
@@ -72,6 +118,7 @@ describe('createSecretStore', () => {
 
     safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
     expect(() => store.read()).toThrow(SecretsUnavailableError);
+    expect(() => store.read()).toThrow(/gnome_libsecret/);
   });
 
   it('reports corrupt payloads instead of returning garbage', () => {
