@@ -71,7 +71,8 @@ describe('createSecretStore', () => {
     expect(store.status()).toMatchObject({ available: false, backend: 'gnome_libsecret' });
     expect(() => store.write({ openai: 'sk-test' })).toThrow(SecretsUnavailableError);
     expect(() => store.write({ openai: 'sk-test' })).toThrow(/gnome_libsecret/);
-    expect(() => store.write({ openai: 'sk-test' })).toThrow(/Start and unlock a keyring/);
+    expect(() => store.write({ openai: 'sk-test' })).toThrow(/cannot encrypt secrets/);
+    expect(() => store.write({ openai: 'sk-test' })).toThrow(/unlock/i);
     expect(existsSync(filePath)).toBe(false);
     expect(safeStorageMock.encryptString).not.toHaveBeenCalled();
   });
@@ -83,7 +84,8 @@ describe('createSecretStore', () => {
     expect(store.available()).toBe(false);
     expect(store.status()).toMatchObject({ available: false, backend: 'basic_text' });
     expect(store.status().error).toMatch(/basic_text/);
-    expect(store.status().error).toMatch(/Start and unlock a keyring/);
+    expect(store.status().error).toMatch(/does not protect secrets/);
+    expect(store.status().error).toMatch(/unlock/i);
     expect(() => store.write({ openai: 'sk-test' })).toThrow(/basic_text/);
     expect(existsSync(filePath)).toBe(false);
     expect(safeStorageMock.encryptString).not.toHaveBeenCalled();
