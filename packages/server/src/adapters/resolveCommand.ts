@@ -1,15 +1,17 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { extname } from 'node:path';
+import { accessSync, constants, existsSync } from 'node:fs';
+import { delimiter, extname, join } from 'node:path';
 
 export type ResolveCommand = (name: string) => Promise<string | null>;
 
-/** Runs `where`/`which` and returns stdout. Injected in tests. */
+/** Runs `where`/`which`/`sh` and returns stdout. Injected in tests. */
 export type CommandProbe = (file: string, args: string[]) => Promise<string>;
 
 export interface ResolveCommandOptions {
   platform?: NodeJS.Platform;
   probe?: CommandProbe;
+  /** PATH used by the final scan; defaults to the process PATH. */
+  pathEnv?: string;
 }
 
 function defaultProbe(file: string, args: string[]): Promise<string> {
@@ -68,26 +70,54 @@ function windowsExecutable(output: string): string | null {
   return null;
 }
 
+/** Last resort when neither `which` nor `sh` can answer: look for an executable on PATH. */
+function scanPath(name: string, pathEnv: string): string | null {
+  for (const dir of pathEnv.split(delimiter)) {
+    if (dir.length === 0) continue;
+    const candidate = join(dir, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // not executable or not here; keep looking
+    }
+  }
+  return null;
+}
+
 /**
- * Locates an executable on PATH through `where` on Windows and `which` elsewhere.
- * Results, hits and misses alike, are cached per name so a turn never spawns the
- * lookup twice.
+ * Locates an executable on PATH. Windows uses `where`; posix tries `which`, then
+ * `sh -c 'command -v "$1"'`, then a PATH scan, because minimal images ship without
+ * `which`. Results, hits and misses alike, are cached per name so a turn never spawns
+ * the lookup twice.
  */
 export function createResolveCommand(options: ResolveCommandOptions = {}): ResolveCommand {
   const platform = options.platform ?? process.platform;
   const probe = options.probe ?? defaultProbe;
+  const pathEnv = options.pathEnv ?? process.env['PATH'] ?? process.env['Path'] ?? '';
   const cache = new Map<string, string | null>();
 
   return async (name) => {
     const cached = cache.get(name);
     if (cached !== undefined) return cached;
     let resolved: string | null = null;
-    try {
-      const output = await probe(platform === 'win32' ? 'where' : 'which', [name]);
-      resolved = platform === 'win32' ? windowsExecutable(output) : firstLine(output);
-    } catch {
-      resolved = null;
+    const attempts: ReadonlyArray<readonly [string, string[]]> =
+      platform === 'win32'
+        ? [['where', [name]]]
+        : [
+            ['which', [name]],
+            ['sh', ['-c', 'command -v "$1"', 'sh', name]],
+          ];
+    for (const [file, args] of attempts) {
+      try {
+        const output = await probe(file, args);
+        resolved = platform === 'win32' ? windowsExecutable(output) : firstLine(output);
+      } catch {
+        resolved = null;
+      }
+      if (resolved !== null) break;
     }
+    if (resolved === null && platform !== 'win32') resolved = scanPath(name, pathEnv);
     cache.set(name, resolved);
     return resolved;
   };
