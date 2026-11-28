@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures';
 import {
@@ -60,7 +61,11 @@ test('New chat opens the workspace dialog and runs in the project folder by defa
   })) as ThreadDetail;
   expect(thread.branch).toBeNull();
   expect(thread.worktreePath).not.toBeNull();
-  expect(normalize(thread.worktreePath ?? '')).toBe(normalize(workspace.projectPath));
+  // A Windows runner reports TEMP in its 8.3 short form while the app stores the
+  // realpath, so both sides resolve through the filesystem before comparing.
+  expect(normalize(realpathSync.native(thread.worktreePath ?? ''))).toBe(
+    normalize(realpathSync.native(workspace.projectPath)),
+  );
 
   // The pty opens on the thread's worktree path, so a folder thread's terminal is
   // the project checkout. Open it to prove the path is usable.
@@ -92,7 +97,9 @@ test('the worktree option creates an isolated branch outside the project', async
   const thread = (await rpc.request('threads.get', { id: threadId })) as ThreadDetail;
   expect(thread.branch).toBe(`tuffcode/${threadId}`);
   expect(thread.worktreePath).not.toBeNull();
-  expect(normalize(thread.worktreePath ?? '')).not.toBe(normalize(workspace.projectPath));
+  expect(normalize(realpathSync.native(thread.worktreePath ?? ''))).not.toBe(
+    normalize(realpathSync.native(workspace.projectPath)),
+  );
   await expect(page.getByTestId('thread-branch')).toHaveAttribute('title', `tuffcode/${threadId}`);
 });
 
