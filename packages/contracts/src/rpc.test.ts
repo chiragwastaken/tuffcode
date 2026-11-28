@@ -539,6 +539,20 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     result: reviewComment,
   },
   'comments.resolve': { params: { id: 'rc1', resolved: true }, result: reviewComment },
+  'git.checks': {
+    params: { threadId: 't1' },
+    result: {
+      checks: [
+        {
+          name: 'build',
+          state: 'SUCCESS',
+          bucket: 'pass',
+          link: 'https://github.com/tuffcode-net/tuffcode/actions/runs/1',
+          description: '',
+        },
+      ],
+    },
+  },
   'git.commit': {
     params: { threadId: 't1', message: 'feat: contracts' },
     result: { sha: 'abc123' },
@@ -852,6 +866,7 @@ const expectedMethods: RpcMethod[] = [
   'diff.hunks',
   'files.read',
   'files.tree',
+  'git.checks',
   'git.commit',
   'git.pr',
   'git.push',
@@ -996,8 +1011,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 97 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(97);
+  it('exposes exactly 98 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(98);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);

@@ -33,6 +33,7 @@ const IMPLEMENTED = [
   'diff.applyHunks',
   'diff.get',
   'diff.hunks',
+  'git.checks',
   'git.commit',
   'git.pr',
   'git.push',

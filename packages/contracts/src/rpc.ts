@@ -404,6 +404,21 @@ export const methods = {
     }),
     result: ReviewCommentSchema,
   },
+  'git.checks': {
+    params: threadIdParam,
+    result: z.object({
+      checks: z.array(
+        z.object({
+          name: z.string(),
+          state: z.string(),
+          bucket: z.string(),
+          link: z.string(),
+          description: z.string(),
+        }),
+      ),
+      warning: z.string().optional(),
+    }),
+  },
   'git.commit': {
     params: z.object({ threadId: IdSchema, message: z.string() }),
     result: z.object({ sha: z.string() }),
