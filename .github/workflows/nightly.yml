@@ -335,6 +335,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      # gh release resolves the repository from the checkout, and --target needs
+      # the commit locally, so the publish job checks out with full history even
+      # though it builds nothing. Same bug as release run 46203587641.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       # Separate directories keep the two SHA256SUMS files apart; each job
       # writes one covering its own artifacts.
       - name: Download both artifact sets
