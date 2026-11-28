@@ -316,18 +316,24 @@ describe('MCP stdio client', () => {
     expect(spawnControl.calls).toContainEqual({
       command: 'taskkill',
       args: ['/pid', '4242', '/T', '/F'],
-      options: { windowsHide: true },
+      options: { windowsHide: true, stdio: 'ignore' },
     });
     expect(fake.killCalls).toBe(0);
     expect(treeKill.unrefs).toBe(1);
   });
 
-  it('falls back to a plain kill off win32 or without a pid', async () => {
+  it('kills the process group off win32 and falls back to a direct kill without a pid', async () => {
     const offWindows = fakeChild();
     offWindows.child.pid = 4242;
     spawnControl.child = offWindows.child;
-    const linuxClient = createMcpClient(server(), { platform: 'linux' });
-    await linuxClient.close();
+    const groupKill = vi.spyOn(process, 'kill').mockReturnValue(true);
+    try {
+      const linuxClient = createMcpClient(server(), { platform: 'linux' });
+      await linuxClient.close();
+      expect(groupKill).toHaveBeenCalledWith(-4242, 'SIGKILL');
+    } finally {
+      groupKill.mockRestore();
+    }
     expect(offWindows.fake.killCalls).toBe(1);
     expect(spawnControl.calls.some((call) => call.command === 'taskkill')).toBe(false);
 
