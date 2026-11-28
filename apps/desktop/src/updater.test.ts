@@ -61,6 +61,7 @@ const updaterMock = vi.hoisted(() => {
           () => Promise<{ isUpdateAvailable: boolean; updateInfo: { version: string } } | null>
         >(),
       isUpdaterActive: vi.fn<() => boolean>(),
+      setFeedURL: vi.fn<(options: { provider: string; url: string }) => void>(),
       quitAndInstall: vi.fn<() => void>(),
     },
   };
@@ -145,6 +146,7 @@ beforeEach(() => {
   updaterMock.autoUpdater.checkForUpdates.mockReset();
   updaterMock.autoUpdater.isUpdaterActive.mockReset();
   updaterMock.autoUpdater.isUpdaterActive.mockReturnValue(true);
+  updaterMock.autoUpdater.setFeedURL.mockReset();
   updaterMock.autoUpdater.quitAndInstall.mockReset();
   appMock.getVersion.mockReset();
   appMock.getVersion.mockReturnValue('0.1.3');
@@ -253,6 +255,12 @@ describe('updaterEnabled', () => {
 
   it('is off outside a packaged build even without the opt-out flag', () => {
     expect(updaterEnabled({ env: {}, packaged: false })).toBe(false);
+  });
+
+  it('does not let the feed override enable updates in a dev run', () => {
+    expect(
+      updaterEnabled({ env: { TUFFCODE_UPDATE_URL: 'http://127.0.0.1:8080' }, packaged: false }),
+    ).toBe(false);
   });
 });
 
@@ -676,6 +684,66 @@ describe('checkNow', () => {
     expect(updaterMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
   });
 
+  it('points a packaged build at the override feed before checking', async () => {
+    const url = 'http://127.0.0.1:8080/updates';
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
+
+    await checkNow({
+      env: { TUFFCODE_UPDATE_URL: url },
+      packaged: true,
+      platform: 'win32',
+      channel: 'stable',
+    });
+
+    expect(updaterMock.autoUpdater.setFeedURL).toHaveBeenCalledWith({ provider: 'generic', url });
+    const feedCall = updaterMock.autoUpdater.setFeedURL.mock.invocationCallOrder[0];
+    const checkCall = updaterMock.autoUpdater.checkForUpdates.mock.invocationCallOrder[0];
+    expect(feedCall).toBeDefined();
+    expect(checkCall).toBeDefined();
+    expect(feedCall ?? Number.MAX_SAFE_INTEGER).toBeLessThan(checkCall ?? -1);
+  });
+
+  it('leaves the GitHub feed alone when the override is unset', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
+
+    await checkNow(enabledOptions);
+
+    expect(updaterMock.autoUpdater.setFeedURL).not.toHaveBeenCalled();
+  });
+
+  it('ignores an empty override', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
+
+    await checkNow({
+      env: { TUFFCODE_UPDATE_URL: '  ' },
+      packaged: true,
+      platform: 'win32',
+      channel: 'stable',
+    });
+
+    expect(updaterMock.autoUpdater.setFeedURL).not.toHaveBeenCalled();
+  });
+
+  it('does not redirect the feed when the build is not packaged', async () => {
+    const outcome = await checkNow({
+      env: { TUFFCODE_UPDATE_URL: 'http://127.0.0.1:8080' },
+      packaged: false,
+    });
+
+    expect(outcome.status).toBe('unavailable');
+    expect(updaterMock.autoUpdater.setFeedURL).not.toHaveBeenCalled();
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+
   it('reports the failure message when the feed throws', async () => {
     updaterMock.autoUpdater.checkForUpdates.mockRejectedValue(new Error('network down'));
 
@@ -802,6 +870,23 @@ describe('setupUpdater', () => {
       message: 'update check finished',
       fields: { status: 'current', version: '0.1.3', detail: 'Tuffcode 0.1.3 is up to date.' },
     });
+  });
+
+  it('applies the override feed before the launch check', async () => {
+    const { logger } = createLogger();
+    const url = 'http://127.0.0.1:8080/updates';
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
+    setupUpdater(logger, { ...enabledOptions, env: { TUFFCODE_UPDATE_URL: url } });
+
+    expect(updaterMock.autoUpdater.setFeedURL).toHaveBeenCalledWith({ provider: 'generic', url });
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(3000);
+
+    expect(updaterMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
   });
 
   it('sets the stored beta channel before the launch check runs', async () => {
