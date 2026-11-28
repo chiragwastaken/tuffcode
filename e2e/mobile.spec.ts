@@ -243,11 +243,20 @@ test('keeps the turn alive when the phone denies a tool', async ({ page }) => {
   await openThread(page);
   const input = page.getByTestId('composer-input');
   await expect(input).toBeEnabled({ timeout: 20_000 });
-  await input.fill('run-bash now');
+  // Projects share one seeded thread and the timeline is virtualized, so other pending
+  // cards can be mounted. Target the approval block that follows this test's own prompt.
+  const prompt = 'run-bash now ' + test.info().project.name;
+  await input.fill(prompt);
   await page.getByTestId('composer-send').click();
-  const card = page.getByTestId('approval-card');
+  const promptRow = page.locator('[data-block-key]').filter({ hasText: prompt }).last();
+  await expect(promptRow).toBeVisible({ timeout: 30_000 });
+  // The approval block is not always the immediate next block (a running tool group can
+  // sit between), so take the nearest following block that holds an approval card.
+  const card = promptRow
+    .locator("xpath=following-sibling::*[@data-block-key][.//*[@data-testid='approval-card']][1]")
+    .getByTestId('approval-card');
   await expect(card).toBeVisible({ timeout: 30_000 });
-  await page.getByTestId('approval-deny').click();
+  await card.getByTestId('approval-deny').click();
   await expect(card).toContainText('Denied');
   // The denial becomes a tool result and the turn keeps going, so the next assistant
   // message arrives and the composer is usable again.
@@ -321,7 +330,7 @@ test('pairs a second device and revoke cuts only that one', async ({ browser }) 
   try {
     const one = await first.newPage();
     const two = await second.newPage();
-    await pair(one);
+    await openPaired(one);
     await pair(two);
 
     const listed = await fetch(desktop('/remote/sessions'), {
@@ -361,7 +370,7 @@ test('disabling remote access cuts every paired device', async ({ browser }) => 
   try {
     const one = await first.newPage();
     const two = await second.newPage();
-    await pair(one);
+    await openPaired(one);
     await pair(two);
 
     const socket = desktopSocket();
@@ -412,11 +421,40 @@ test('disabling remote access cuts every paired device', async ({ browser }) => 
       patch: { remote: { ...remote, enabled: false } },
     });
     expect(saved['ok']).toBe(true);
-    socket.close();
 
     await expect.poll(async () => statusOf(one), { timeout: 10_000 }).not.toBe('open');
     await expect.poll(async () => statusOf(two), { timeout: 10_000 }).not.toBe('open');
     await expect(fetch(served('/health'))).rejects.toThrow();
+
+    // Every mobile project in one invocation shares this server, so turn remote access
+    // back on for the projects that run after this one. The persisted settings may hold
+    // the default port, so restore the address the harness actually bound.
+    const publicUrl = new URL(state().baseUrl);
+    const restored = await request('restore', 'settings.set', {
+      patch: {
+        remote: {
+          ...remote,
+          enabled: true,
+          bindHost: publicUrl.hostname,
+          port: state().remotePort,
+          publicUrl: state().baseUrl,
+        },
+      },
+    });
+    expect(restored['ok']).toBe(true);
+    await expect
+      .poll(
+        async () => {
+          try {
+            return (await fetch(served('/health'))).status;
+          } catch {
+            return 0;
+          }
+        },
+        { timeout: 10_000 },
+      )
+      .toBe(200);
+    socket.close();
   } finally {
     await first.close();
     await second.close();
