@@ -31,6 +31,17 @@ export interface NotifyRequest {
   silent?: boolean;
 }
 
+/**
+ * What the renderer reports for the tray. Ids and booleans only: the tray never needs a
+ * path, a URL or a secret, and the main process resolves the pairing link itself.
+ */
+export interface TrayReport {
+  runningThreadIds: string[];
+  keepInTray: boolean;
+  remoteEnabled: boolean;
+  awaitingApproval: boolean;
+}
+
 /** The options one notification is constructed with. */
 export interface NotificationShowOptions {
   title: string;
@@ -95,6 +106,10 @@ export interface TuffcodeBridge {
   minimizeWindow(): Promise<void>;
   toggleMaximizeWindow(): Promise<void>;
   closeWindow(): Promise<void>;
+  /** Tray state from the renderer; ids and booleans only, never paths or secrets. */
+  reportTrayState(report: TrayReport): void;
+  /** Main asks the renderer to interrupt every running turn. */
+  onTrayStopAll(callback: (threadIds: string[]) => void): () => void;
 }
 
 export const BOOTSTRAP_CHANNEL = 'bootstrap:get';
@@ -110,6 +125,8 @@ export const PICK_FILE_CHANNEL = 'dialog:pick-file';
 export const WINDOW_MINIMIZE_CHANNEL = 'window:minimize';
 export const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'window:toggle-maximize';
 export const WINDOW_CLOSE_CHANNEL = 'window:close';
+export const TRAY_STATE_CHANNEL = 'tray:state';
+export const TRAY_STOP_ALL_CHANNEL = 'tray:stop-all';
 
 /** Menu action prefix for a notification click: the renderer navigates to the rest. */
 export const NAVIGATE_ACTION_PREFIX = 'navigate:';
@@ -136,6 +153,30 @@ export function parseNotifyRequest(value: unknown): NotifyRequest | null {
     body,
     ...(route === undefined ? {} : { route }),
     silent: record['silent'] === true,
+  };
+}
+
+/** Thread ids are short and opaque; the tray only needs the list, not anything else. */
+const TRAY_THREAD_ID = /^[A-Za-z0-9_-]{1,120}$/;
+const MAX_TRAY_RUNS = 200;
+
+/**
+ * Validates a tray report from the renderer. Booleans default to false when absent, and
+ * a malformed or oversized id list is rejected so the tray menu cannot be flooded.
+ */
+export function parseTrayReport(value: unknown): TrayReport | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const ids = record['runningThreadIds'];
+  if (!Array.isArray(ids) || ids.length > MAX_TRAY_RUNS) return null;
+  if (!ids.every((id): id is string => typeof id === 'string' && TRAY_THREAD_ID.test(id))) {
+    return null;
+  }
+  return {
+    runningThreadIds: ids,
+    keepInTray: record['keepInTray'] === true,
+    remoteEnabled: record['remoteEnabled'] === true,
+    awaitingApproval: record['awaitingApproval'] === true,
   };
 }
 

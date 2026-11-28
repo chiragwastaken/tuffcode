@@ -1704,6 +1704,7 @@ describe('settings', () => {
       },
       keepAwake: false,
       lsp: { postEdit: true },
+      keepInTray: true,
       remote: {
         enabled: false,
         bindHost: '127.0.0.1',
