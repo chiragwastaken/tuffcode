@@ -48,6 +48,26 @@ function openSocketWithHeaders(
   return promise;
 }
 
+/**
+ * Connects while collecting frames from the first tick. A replayed warning can arrive in
+ * the same burst as the handshake, so attaching the listener after `open` would race it.
+ */
+function openCollecting(
+  url: string,
+  protocols: string[],
+): Promise<{ socket: WebSocket; frames: Frame[] }> {
+  const { promise, resolve, reject } = Promise.withResolvers<{
+    socket: WebSocket;
+    frames: Frame[];
+  }>();
+  const socket = new WebSocket(url, protocols);
+  const frames: Frame[] = [];
+  socket.on('message', (data) => frames.push(parseFrame(data)));
+  socket.once('open', () => resolve({ socket, frames }));
+  socket.once('error', reject);
+  return promise;
+}
+
 function rejectionStatus(url: string, protocol: string): Promise<number> {
   const { promise, resolve, reject } = Promise.withResolvers<number>();
   const socket = new WebSocket(url, [protocol]);
@@ -555,6 +575,38 @@ describe('websocket transport', () => {
     expect(phoneTypes).toContain('server.warning');
     expect(phoneTypes).not.toContain('terminal.data');
     expect(phoneTypes).not.toContain('provider.login.output');
+  });
+
+  it('replays a warning that predates the socket, once per connection', async () => {
+    const server = await boot();
+    // The boot-time bind failure: emitted before any renderer can connect.
+    server.bus.emit({
+      kind: 'event',
+      type: 'server.warning',
+      payload: {
+        message: 'Remote access could not listen on 0.0.0.0:4310 (EADDRINUSE).',
+        code: 'remote-bind-failed',
+      },
+    });
+
+    const first = await openCollecting(`ws://127.0.0.1:${server.port}/ws`, [
+      `tuffcode.bearer.${server.token}`,
+    ]);
+    sockets.push(first.socket);
+    // The reply is ordered after every frame the server sent on connect, so by the time
+    // it arrives a duplicated replay would already be in the collected frames.
+    expect((await rpc(first.socket, 'replay-1', 'app.health', {})).ok).toBe(true);
+    const firstWarnings = first.frames.filter((frame) => frame.type === 'server.warning');
+    expect(firstWarnings).toHaveLength(1);
+    expect(firstWarnings[0]?.payload).toMatchObject({ code: 'remote-bind-failed' });
+
+    first.socket.terminate();
+    const second = await openCollecting(`ws://127.0.0.1:${server.port}/ws`, [
+      `tuffcode.bearer.${server.token}`,
+    ]);
+    sockets.push(second.socket);
+    expect((await rpc(second.socket, 'replay-2', 'app.health', {})).ok).toBe(true);
+    expect(second.frames.filter((frame) => frame.type === 'server.warning')).toHaveLength(1);
   });
 
   it('broadcasts server events to connected clients', async () => {

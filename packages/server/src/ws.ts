@@ -5,6 +5,7 @@ import {
   REMOTE_SESSION_COOKIE,
   ServerResponseSchema,
   type RemoteSettings,
+  type ServerEvent,
   type ServerResponse,
   type Settings,
 } from '@tuffcode/contracts';
@@ -35,6 +36,11 @@ export interface WebSocketDeps {
    * listener remote access opened, so turning the feature off closes that door.
    */
   allowSessionAuth: boolean;
+  /**
+   * Bounded recent `server.warning` events, replayed to each new socket. A bind failure
+   * at boot happens before any renderer connects, so live delivery alone would lose it.
+   */
+  getRecentWarnings?: () => readonly ServerEvent[];
   sessionSweepMs?: number;
 }
 
@@ -242,6 +248,12 @@ export function attachWebSocket(server: Server, deps: WebSocketDeps): AttachedWe
           sessionId: resolved.sessionId,
           sessionToken: resolved.sessionToken,
         });
+        // Replay once per connection: a warning emitted before this socket existed
+        // would otherwise be invisible, and a later live frame must not repeat it.
+        for (const warning of deps.getRecentWarnings?.() ?? []) {
+          if (resolved.principal === 'remote' && !isRemoteEventAllowed(warning.type)) continue;
+          client.send(JSON.stringify(warning));
+        }
         client.on('close', () => {
           auth.delete(client);
           deps.sockets.unregister(client);
