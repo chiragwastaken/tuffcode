@@ -22,9 +22,14 @@ describe('projects service', () => {
     const project = await addProject(ctx.repos, repo);
     expect(project.name).toBe('demo-repo');
     expect(project.defaultBranch).toBe('main');
-    expect(project.path.toLowerCase()).toBe(
-      realpathSync.native(repo).replace(/\//g, '\\').toLowerCase(),
-    );
+    // The stored path must equal the real path. Windows stores backslashes and compares
+    // case-insensitively; posix compares exactly.
+    const real = realpathSync.native(repo);
+    if (process.platform === 'win32') {
+      expect(project.path.toLowerCase()).toBe(real.replace(/\//g, '\\').toLowerCase());
+    } else {
+      expect(project.path).toBe(real);
+    }
     expect(project.lastOpenedAt).not.toBeNull();
     expect(listProjects(ctx.repos).map((row) => row.id)).toEqual([project.id]);
   });
