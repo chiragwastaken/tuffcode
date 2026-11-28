@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { app, dialog, type BrowserWindow } from 'electron';
 // electron-updater is CommonJS; Node's ESM loader cannot see its named exports,
@@ -21,10 +23,16 @@ const LAUNCH_CHECK_DELAY_MS = 3000;
 
 const DISABLED_DETAIL = 'Updates are disabled in this build.';
 const BUSY_DETAIL = 'An update check is already in progress.';
+const UNSUPPORTED_LINUX_DETAIL =
+  'This Linux package cannot install updates. Use the AppImage or the deb package.';
 
 export interface UpdaterOptions {
   env?: Record<string, string | undefined>;
   packaged?: boolean;
+  /** Platform to evaluate; defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
+  /** Electron resources directory that may hold `package-type`; defaults to `process.resourcesPath`. */
+  resourcesPath?: string;
   /** Release channel; when omitted the stored setting is read from `dbFile`. */
   channel?: UpdateChannel;
   /** Settings database to read the channel from; defaults to the app's user data path. */
@@ -36,11 +44,39 @@ export interface SetupUpdaterOptions extends UpdaterOptions {
   checkOnStart?: boolean;
 }
 
-/** Updates run in packaged builds unless TUFFCODE_DISABLE_UPDATES=1 opts out. */
-export function updaterEnabled(options: UpdaterOptions = {}): boolean {
+/**
+ * The package type electron-builder writes to `resources/package-type` for fpm targets.
+ * Returns null when the file is absent, which is the AppImage and Windows case.
+ */
+function installedPackageType(options: UpdaterOptions): string | null {
+  const resourcesPath = options.resourcesPath ?? process.resourcesPath;
+  if (!resourcesPath) return null;
+  try {
+    return readFileSync(join(resourcesPath, 'package-type'), 'utf8').trim();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The reason a check cannot run, or null when it can. On Linux only an AppImage (APPIMAGE
+ * set at launch) and a deb package have an updater that can install a downloaded update;
+ * every other Linux package reports unavailable instead of surfacing a feed error.
+ */
+function updaterDisabledDetail(options: UpdaterOptions): string | null {
   const env = options.env ?? process.env;
   const packaged = options.packaged ?? app.isPackaged;
-  return packaged && env[DISABLE_UPDATES_ENV] !== '1';
+  if (!packaged || env[DISABLE_UPDATES_ENV] === '1') return DISABLED_DETAIL;
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'linux') return null;
+  if (env['APPIMAGE'] !== undefined) return null;
+  if (installedPackageType(options) === 'deb') return null;
+  return UNSUPPORTED_LINUX_DETAIL;
+}
+
+/** Updates run in packaged builds unless TUFFCODE_DISABLE_UPDATES=1 opts out. */
+export function updaterEnabled(options: UpdaterOptions = {}): boolean {
+  return updaterDisabledDetail(options) === null;
 }
 
 /**
@@ -116,8 +152,9 @@ async function promptRestart(version: string, window: BrowserWindow | null): Pro
 /** Runs one update check and reports what happened. Never throws. */
 export async function checkNow(options: UpdaterOptions = {}): Promise<UpdateCheckOutcome> {
   const checkedAt = new Date().toISOString();
-  if (!updaterEnabled(options)) {
-    return { status: 'unavailable', version: null, detail: DISABLED_DETAIL, checkedAt };
+  const disabledDetail = updaterDisabledDetail(options);
+  if (disabledDetail !== null) {
+    return { status: 'unavailable', version: null, detail: disabledDetail, checkedAt };
   }
 
   try {
