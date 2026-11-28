@@ -14,6 +14,7 @@ function message(id: string, threadId = 'thread-1'): Message {
   return {
     id,
     threadId,
+    turnId: null,
     role: 'user',
     content: id,
     createdAt: '2026-01-01T00:00:00.000Z',

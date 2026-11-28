@@ -181,6 +181,7 @@ export function recordTurnStart(repos: Repos, input: TurnStartInput): void {
     repos.messages.addIfAbsent({
       id: userMessageId(input.turnId),
       threadId: input.threadId,
+      turnId: input.turnId,
       role: 'user',
       content: input.text,
       ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
@@ -425,6 +426,7 @@ export function createRunner(deps: RunnerDeps): Runner {
     repos.messages.addIfAbsent({
       id: assistantMessageId(turnId),
       threadId,
+      turnId,
       role: 'assistant',
       content,
       createdAt: nowIso(),
@@ -963,6 +965,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         repos.messages.addIfAbsent({
           id: userMessageId(turnId),
           threadId: thread.id,
+          turnId,
           role: 'user',
           content: text,
           ...(stored.length === 0 ? {} : { attachments: stored }),
