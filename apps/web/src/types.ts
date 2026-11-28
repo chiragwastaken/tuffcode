@@ -67,6 +67,10 @@ export interface TuffcodeBridge {
   notifyTest?(request: NotifyRequest): Promise<NotifyTestResult>;
   setKeepAwake?(on: boolean): void;
   openExternal?(url: string): void;
+  /** Window caption controls; absent in a browser and in a preload older than this build. */
+  minimizeWindow?(): Promise<void>;
+  toggleMaximizeWindow?(): Promise<void>;
+  closeWindow?(): Promise<void>;
   /** Absent in a browser test harness and in a preload older than this build. */
   getPathForFile?(file: File): string;
 }
