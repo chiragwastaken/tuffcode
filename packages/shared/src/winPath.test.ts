@@ -143,4 +143,10 @@ describe('symlink containment', () => {
     expect(isInside(root, join(root, 'file-out.txt'))).toBe(false);
     expect(() => resolveWithin(root, 'file-out.txt')).toThrow(/escapes root/);
   });
+
+  it.runIf(!isWindows)('rejects a dangling link whose target would be created outside', () => {
+    symlinkSync(join(outside, 'created.txt'), join(root, 'dangling.txt'), 'file');
+    expect(isInside(root, join(root, 'dangling.txt'))).toBe(false);
+    expect(() => resolveWithin(root, 'dangling.txt')).toThrow(/escapes root/);
+  });
 });

@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 
 const LONG_PATH_PREFIX = '\\\\?\\';
@@ -38,24 +38,44 @@ export function toLongPath(input: string): string {
 
 /**
  * Resolves a path that may not exist yet to its real form. Symlinks are followed, so a
- * link inside a root that points elsewhere compares as its target. The nearest existing
- * ancestor is resolved with `realpath` and the missing tail is re-appended, which also
- * folds Windows 8.3 aliases (`RUNNER~1`) onto the directory they name.
+ * link inside a root that points elsewhere compares as its target, including a dangling
+ * link whose target would be created outside. The nearest existing ancestor is resolved
+ * with `realpath` and the missing tail is re-appended, which also folds Windows 8.3
+ * aliases (`RUNNER~1`) onto the directory they name.
  */
 function realPath(input: string): string {
   const resolved = resolve(normalizePath(input));
   const missing: string[] = [];
+  const seen = new Set<string>();
   let current = resolved;
   for (;;) {
+    const key = isWindows ? current.toLowerCase() : current;
+    if (seen.has(key)) return resolved;
+    seen.add(key);
     try {
       const real = realpathSync.native(current);
       return normalizePath(join(real, ...missing.toReversed()));
     } catch {
+      const link = readLink(current);
+      if (link !== null) {
+        // `realpath` refuses dangling and cyclic links, so follow the link text itself.
+        current = isAbsolute(link) ? normalizePath(link) : resolve(dirname(current), link);
+        continue;
+      }
       const parent = dirname(current);
       if (parent === current) return resolved;
       missing.push(basename(current));
       current = parent;
     }
+  }
+}
+
+/** Link target text for `path`, or null when it is not a symbolic link or junction. */
+function readLink(path: string): string | null {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return null;
   }
 }
 
