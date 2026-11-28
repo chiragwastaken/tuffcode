@@ -44,7 +44,7 @@ import { Sidebar } from './sidebar/Sidebar';
 import { ThreadActionDialogs } from './thread/thread-action-dialogs';
 import { ThreadModeSwitch } from './thread/ThreadModeSwitch';
 import { CONNECTION_META } from './connection-meta';
-import { shellVisibility, windowControlsInset } from './shell-layout';
+import { shellVisibility, windowControlsInsetStyle } from './shell-layout';
 import {
   COMPACT_WINDOW_PX,
   drawerInertsShell,
@@ -58,6 +58,8 @@ function windowWidth(): number {
 
 interface OverlayGeometry {
   getTitlebarAreaRect(): { x: number; y: number; width: number; height: number };
+  addEventListener?(type: 'geometrychange', listener: () => void): void;
+  removeEventListener?(type: 'geometrychange', listener: () => void): void;
 }
 
 function isOverlayGeometry(value: unknown): value is OverlayGeometry {
@@ -109,26 +111,51 @@ export function AppShell() {
 
   useNotifications();
 
-  // The native caption strip is measured, not assumed: the overlay reports the part of
-  // the titlebar left to the page, and the gap to the window edge is the inset. The CSS
-  // default keeps the env(titlebar-area-*) fallback for engines without the JS API.
+  // #115 reads this to pick the shell family for quoted commands, so keep writing it
+  // from the bootstrap platform even though the inset no longer needs it.
+  useLayoutEffect(() => {
+    const element = document.documentElement;
+    const applyPlatform = (platform: string | undefined): void => {
+      if (!platform) return;
+      element.dataset.platform = platform;
+    };
+    if (bootstrap?.platform) {
+      applyPlatform(bootstrap.platform);
+      return;
+    }
+    let cancelled = false;
+    void window.tuffcode
+      ?.getBootstrap()
+      .then((info) => {
+        if (!cancelled) applyPlatform(info.platform);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [bootstrap?.platform]);
+
+  // The native caption strip is measured, not assumed. Chromium answers with a zero
+  // rect before the overlay is laid out, so that answer clears the property and the
+  // capped CSS env fallback applies until the next frame or geometrychange re-measures.
   useLayoutEffect(() => {
     const element = document.documentElement;
     const applyInset = (): void => {
       const overlay = overlayGeometry();
-      if (overlay === null) {
-        element.style.removeProperty('--window-controls-inset');
-        return;
-      }
-      const area = overlay.getTitlebarAreaRect();
-      element.style.setProperty(
-        '--window-controls-inset',
-        `${windowControlsInset({ x: area.x, width: area.width }, window.innerWidth)}px`,
-      );
+      const value = windowControlsInsetStyle(overlay?.getTitlebarAreaRect(), window.innerWidth);
+      if (value === null) element.style.removeProperty('--window-controls-inset');
+      else element.style.setProperty('--window-controls-inset', value);
     };
     applyInset();
+    const frame = requestAnimationFrame(applyInset);
     window.addEventListener('resize', applyInset);
-    return () => window.removeEventListener('resize', applyInset);
+    const overlay = overlayGeometry();
+    overlay?.addEventListener?.('geometrychange', applyInset);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize', applyInset);
+      overlay?.removeEventListener?.('geometrychange', applyInset);
+    };
   }, []);
 
   useEffect(() => {
