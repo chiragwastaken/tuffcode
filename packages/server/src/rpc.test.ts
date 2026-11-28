@@ -53,6 +53,7 @@ const IMPLEMENTED = [
   'settings.set',
   'skills.list',
   'skills.read',
+  'threads.active',
   'threads.approve',
   'threads.context',
   'threads.create',
@@ -64,6 +65,8 @@ const IMPLEMENTED = [
   'threads.list',
   'threads.search',
   'threads.send',
+  'threads.steer',
+  'threads.steerCancel',
   'threads.update',
 ];
 
