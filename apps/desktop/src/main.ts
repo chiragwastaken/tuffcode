@@ -54,7 +54,7 @@ import {
   spawnCli,
 } from './cli';
 import { createShutdownController, installShutdownSources } from './lifecycle';
-import { createApplicationMenu } from './menu';
+import { createApplicationMenu, popupApplicationMenu } from './menu';
 import { createSecretStore, type SecretStatus } from './secrets';
 import {
   readServerConnection,
@@ -135,6 +135,9 @@ function createWindow(theme: ResolvedTheme): BrowserWindow {
     show: false,
     titleBarStyle: 'hidden',
     titleBarOverlay,
+    // A frameless Linux window cannot show a native menu bar, so keep it hidden and
+    // serve the menu through the Alt popup below.
+    autoHideMenuBar: process.platform === 'linux',
     webPreferences: {
       preload: join(currentDir, '../preload/preload.cjs'),
       sandbox: true,
@@ -154,6 +157,24 @@ function createWindow(theme: ResolvedTheme): BrowserWindow {
   window.webContents.on('will-navigate', (event, url) => {
     if (url !== window.webContents.getURL()) event.preventDefault();
   });
+
+  if (process.platform === 'linux') {
+    // Electron cannot render a menu bar in a frameless window, so a lone Alt opens the
+    // application menu as a popup below the title strip. A chord such as Alt+Tab does
+    // not open it.
+    let altChord = false;
+    window.webContents.on('before-input-event', (event, input) => {
+      if (input.key === 'Alt') {
+        if (input.type === 'keyDown') altChord = false;
+        if (input.type === 'keyUp' && !altChord) {
+          event.preventDefault();
+          popupApplicationMenu(window);
+        }
+        return;
+      }
+      if (input.alt) altChord = true;
+    });
+  }
 
   return window;
 }
