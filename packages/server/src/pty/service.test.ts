@@ -219,6 +219,50 @@ describe('TerminalService', () => {
     expect(service.get('term_missing')).toBeUndefined();
   });
 
+  it('loads the pty backend on first open, after thread validation', () => {
+    let loads = 0;
+    const lazy = new TerminalService({
+      repos: ctx.repos,
+      onData: () => undefined,
+      loadPty: () => {
+        loads += 1;
+        throw new Error('cannot load node-pty');
+      },
+    });
+    expect(loads).toBe(0);
+    expect(errorCode(() => lazy.open('thr_missing', 80, 24))).toBe('not-found');
+    expect(loads).toBe(0);
+
+    const worktree = join(ctx.env.root, 'wt-lazy-pty');
+    mkdirSync(worktree, { recursive: true });
+    addThread(ctx, 'thr_lazy_pty', worktree);
+    expect(errorCode(() => lazy.open('thr_lazy_pty', 80, 24))).toBe('internal');
+    expect(loads).toBe(1);
+  });
+
+  it('degrades with one warning and a recoverable error when the pty backend cannot load', () => {
+    const warnings: string[] = [];
+    const broken = new TerminalService({
+      repos: ctx.repos,
+      onData: () => undefined,
+      loadPty: () => {
+        throw new Error('cannot load node-pty');
+      },
+      onWarning: (message) => warnings.push(message),
+    });
+    const worktree = join(ctx.env.root, 'wt-broken-pty');
+    mkdirSync(worktree, { recursive: true });
+    addThread(ctx, 'thr_broken_pty', worktree);
+
+    expect(errorCode(() => broken.open('thr_broken_pty', 80, 24))).toBe('internal');
+    expect(() => broken.open('thr_broken_pty', 80, 24)).toThrow(RpcError);
+    expect(() => broken.open('thr_broken_pty', 80, 24)).toThrow(
+      /pty backend unavailable: cannot load node-pty/,
+    );
+    expect(warnings).toEqual(['pty backend unavailable: cannot load node-pty']);
+    expect(broken.size).toBe(0);
+  });
+
   it.runIf(hasConfiguredShell)('honors settings.shell over the fallback order', async () => {
     const worktree = join(ctx.env.root, 'wt-settings');
     mkdirSync(worktree, { recursive: true });
