@@ -3,6 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Logger } from '@tuffcode/shared';
+import type { ResolvedUpdateFileInfo, UpdateInfo } from 'electron-updater';
+// The package root is mocked below; these deep imports keep the real provider logic
+// available so the feed file name is pinned against electron-updater, not a copy.
+import { Provider } from 'electron-updater/out/providers/Provider.js';
+import { getChannelFilename } from 'electron-updater/out/util.js';
 import type { BrowserWindow } from 'electron';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -13,6 +18,7 @@ import {
   setupUpdater,
   storedUpdateChannel,
   updaterEnabled,
+  type UpdateChannel,
 } from './updater';
 
 const appMock = vi.hoisted(() => ({
@@ -34,6 +40,7 @@ const updaterMock = vi.hoisted(() => {
       autoDownload: false,
       autoInstallOnAppQuit: false,
       allowPrerelease: false,
+      allowDowngrade: false,
       channel: null as string | null,
       on: (event: string, handler: (payload: unknown) => void): void => {
         handlers.set(event, handler);
@@ -103,6 +110,7 @@ beforeEach(() => {
   updaterMock.autoUpdater.autoDownload = false;
   updaterMock.autoUpdater.autoInstallOnAppQuit = false;
   updaterMock.autoUpdater.allowPrerelease = false;
+  updaterMock.autoUpdater.allowDowngrade = false;
   updaterMock.autoUpdater.channel = null;
   updaterMock.autoUpdater.checkForUpdates.mockReset();
   updaterMock.autoUpdater.quitAndInstall.mockReset();
@@ -163,12 +171,16 @@ describe('storedUpdateChannel', () => {
     expect(storedUpdateChannel(settingsDb([['updateChannel', '"beta"']]))).toBe('beta');
   });
 
+  it('reads a stored nightly channel', () => {
+    expect(storedUpdateChannel(settingsDb([['updateChannel', '"nightly"']]))).toBe('nightly');
+  });
+
   it('reads a stored stable channel', () => {
     expect(storedUpdateChannel(settingsDb([['updateChannel', '"stable"']]))).toBe('stable');
   });
 
   it('defaults to stable for an unknown value', () => {
-    expect(storedUpdateChannel(settingsDb([['updateChannel', '"nightly"']]))).toBe('stable');
+    expect(storedUpdateChannel(settingsDb([['updateChannel', '"canary"']]))).toBe('stable');
     expect(storedUpdateChannel(settingsDb([['updateChannel', 'not json']]))).toBe('stable');
   });
 
@@ -199,13 +211,73 @@ describe('applyUpdateChannel', () => {
 
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(false);
     expect(updaterMock.autoUpdater.channel).toBe('latest');
+    // electron-updater turns downgrades on with the channel; stable turns it back off.
+    expect(updaterMock.autoUpdater.allowDowngrade).toBe(false);
   });
 
-  it('allows prereleases on the beta feed', () => {
+  it('disallows the downgrade the packaged 0.3.3 log reported', () => {
+    // AppUpdater logs "downgrade is ${allowDowngrade ? 'allowed' : 'disallowed'}", so a
+    // stable client must end with the flag off even though setting the channel turned it on.
+    applyUpdateChannel('stable');
+
+    expect(updaterMock.autoUpdater.allowDowngrade).toBe(false);
+  });
+
+  it('allows prereleases and downgrades on the beta feed', () => {
     applyUpdateChannel('beta');
 
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(true);
     expect(updaterMock.autoUpdater.channel).toBe('beta');
+    expect(updaterMock.autoUpdater.allowDowngrade).toBe(true);
+  });
+
+  it('allows prereleases and downgrades on the nightly feed', () => {
+    applyUpdateChannel('nightly');
+
+    expect(updaterMock.autoUpdater.allowPrerelease).toBe(true);
+    expect(updaterMock.autoUpdater.channel).toBe('nightly');
+    expect(updaterMock.autoUpdater.allowDowngrade).toBe(true);
+  });
+
+  it('pins the feed file name per platform for every channel', () => {
+    // The real provider class supplies electron-updater's platform suffix, so this
+    // pins the library rule instead of a copy of it.
+    class TestProvider extends Provider<UpdateInfo> {
+      constructor(platform: 'linux' | 'win32') {
+        super({ platform, isUseMultipleRangeRequest: false, executor: {} as never });
+      }
+      fileFor(channel: string): string {
+        return getChannelFilename(this.getCustomChannelName(channel));
+      }
+      async getLatestVersion(): Promise<UpdateInfo> {
+        throw new Error('unused');
+      }
+      resolveFiles(): ResolvedUpdateFileInfo[] {
+        return [];
+      }
+    }
+    const linux = new TestProvider('linux');
+    const windows = new TestProvider('win32');
+    const expected: Array<[UpdateChannel, string, string]> = [
+      ['stable', 'latest-linux.yml', 'latest.yml'],
+      ['beta', 'beta-linux.yml', 'beta.yml'],
+      ['nightly', 'nightly-linux.yml', 'nightly.yml'],
+    ];
+
+    // Pin the architecture so an arm64 runner does not change the linux suffix.
+    const previous = process.env['TEST_UPDATER_ARCH'];
+    process.env['TEST_UPDATER_ARCH'] = 'x64';
+    try {
+      for (const [channel, linuxFile, windowsFile] of expected) {
+        applyUpdateChannel(channel);
+        const feed = updaterMock.autoUpdater.channel ?? '';
+        expect(linux.fileFor(feed), `${channel} on linux`).toBe(linuxFile);
+        expect(windows.fileFor(feed), `${channel} on windows`).toBe(windowsFile);
+      }
+    } finally {
+      if (previous === undefined) delete process.env['TEST_UPDATER_ARCH'];
+      else process.env['TEST_UPDATER_ARCH'] = previous;
+    }
   });
 });
 
@@ -239,6 +311,33 @@ describe('checkNow', () => {
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(true);
     expect(updaterMock.autoUpdater.channel).toBe('beta');
     expect(updaterMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it('follows the stored nightly channel before reading the feed', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      updateInfo: { version: '0.2.0-nightly.3' },
+    });
+    const dbFile = settingsDb([['updateChannel', '"nightly"']]);
+
+    await checkNow({ env: {}, packaged: true, dbFile });
+
+    expect(updaterMock.autoUpdater.allowPrerelease).toBe(true);
+    expect(updaterMock.autoUpdater.channel).toBe('nightly');
+    expect(updaterMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers stable again after a nightly check', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+    updaterMock.autoUpdater.allowPrerelease = true;
+    updaterMock.autoUpdater.allowDowngrade = true;
+    updaterMock.autoUpdater.channel = 'nightly';
+    const dbFile = settingsDb([['updateChannel', '"stable"']]);
+
+    await checkNow({ env: {}, packaged: true, dbFile });
+
+    expect(updaterMock.autoUpdater.allowPrerelease).toBe(false);
+    expect(updaterMock.autoUpdater.allowDowngrade).toBe(false);
+    expect(updaterMock.autoUpdater.channel).toBe('latest');
   });
 
   it('follows the stored stable channel before reading the feed', async () => {
@@ -399,6 +498,15 @@ describe('setupUpdater', () => {
 
     await vi.advanceTimersByTimeAsync(3000);
     expect(updaterMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it('sets the stored nightly channel before the launch check runs', () => {
+    const { logger } = createLogger();
+    const dbFile = settingsDb([['updateChannel', '"nightly"']]);
+    setupUpdater(logger, { env: {}, packaged: true, dbFile });
+
+    expect(updaterMock.autoUpdater.allowPrerelease).toBe(true);
+    expect(updaterMock.autoUpdater.channel).toBe('nightly');
   });
 
   it('sets the stable channel before the launch check runs', async () => {

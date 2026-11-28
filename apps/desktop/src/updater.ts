@@ -11,7 +11,7 @@ const { autoUpdater } = electronUpdater;
 export const DISABLE_UPDATES_ENV = 'TUFFCODE_DISABLE_UPDATES';
 
 /** The release channel a build follows; mirrors the stored `updateChannel` setting. */
-export type UpdateChannel = 'stable' | 'beta';
+export type UpdateChannel = 'stable' | 'beta' | 'nightly';
 
 /** electron-updater's name for the feed that carries published releases. */
 const STABLE_FEED = 'latest';
@@ -73,7 +73,7 @@ export function storedUpdateChannel(dbFile: string): UpdateChannel {
     const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('updateChannel');
     if (row === undefined) return 'stable';
     const stored: unknown = JSON.parse(String(row['value']));
-    return stored === 'beta' ? 'beta' : 'stable';
+    return stored === 'beta' || stored === 'nightly' ? stored : 'stable';
   } catch {
     return 'stable';
   } finally {
@@ -88,12 +88,18 @@ export function resolveUpdateChannel(options: UpdaterOptions = {}): UpdateChanne
 
 /**
  * Points electron-updater at the channel before a check. Stable reads the published
- * `latest` feed and refuses prereleases; beta allows them, so prerelease builds are
- * offered alongside published ones.
+ * `latest` feed, refuses prereleases and refuses downgrades. Beta and nightly allow
+ * both, so prerelease builds are offered alongside published ones; the channel name
+ * becomes the feed file electron-updater fetches (`beta-linux.yml`, `nightly-linux.yml`
+ * on Linux and `beta.yml`, `nightly.yml` on Windows).
  */
 export function applyUpdateChannel(channel: UpdateChannel): void {
-  autoUpdater.allowPrerelease = channel === 'beta';
-  autoUpdater.channel = channel === 'beta' ? 'beta' : STABLE_FEED;
+  autoUpdater.allowPrerelease = channel !== 'stable';
+  autoUpdater.channel = channel === 'stable' ? STABLE_FEED : channel;
+  // The channel setter always turns allowDowngrade on, and electron-updater's own doc
+  // says to set it explicitly afterwards. Without this line a stable client accepts a
+  // lower version: "downgrade is allowed" in the packaged 0.3.3 log.
+  autoUpdater.allowDowngrade = channel !== 'stable';
 }
 
 async function promptRestart(version: string, window: BrowserWindow | null): Promise<void> {
