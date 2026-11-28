@@ -32,9 +32,35 @@ export function subscribeTerminalRequests(listener: () => void): () => void {
   };
 }
 
-/** A `cd` for the thread's shell, quoted so spaces survive. */
-export function terminalCdCommand(path: string): string {
+export type TerminalShellFamily = 'posix' | 'powershell';
+
+/**
+ * The shell family the terminal resolves for this host. AppShell records the host
+ * platform on the root element from the bootstrap, so a browser driving a remote server
+ * quotes for the server's shell, not for the client's.
+ */
+function detectedShellFamily(): TerminalShellFamily {
+  const platform =
+    (typeof document === 'undefined' ? '' : (document.documentElement.dataset.platform ?? '')) ||
+    (typeof navigator === 'undefined' ? '' : navigator.platform) ||
+    '';
+  return /^win/i.test(platform) ? 'powershell' : 'posix';
+}
+
+/**
+ * A `cd` for the thread's shell. POSIX single quotes escape a literal quote as `'\''`;
+ * PowerShell single quotes double it. Both keep `"`, `$`, a backtick, `!` and spaces
+ * literal, so no character reaches the shell as syntax.
+ */
+export function terminalCdCommand(
+  path: string,
+  family: TerminalShellFamily = detectedShellFamily(),
+): string {
   const directory = directoryOf(path);
   const target = directory === '' ? '.' : directory;
-  return `cd "${target.replaceAll('"', '\\"')}"\r`;
+  const quoted =
+    family === 'powershell'
+      ? `'${target.replaceAll("'", "''")}'`
+      : `'${target.replaceAll("'", "'\\''")}'`;
+  return `cd ${quoted}\r`;
 }
