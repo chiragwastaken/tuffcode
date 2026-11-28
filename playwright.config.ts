@@ -13,6 +13,26 @@ import { defineConfig, devices } from '@playwright/test';
  * `http://<bindHost>:4310`. TUFFCODE_MOBILE_URL overrides that address for a LAN or
  * Tailscale run.
  */
+/**
+ * What the positional arguments name decides which services a run needs. A run that
+ * names only a served-browser spec (mobile.spec.ts or android.spec.ts) drives the web
+ * server, so it must not pay for the Electron build in global setup; a run that names
+ * only Electron specs must not start the mobile server. A run with no spec argument
+ * (the full suite, a --project filter) keeps both, because the selected projects are
+ * not visible here.
+ */
+const specArguments = process.argv.slice(2).filter((argument) => argument.endsWith('.spec.ts'));
+const servedBrowserRun =
+  specArguments.length > 0 &&
+  specArguments.every(
+    (argument) => argument.includes('mobile.spec') || argument.includes('android.spec'),
+  );
+const electronOnlyRun =
+  specArguments.length > 0 &&
+  specArguments.every(
+    (argument) => !argument.includes('mobile.spec') && !argument.includes('android.spec'),
+  );
+
 /** A free port, so two runs and a running desktop never collide on 4310. */
 function freePort(): number {
   const script =
@@ -21,21 +41,11 @@ function freePort(): number {
   return Number(execFileSync(process.execPath, ['-e', script], { encoding: 'utf8' }).trim());
 }
 
-const mobilePort = Number(process.env['TUFFCODE_MOBILE_PORT'] ?? freePort());
+// An Electron-only run omits the webServer block below, so it must not probe a port.
+const mobilePort = Number(
+  process.env['TUFFCODE_MOBILE_PORT'] ?? (electronOnlyRun ? 0 : freePort()),
+);
 const mobileBaseUrl = process.env['TUFFCODE_MOBILE_URL'] ?? 'http://127.0.0.1:' + mobilePort;
-
-/**
- * A run that names only a served-browser spec (mobile.spec.ts or android.spec.ts)
- * drives the web server, so it must not pay for the Electron build in global setup.
- * Every other invocation (the full suite, a single Electron spec, a --project filter)
- * still builds first, because those tests launch the packaged app.
- */
-const specArguments = process.argv.slice(2).filter((argument) => argument.endsWith('.spec.ts'));
-const servedBrowserRun =
-  specArguments.length > 0 &&
-  specArguments.every(
-    (argument) => argument.includes('mobile.spec') || argument.includes('android.spec'),
-  );
 
 export default defineConfig({
   testDir: './e2e',
@@ -51,14 +61,19 @@ export default defineConfig({
   expect: { timeout: 30_000 },
   reporter: [['list'], ['html', { open: 'never' }]],
   use: { trace: 'retain-on-failure', screenshot: 'only-on-failure' },
-  webServer: {
-    command: 'node scripts/mobile-test-server.mjs',
-    // A LAN or Tailscale run binds that address, so the readiness probe follows it.
-    url: mobileBaseUrl + '/health',
-    env: { ...process.env, TUFFCODE_MOBILE_PORT: String(mobilePort) },
-    reuseExistingServer: false,
-    timeout: 120_000,
-  },
+  // Electron-only runs never load a mobile project, so skip the server and its build.
+  ...(electronOnlyRun
+    ? {}
+    : {
+        webServer: {
+          command: 'node scripts/mobile-test-server.mjs',
+          // A LAN or Tailscale run binds that address, so the readiness probe follows it.
+          url: mobileBaseUrl + '/health',
+          env: { ...process.env, TUFFCODE_MOBILE_PORT: String(mobilePort) },
+          reuseExistingServer: false,
+          timeout: 120_000,
+        },
+      }),
   projects: [
     {
       name: 'electron',
