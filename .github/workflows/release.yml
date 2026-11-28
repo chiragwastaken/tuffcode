@@ -164,6 +164,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # --verify-tag is the guard that stops a missing tag from being
+          # created off the default branch and publishing a build under a
+          # typo'd name. Assert it explicitly first so the failure names the
+          # tag even if the checkout is ever dropped again.
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" >/dev/null \
+            || { echo "::error::tag $GITHUB_REF_NAME does not exist on the remote"; exit 1; }
           prerelease=""
           case "$GITHUB_REF_NAME" in
             *-*) prerelease="--prerelease" ;;
