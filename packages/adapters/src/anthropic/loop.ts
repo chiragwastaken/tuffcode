@@ -2,6 +2,7 @@ import type {
   AdapterDeps,
   AdapterEvent,
   ApprovalChoice,
+  SteerInput,
   ToolResultImage,
   TurnContext,
   TurnToolOptions,
@@ -107,6 +108,12 @@ export interface RunTurnOptions {
   signal: AbortSignal;
   maxTokens: number;
   requestApproval: (approvalId: string) => Promise<ApprovalChoice>;
+  /**
+   * Messages the user added while this turn was streaming. Called at the top of every
+   * step after the first, so a steer lands after the previous tool results and before
+   * the next request.
+   */
+  drainSteers?: () => SteerInput[];
 }
 
 interface ToolUseAccumulator {
@@ -287,6 +294,26 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
         };
         reason = 'error';
         break;
+      }
+
+      // A steer joins the user message that already answers the previous step's tool
+      // calls. Anthropic rejects two user messages in a row, so the text is a block in
+      // that message, never a message of its own. Iteration 0 is skipped because the
+      // turn's own prompt is the last user message there.
+      if (iteration > 0) {
+        const steers = options.drainSteers?.() ?? [];
+        const last = messages.at(-1);
+        if (
+          steers.length > 0 &&
+          last !== undefined &&
+          last.role === 'user' &&
+          Array.isArray(last.content)
+        ) {
+          last.content.push({
+            type: 'text',
+            text: steers.map((steer) => steer.text).join(LF + LF),
+          });
+        }
       }
 
       let stream: ReadableStream<Uint8Array>;
