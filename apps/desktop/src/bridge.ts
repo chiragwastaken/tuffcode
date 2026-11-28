@@ -75,6 +75,10 @@ export interface TuffcodeBridge {
   notifyTest(request: NotifyRequest): Promise<NotifyTestResult>;
   setKeepAwake(on: boolean): void;
   openExternal(url: string): void;
+  /** Caption controls for frameless windows; each resolves once the window changed. */
+  minimizeWindow(): Promise<void>;
+  toggleMaximizeWindow(): Promise<void>;
+  closeWindow(): Promise<void>;
 }
 
 export const BOOTSTRAP_CHANNEL = 'bootstrap:get';
@@ -87,6 +91,9 @@ export const NOTIFY_TEST_CHANNEL = 'notify:test';
 export const KEEP_AWAKE_CHANNEL = 'power:keep-awake';
 export const OPEN_EXTERNAL_CHANNEL = 'shell:open-external';
 export const PICK_FILE_CHANNEL = 'dialog:pick-file';
+export const WINDOW_MINIMIZE_CHANNEL = 'window:minimize';
+export const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'window:toggle-maximize';
+export const WINDOW_CLOSE_CHANNEL = 'window:close';
 
 /** Menu action prefix for a notification click: the renderer navigates to the rest. */
 export const NAVIGATE_ACTION_PREFIX = 'navigate:';
