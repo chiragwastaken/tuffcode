@@ -2,6 +2,7 @@ import type {
   AdapterDeps,
   AdapterEvent,
   ApprovalChoice,
+  SteerInput,
   ToolResultImage,
   TurnContext,
   TurnToolOptions,
@@ -94,6 +95,12 @@ export interface RunTurnOptions {
   deps: AdapterDeps;
   signal: AbortSignal;
   requestApproval: (approvalId: string) => Promise<ApprovalChoice>;
+  /**
+   * Messages the user added while this turn was streaming. Called at the top of every
+   * step after the first, so a steer lands after the previous tool results and before
+   * the next request.
+   */
+  drainSteers?: () => SteerInput[];
 }
 
 interface ToolCallAccumulator {
@@ -350,6 +357,15 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
         };
         reason = 'error';
         break;
+      }
+
+      // A steer joins after the previous step's tool results and before this request.
+      // Iteration 0 is skipped because the turn's own prompt is already the last user
+      // message there, and a steer sent that early belongs to the same request.
+      if (iteration > 0) {
+        for (const steer of options.drainSteers?.() ?? []) {
+          messages.push({ role: 'user', content: steer.text });
+        }
       }
 
       let stream: ReadableStream<Uint8Array>;

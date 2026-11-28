@@ -216,6 +216,9 @@ function fakeRunner(): FakeRunner {
     disposeAll: () => Promise.resolve(),
     recoverOrphanedRuns: () => undefined,
     serverToolsFor: () => undefined,
+    steer: () => ({ turnId: 'turn_unused', steerId: 'str_unused' }),
+    steerCancel: () => undefined,
+    activeTurn: () => null,
   };
 }
 

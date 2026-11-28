@@ -36,6 +36,7 @@ import {
   type RefObject,
 } from 'react';
 import { toast } from 'sonner';
+import { RpcRequestError } from '../../rpc/client';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
 import { CONNECTION_META } from '../connection-meta';
@@ -178,6 +179,9 @@ export function Composer({ thread }: ComposerProps) {
   const [recentMentions, setRecentMentions] = useState<Map<string, number>>(() =>
     readRecentMentions(),
   );
+  /** The turn the composer may steer; null until `threads.active` answers. */
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [pendingSteers, setPendingSteers] = useState<{ steerId: string; text: string }[]>([]);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const width = useContainerWidth(rootRef);
@@ -340,6 +344,30 @@ export function Composer({ thread }: ComposerProps) {
   const canSendGoal =
     thread !== undefined && connected && !council.starting && goalInput.trim().length > 0;
 
+  // A steer must name the turn that is live now, and the thread row carries no turn id,
+  // so the composer asks once per run and drops its chips when the run ends.
+  useEffect(() => {
+    const threadId = thread?.id;
+    if (threadId === undefined || !running) {
+      setActiveTurnId(null);
+      setPendingSteers([]);
+      return;
+    }
+    let cancelled = false;
+    setPendingSteers([]);
+    void rpc.request('threads.active', { threadId }).then(
+      (result) => {
+        if (!cancelled) setActiveTurnId(result.turnId);
+      },
+      () => {
+        if (!cancelled) setActiveTurnId(null);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc, thread?.id, running]);
+
   const permissionSegments = useMemo<readonly SegmentedOption<PermissionMode>[]>(() => {
     const values = PERMISSION_SEGMENTS.includes(thread?.permissionMode ?? 'ask')
       ? PERMISSION_SEGMENTS
@@ -449,7 +477,65 @@ export function Composer({ thread }: ComposerProps) {
     }
   }
 
-  async function send(): Promise<void> {
+  /** Adds the draft to the live turn; false leaves the draft for the queue path. */
+  async function steerTurn(text: string): Promise<boolean> {
+    if (!thread || activeTurnId === null) return false;
+    try {
+      const result = await rpc.request('threads.steer', {
+        id: thread.id,
+        turnId: activeTurnId,
+        text,
+      });
+      setPendingSteers((current) => [...current, { steerId: result.steerId, text }]);
+      setInput('');
+      setAttachments([]);
+      setHint(null);
+      return true;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not steer the turn.');
+      // The run may have ended between the composer reading it and this call; ask again
+      // so the next Enter queues instead of repeating the refusal.
+      void rpc.request('threads.active', { threadId: thread.id }).then(
+        (result) => setActiveTurnId(result.turnId),
+        () => undefined,
+      );
+      return false;
+    }
+  }
+
+  /** Withdraws a steer the live turn has not read yet. */
+  async function cancelSteer(steerId: string): Promise<void> {
+    if (!thread || activeTurnId === null) return;
+    try {
+      await rpc.request('threads.steerCancel', {
+        id: thread.id,
+        turnId: activeTurnId,
+        steerId,
+      });
+      setPendingSteers((current) => current.filter((entry) => entry.steerId !== steerId));
+    } catch (error) {
+      if (error instanceof RpcRequestError) {
+        // A read steer is already in the transcript, so its chip has nothing to cancel.
+        if (error.code === 'conflict') {
+          setPendingSteers((current) => current.filter((entry) => entry.steerId !== steerId));
+          return;
+        }
+        // The run ended between the chip and this call; no steer is pending any more.
+        if (error.code === 'no-active-turn' || error.code === 'turn-mismatch') {
+          setPendingSteers([]);
+          setActiveTurnId(null);
+          return;
+        }
+      }
+      toast.error(error instanceof Error ? error.message : 'Could not remove the steer.');
+      void rpc.request('threads.active', { threadId: thread.id }).then(
+        (result) => setActiveTurnId(result.turnId),
+        () => undefined,
+      );
+    }
+  }
+
+  async function send(mode: 'queue' | 'steer' = 'queue'): Promise<void> {
     if (!thread || !canSend) return;
     const text = input.trim();
     if (text.length === 0 && attachments.length === 0) return;
@@ -460,6 +546,12 @@ export function Composer({ thread }: ComposerProps) {
     if (!remote && text.length > 0 && slashCommandName(text) !== null) {
       await runSlash(text);
       return;
+    }
+    // A steer is text only, and an unknown active turn keeps the draft on the queue
+    // path; a refused steer keeps the draft so the user can retry or queue it.
+    if (mode === 'steer' && running && attachments.length === 0) {
+      if (await steerTurn(text)) return;
+      if (activeTurnId !== null) return;
     }
     await sendTurn(text);
   }
@@ -570,10 +662,11 @@ export function Composer({ thread }: ComposerProps) {
     }
 
     // Enter sends, Shift+Enter adds a line, and the modifier form always sends.
+    // While a turn runs, Enter queues and the modifier form steers it instead.
     const sends = event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey);
     if (sends) {
       event.preventDefault();
-      void send();
+      void send(running && (event.metaKey || event.ctrlKey) ? 'steer' : 'queue');
     }
   }
 
@@ -912,12 +1005,44 @@ export function Composer({ thread }: ComposerProps) {
                 </p>
               ) : null}
 
+              {pendingSteers.length > 0 ? (
+                <ul
+                  data-testid="composer-pending-steers"
+                  aria-label="Pending steers"
+                  className="flex flex-col gap-0.5 px-1 pb-1"
+                >
+                  {pendingSteers.map((entry) => (
+                    <li
+                      key={entry.steerId}
+                      className="flex items-center gap-1 text-2xs text-muted-foreground"
+                    >
+                      <span className="min-w-0 flex-1 truncate">Steer: {entry.text}</span>
+                      <IconButton
+                        icon={X}
+                        label="Remove steer"
+                        size="sm"
+                        onClick={() => void cancelSteer(entry.steerId)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+
               {queuedNotice !== null ? (
                 <p
                   data-testid="composer-queued-notice"
                   className="truncate px-1 pb-1 text-2xs text-muted-foreground"
                 >
                   {queuedNotice.text}
+                </p>
+              ) : null}
+
+              {running ? (
+                <p
+                  data-testid="composer-send-hint"
+                  className="truncate px-1 pb-1 text-2xs text-muted-foreground"
+                >
+                  Enter queues, Ctrl+Enter steers
                 </p>
               ) : null}
 

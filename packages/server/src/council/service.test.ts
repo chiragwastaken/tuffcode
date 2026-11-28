@@ -242,6 +242,9 @@ function fakeRunner(disposed: string[]): Runner {
     disposeAll: async () => undefined,
     recoverOrphanedRuns: () => undefined,
     serverToolsFor: () => undefined,
+    steer: () => ({ turnId: 'turn_unused', steerId: 'str_unused' }),
+    steerCancel: () => undefined,
+    activeTurn: () => null,
   };
 }
 
@@ -300,6 +303,9 @@ function approvalRunner(bus: EventBus, titles: Map<string, string>): Runner {
     disposeAll: async () => undefined,
     recoverOrphanedRuns: () => undefined,
     serverToolsFor: () => undefined,
+    steer: () => ({ turnId: 'turn_unused', steerId: 'str_unused' }),
+    steerCancel: () => undefined,
+    activeTurn: () => null,
   };
 }
 
