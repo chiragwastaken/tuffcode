@@ -23,17 +23,37 @@ function fakeBridge(calls: string[] = []): WindowControlsBridge {
 }
 
 describe('WindowControls', () => {
-  it('shows only without a native overlay and with a desktop bridge', () => {
+  it('decides visibility from the platform and the overlay', () => {
     const bridge = fakeBridge();
-    expect(canShowWindowControls(undefined, bridge)).toBe(true);
-    expect(canShowWindowControls(false, bridge)).toBe(true);
-    expect(canShowWindowControls(true, bridge)).toBe(false);
-    expect(canShowWindowControls(undefined, null)).toBe(false);
+    // Linux reports the overlay as visible while drawing nothing, so it always shows.
+    expect(canShowWindowControls('Linux x86_64', true, bridge)).toBe(true);
+    expect(canShowWindowControls('Linux x86_64', false, bridge)).toBe(true);
+    expect(canShowWindowControls('Linux x86_64', undefined, bridge)).toBe(true);
+    expect(canShowWindowControls('Win32', true, bridge)).toBe(false);
+    expect(canShowWindowControls('Win32', false, bridge)).toBe(true);
+    expect(canShowWindowControls('Win32', undefined, bridge)).toBe(true);
+    expect(canShowWindowControls('Linux x86_64', true, null)).toBe(false);
+  });
+
+  it('renders on Linux even when the overlay reports visible', () => {
+    const markup = renderToStaticMarkup(
+      createElement(WindowControls, {
+        platform: 'Linux x86_64',
+        overlayVisible: true,
+        bridge: fakeBridge(),
+      }),
+    );
+    expect(markup).toContain('data-testid="window-controls"');
+    expect(markup.match(/type="button"/g)).toHaveLength(3);
   });
 
   it('renders three keyboard-reachable caption buttons', () => {
     const markup = renderToStaticMarkup(
-      createElement(WindowControls, { overlayVisible: false, bridge: fakeBridge() }),
+      createElement(WindowControls, {
+        platform: 'Linux x86_64',
+        overlayVisible: false,
+        bridge: fakeBridge(),
+      }),
     );
     expect(markup).toContain('data-testid="window-controls"');
     expect(markup.match(/type="button"/g)).toHaveLength(3);
@@ -43,16 +63,24 @@ describe('WindowControls', () => {
     expect(markup).not.toContain('tabindex="-1"');
   });
 
-  it('renders nothing when the platform draws its own controls', () => {
+  it('renders nothing when win32 draws its own controls', () => {
     const markup = renderToStaticMarkup(
-      createElement(WindowControls, { overlayVisible: true, bridge: fakeBridge() }),
+      createElement(WindowControls, {
+        platform: 'Win32',
+        overlayVisible: true,
+        bridge: fakeBridge(),
+      }),
     );
     expect(markup).toBe('');
   });
 
   it('renders nothing without a desktop bridge', () => {
     const markup = renderToStaticMarkup(
-      createElement(WindowControls, { overlayVisible: false, bridge: null }),
+      createElement(WindowControls, {
+        platform: 'Linux x86_64',
+        overlayVisible: true,
+        bridge: null,
+      }),
     );
     expect(markup).toBe('');
   });
