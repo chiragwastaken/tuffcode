@@ -2,7 +2,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createSecretStore, SecretsCorruptError, SecretsUnavailableError } from './secrets';
+import {
+  createSecretStore,
+  SecretsCorruptError,
+  SecretsUnavailableError,
+  type SecretStoreOptions,
+} from './secrets';
 
 const safeStorageMock = vi.hoisted(() => ({
   isEncryptionAvailable: vi.fn<() => boolean>(),
@@ -19,6 +24,22 @@ function temporaryStorePath(): string {
   const directory = mkdtempSync(join(tmpdir(), 'tuffcode-secrets-'));
   directories.push(directory);
   return join(directory, 'secrets.bin');
+}
+
+type TestBackend = NonNullable<SecretStoreOptions['backend']>;
+
+/**
+ * A backend injected directly, so the expectations do not depend on the host platform's
+ * safeStorage backend. The production wrapper reports `os` off Linux; this helper lets a
+ * test ask for `basic_text` or `dpapi` on any host.
+ */
+function backendWith(name: string, available = true): TestBackend {
+  return {
+    isEncryptionAvailable: () => available,
+    getSelectedStorageBackend: () => name,
+    encryptString: (value) => safeStorageMock.encryptString(value),
+    decryptString: (value) => safeStorageMock.decryptString(value),
+  };
 }
 
 beforeEach(() => {
@@ -40,9 +61,11 @@ afterEach(() => {
 
 describe('createSecretStore', () => {
   it('refuses to write when OS encryption is unavailable', () => {
-    safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
     const filePath = temporaryStorePath();
-    const store = createSecretStore({ filePath });
+    const store = createSecretStore({
+      filePath,
+      backend: backendWith('gnome_libsecret', false),
+    });
 
     expect(store.available()).toBe(false);
     expect(store.status()).toMatchObject({ available: false, backend: 'gnome_libsecret' });
@@ -54,9 +77,8 @@ describe('createSecretStore', () => {
   });
 
   it('refuses the basic_text backend even when encryption reports available', () => {
-    safeStorageMock.getSelectedStorageBackend.mockReturnValue('basic_text');
     const filePath = temporaryStorePath();
-    const store = createSecretStore({ filePath });
+    const store = createSecretStore({ filePath, backend: backendWith('basic_text') });
 
     expect(store.available()).toBe(false);
     expect(store.status()).toMatchObject({ available: false, backend: 'basic_text' });
@@ -69,28 +91,45 @@ describe('createSecretStore', () => {
 
   it('refuses to read a basic_text store that already has a file', () => {
     const filePath = temporaryStorePath();
-    createSecretStore({ filePath }).write({ openai: 'sk-test' });
+    createSecretStore({ filePath, backend: backendWith('gnome_libsecret') }).write({
+      openai: 'sk-test',
+    });
 
-    safeStorageMock.getSelectedStorageBackend.mockReturnValue('basic_text');
-    const store = createSecretStore({ filePath });
+    const store = createSecretStore({ filePath, backend: backendWith('basic_text') });
     expect(() => store.read()).toThrow(/basic_text/);
   });
 
   it.each(['gnome_libsecret', 'kwallet', 'kwallet5', 'kwallet6', 'unknown'])(
     'accepts the %s backend when encryption is available',
     (backend) => {
-      safeStorageMock.getSelectedStorageBackend.mockReturnValue(backend);
-      const store = createSecretStore({ filePath: temporaryStorePath() });
+      const store = createSecretStore({
+        filePath: temporaryStorePath(),
+        backend: backendWith(backend),
+      });
       expect(store.status()).toEqual({ available: true, backend, error: null });
     },
   );
 
-  it('reads the selected backend once per store', () => {
-    safeStorageMock.getSelectedStorageBackend.mockClear();
-    const store = createSecretStore({ filePath: temporaryStorePath() });
-    expect(safeStorageMock.getSelectedStorageBackend).toHaveBeenCalledTimes(1);
+  it('allows a win32 backend and a missing backend name', () => {
+    for (const backend of ['dpapi', '']) {
+      const store = createSecretStore({
+        filePath: temporaryStorePath(),
+        backend: backendWith(backend),
+      });
+      expect(store.status()).toEqual({ available: true, backend, error: null });
+      expect(store.available()).toBe(true);
+    }
+  });
 
-    safeStorageMock.getSelectedStorageBackend.mockReturnValue('basic_text');
+  it('reads the selected backend once per store', () => {
+    const getSelectedStorageBackend = vi.fn(() => 'gnome_libsecret');
+    const store = createSecretStore({
+      filePath: temporaryStorePath(),
+      backend: { ...backendWith('gnome_libsecret'), getSelectedStorageBackend },
+    });
+    expect(getSelectedStorageBackend).toHaveBeenCalledTimes(1);
+
+    getSelectedStorageBackend.mockReturnValue('basic_text');
     expect(store.status()).toEqual({ available: true, backend: 'gnome_libsecret', error: null });
   });
 
@@ -113,10 +152,11 @@ describe('createSecretStore', () => {
 
   it('refuses to read when encryption is unavailable and a file exists', () => {
     const filePath = temporaryStorePath();
-    const store = createSecretStore({ filePath });
-    store.write({ openai: 'sk-test' });
+    createSecretStore({ filePath, backend: backendWith('gnome_libsecret') }).write({
+      openai: 'sk-test',
+    });
 
-    safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
+    const store = createSecretStore({ filePath, backend: backendWith('gnome_libsecret', false) });
     expect(() => store.read()).toThrow(SecretsUnavailableError);
     expect(() => store.read()).toThrow(/gnome_libsecret/);
   });
