@@ -49,6 +49,7 @@ const IMPLEMENTED = [
   'providers.remove',
   'providers.test',
   'providers.upsert',
+  'remote.interfaces',
   'settings.get',
   'settings.set',
   'skills.list',

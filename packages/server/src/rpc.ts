@@ -38,6 +38,7 @@ import {
   pushThread,
   revertCheckpoint,
 } from './git/index.js';
+import { discoverInterfaces } from './interfaces.js';
 import { registerMcpRpc } from './mcp/rpc.js';
 import type { McpService } from './mcp/service.js';
 import { addProject, listProjects, refreshProject, removeProject } from './projects.js';
@@ -192,6 +193,9 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     deps.bus.emit({ kind: 'event', type: 'settings.updated', payload: settings });
     return settings;
   });
+  // Read only: the settings UI offers these addresses instead of free text. A paired
+  // device never calls it, so it stays out of REMOTE_ALLOWED_METHODS.
+  define('remote.interfaces', () => ({ candidates: discoverInterfaces() }));
 
   define('checkpoints.create', ({ threadId, label }) =>
     createCheckpoint(deps.repos, threadId, label),

@@ -1,13 +1,44 @@
-import type { PairCreateResult, RemoteSessionView } from '@tuffcode/contracts';
+import type {
+  BindCandidate,
+  BindInterfaceClass,
+  PairCreateResult,
+  RemoteSessionView,
+  RemoteSettings,
+} from '@tuffcode/contracts';
 import { Button, Input } from '@tuffcode/ui';
 import { useEffect, useState } from 'react';
 import { SettingsRow } from '../../components/settings/settings-row';
 import { SaveBar } from '../../components/settings/save-bar';
 import { SettingsSectionHeader } from '../../components/settings/settings-section-header';
 import { useSettingsDraft } from '../../components/settings/use-settings-draft';
+import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
 
 const KEYS = ['remote'] as const;
+
+const CLASS_LABEL: Readonly<Record<BindInterfaceClass, string>> = {
+  lan: 'LAN',
+  loopback: 'Loopback',
+  tailscale: 'Tailscale',
+  virtual: 'Virtual',
+};
+
+/**
+ * The base the server would put in a pairing link, mirrored so the section can show it
+ * before a code is created. The server's `resolvePairingBase` stays authoritative: the
+ * configured public address wins, then a concrete bind address.
+ */
+function pairingBase(remote: RemoteSettings): string | undefined {
+  const publicUrl = remote.publicUrl.trim().replace(/\/+$/, '');
+  if (publicUrl.length > 0) return publicUrl;
+  const bind = remote.bindHost.trim();
+  const loopback =
+    bind === 'localhost' || bind === '::1' || bind === '[::1]' || bind.startsWith('127.');
+  const wildcard = bind === '0.0.0.0' || bind === '::' || bind === '[::]';
+  if (bind.length === 0 || loopback || wildcard) return undefined;
+  const host = bind.includes(':') && !bind.startsWith('[') ? `[${bind}]` : bind;
+  return `http://${host}:${remote.port}`;
+}
 
 interface SessionList {
   sessions: RemoteSessionView[];
@@ -19,9 +50,13 @@ interface SessionList {
  */
 export function RemoteSection() {
   const controller = useSettingsDraft(KEYS);
+  const rpc = useRpc();
   const bootstrap = useAppStore((state) => state.bootstrap);
   const [pairing, setPairing] = useState<PairCreateResult | null>(null);
   const [sessions, setSessions] = useState<RemoteSessionView[]>([]);
+  const [candidates, setCandidates] = useState<BindCandidate[]>([]);
+  const [candidatesError, setCandidatesError] = useState<string | null>(null);
+  const [candidatesLoaded, setCandidatesLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const remote = controller.draft?.remote;
@@ -66,6 +101,28 @@ export function RemoteSection() {
     // The token is stable for this window; reloading sessions on every render would loop.
   }, [token]); // oxlint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    let active = true;
+    void rpc
+      .request('remote.interfaces', {})
+      .then((result) => {
+        if (!active) return;
+        setCandidates(result.candidates);
+        setCandidatesError(null);
+        setCandidatesLoaded(true);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setCandidatesError(
+          error instanceof Error ? error.message : 'Could not list the addresses of this machine.',
+        );
+        setCandidatesLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [rpc]);
+
   async function createPairing(): Promise<void> {
     setBusy(true);
     setActionError(null);
@@ -92,6 +149,9 @@ export function RemoteSection() {
   }
 
   if (remote === undefined) return null;
+
+  const chosen = candidates.find((candidate) => candidate.address === remote.bindHost);
+  const linkBase = pairingBase(remote);
 
   return (
     <form
@@ -135,6 +195,48 @@ export function RemoteSection() {
             }
             placeholder="127.0.0.1"
           />
+          {candidates.length > 0 ? (
+            <fieldset className="flex flex-col gap-1">
+              <legend className="text-xs font-medium text-muted-foreground">
+                Detected addresses
+              </legend>
+              {candidates.map((candidate) => (
+                <label
+                  key={`${candidate.name}-${candidate.address}`}
+                  className="flex flex-wrap items-center gap-2 text-xs text-foreground"
+                >
+                  <input
+                    type="radio"
+                    name="remote-bind-candidate"
+                    checked={remote.bindHost === candidate.address}
+                    onChange={() =>
+                      controller.update({ remote: { ...remote, bindHost: candidate.address } })
+                    }
+                  />
+                  <span className="font-mono">{candidate.address}</span>
+                  <span className="text-muted-foreground">
+                    {candidate.name} / {candidate.family} / {CLASS_LABEL[candidate.class]}
+                  </span>
+                </label>
+              ))}
+            </fieldset>
+          ) : candidatesLoaded ? (
+            <p
+              className={
+                candidatesError === null
+                  ? 'text-xs leading-5 text-muted-foreground'
+                  : 'text-xs leading-5 text-error'
+              }
+            >
+              {candidatesError ?? 'No bindable address was found; type one above.'}
+            </p>
+          ) : null}
+          {chosen !== undefined && chosen.class === 'virtual' ? (
+            <p className="rounded-sm bg-warning-surface px-2 py-1.5 text-2xs leading-4 text-warning-foreground">
+              {chosen.name} is a virtual interface. A phone on the network cannot reach{' '}
+              {chosen.address}; choose a LAN or Tailscale address instead.
+            </p>
+          ) : null}
         </SettingsRow>
         <SettingsRow
           label="Port"
@@ -231,7 +333,18 @@ export function RemoteSection() {
             Pairing links are created from the desktop app. Open Settings there, or run the desktop
             build against this server.
           </p>
-        ) : null}
+        ) : (
+          <p className="text-xs leading-5 text-muted-foreground">
+            {linkBase === undefined ? (
+              'Set a bind address phones can reach, or the address phones use, before creating a link.'
+            ) : (
+              <>
+                The pairing link will use{' '}
+                <span className="font-mono text-foreground">{linkBase}</span>.
+              </>
+            )}
+          </p>
+        )}
         {pairing === null ? null : (
           <div className="flex flex-col gap-1 rounded-md bg-muted/40 p-3 text-xs leading-5">
             <span className="font-mono text-sm tracking-widest text-foreground">{pairing.code}</span>

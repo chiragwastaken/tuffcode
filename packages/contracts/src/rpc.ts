@@ -46,6 +46,7 @@ import {
   TodoListSchema,
 } from './entities.js';
 import { ServerEventSchema, ThreadEventRowSchema, type ServerEvent } from './events.js';
+import { BindCandidateListSchema } from './remote.js';
 import { SettingsPatchSchema, SettingsSchema } from './settings.js';
 
 export const PROTOCOL_VERSION = 1;
@@ -542,6 +543,10 @@ export const methods = {
   'settings.set': {
     params: z.object({ patch: SettingsPatchSchema }),
     result: SettingsSchema,
+  },
+  'remote.interfaces': {
+    params: EmptyObjectSchema,
+    result: BindCandidateListSchema,
   },
   'prompt.preview': {
     params: z.object({
