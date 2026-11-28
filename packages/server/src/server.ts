@@ -319,6 +319,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     onData: ({ threadId, terminalId, data }) => {
       bus.emit({ kind: 'event', type: 'terminal.data', threadId, payload: { terminalId, data } });
     },
+    onWarning: (message) => {
+      bus.emit({ kind: 'event', type: 'server.warning', payload: { message, code: 'pty' } });
+    },
   });
 
   const sockets = createRemoteSockets();
