@@ -1020,6 +1020,55 @@ describe('subagent service', () => {
       await harness.dispose();
     }
   });
+
+  it('compares worktree cwd case-sensitively on posix and case-insensitively on win32', async () => {
+    const harness = createHarness();
+    try {
+      const now = new Date().toISOString();
+      harness.ctx.repos.threads.create({
+        id: 'thr_upper',
+        projectId: 'prj_1',
+        parentThreadId: null,
+        title: 'Upper thread',
+        providerId: 'prv_main',
+        modelId: 'main-model',
+        executionMode: 'work',
+        permissionMode: 'ask',
+        status: 'idle',
+        worktreePath: 'C:/worktrees/Parent',
+        branch: 'tuffcode/thr_upper',
+        baseBranch: 'main',
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      // Both threads match when case is folded, and thr_upper is newer, so only an
+      // exact comparison can pick the parent here.
+      const spawned = await harness.subagents.spawnFromTool({
+        cwd: 'C:/worktrees/parent',
+        type: 'explorer',
+        task: 'Exact case wins',
+      });
+      expect(harness.ctx.repos.subagents.get(spawned.childId)?.threadId).toBe(PARENT_ID);
+      await harness.subagents.awaitChild(spawned.childId);
+
+      await expect(
+        harness.subagents.control({ action: 'status', cwd: 'C:/WORKTREES/PARENT' }),
+      ).rejects.toThrow(/no thread owns this worktree/);
+
+      const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        await expect(
+          harness.subagents.control({ action: 'status', cwd: 'C:/WORKTREES/PARENT' }),
+        ).resolves.toBe('No subagents under this thread.');
+      } finally {
+        if (descriptor !== undefined) Object.defineProperty(process, 'platform', descriptor);
+      }
+    } finally {
+      await harness.dispose();
+    }
+  });
 });
 
 describe('subagent control, telemetry and mailbox', () => {
