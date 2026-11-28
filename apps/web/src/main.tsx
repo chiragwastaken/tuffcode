@@ -15,6 +15,7 @@ import {
   resolveBootstrap,
   type ResolvedBootstrap,
 } from './bootstrap';
+import { RemoteWarningBanner } from './components/RemoteWarningBanner';
 import { applyAppearance, applyTheme } from './components/settings/appearance';
 import { createRpcClient, type RpcClient } from './rpc/client';
 import { applyGlobalEvent } from './global-events';
@@ -151,6 +152,7 @@ async function boot(): Promise<void> {
   root.render(
     <StrictMode>
       <RpcProvider client={client}>
+        <RemoteWarningBanner />
         <RouterProvider router={router} />
         <ThemedToaster />
       </RpcProvider>

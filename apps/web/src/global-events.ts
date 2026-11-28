@@ -1,5 +1,6 @@
 import type { ServerEvent } from '@tuffcode/contracts';
 import { invalidateProviderModels } from './components/models/use-provider-models';
+import { publishRemoteWarning } from './components/RemoteWarningBanner';
 import { applyAppearance, applyTheme } from './components/settings/appearance';
 import type { RpcClient } from './rpc/client';
 import { useAppStore } from './store/app-store';
@@ -24,5 +25,9 @@ export function applyGlobalEvent(event: ServerEvent, client?: RpcClient): void {
     // A saved provider, the config tool, or `/reload` can change the stored model
     // rows. An open picker must not keep the list it cached before that.
     if (client) void invalidateProviderModels(client);
+  } else if (event.type === 'server.warning') {
+    // The banner store keeps the warning even before React mounts, and replays of
+    // boot-time failures arrive here as ordinary warning frames.
+    publishRemoteWarning(event.payload);
   }
 }
