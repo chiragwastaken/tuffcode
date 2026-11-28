@@ -74,6 +74,8 @@ export interface ExtraToolDeps {
   skills?: { read(projectId: string, name: string): string };
   /** Fetches one URL as readable text for `web_fetch`. */
   webFetch?: (url: string, maxChars: number) => Promise<string>;
+  /** Reads language server diagnostics for `diagnostics`; absent leaves it unavailable. */
+  diagnostics?: (input: { cwd: string; path?: string }) => Promise<string>;
   /** Broadcasts a server event after a config write; absent keeps writes silent. */
   emit?: (event: ServerEvent) => void;
 }
@@ -584,6 +586,19 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
             const scope = resolveScope(ctx.cwd, ctx.threadId);
             if (scope.projectId === undefined) throw new Error('no project owns this turn');
             return deps.skills.read(scope.projectId, name);
+          }
+          case 'diagnostics': {
+            if (deps.diagnostics === undefined) {
+              throw new Error('the diagnostics tool is unavailable');
+            }
+            const requested = args['path'];
+            if (requested !== undefined && typeof requested !== 'string') {
+              throw new Error('path must be a string');
+            }
+            return await deps.diagnostics({
+              cwd: ctx.cwd,
+              ...(requested === undefined ? {} : { path: requested }),
+            });
           }
           case 'web_fetch': {
             if (deps.webFetch === undefined) throw new Error('web_fetch is unavailable');

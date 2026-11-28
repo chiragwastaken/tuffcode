@@ -37,6 +37,7 @@ import { createRepos, type Repos } from './db/repos/index.js';
 import { createWarningLog, type DiagnosticsInput } from './diagnostics.js';
 import { createEventBus, type EventBus } from './events.js';
 import { createHttpServer as createHttpSurface } from './http.js';
+import { createDiagnosticsTool } from './lsp/diagnostics-tool.js';
 import { createLspManager } from './lsp/manager.js';
 import { createPostEditDiagnostics } from './lsp/post-edit.js';
 import { createMcpService, type McpService } from './mcp/service.js';
@@ -230,6 +231,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       },
     },
     webFetch: createWebFetch(),
+    diagnostics: createDiagnosticsTool({ manager: lsp }),
     emit: (event) => bus.emit(event),
   });
   // The runner needs adapter deps and the subagent service needs the runner, so the

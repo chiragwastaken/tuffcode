@@ -89,6 +89,8 @@ export interface LspManager {
   diagnosticsFor(input: LspDiagnosticsInput): Promise<LspDiagnostic[] | null>;
   dispose(): Promise<void>;
   stats(): LspManagerStats;
+  /** Every file the servers have published diagnostics for. Read only. */
+  cached(): { uri: string; diagnostics: readonly LspDiagnostic[] }[];
 }
 
 interface ResolvedServer {
@@ -740,5 +742,6 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     diagnosticsFor,
     dispose,
     stats: () => ({ servers: servers.size, keys: [...servers.keys()] }),
+    cached: () => store.entries(),
   };
 }

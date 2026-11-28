@@ -60,7 +60,15 @@ export function turnToolPolicy(input: {
   const { settings, profile } = input;
   if (input.council) {
     return {
-      toolOptions: { subagent: true, extra: true, todo: true, skill: true, webFetch: true, mcp: true },
+      toolOptions: {
+        subagent: true,
+        extra: true,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        mcp: true,
+        diagnostics: true,
+      },
       toolAllowlist: undefined,
       ...(profile === undefined ? {} : { profile }),
     };
@@ -74,6 +82,7 @@ export function turnToolPolicy(input: {
       skill: capabilities.skills,
       webFetch: capabilities.webFetch,
       mcp: capabilities.connectors,
+      diagnostics: true,
     },
     toolAllowlist: settings.enabledTools,
     ...(profile === undefined ? {} : { profile }),
