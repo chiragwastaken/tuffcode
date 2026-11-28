@@ -453,6 +453,35 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
       updatedAt: at,
     },
   },
+  'usage.get': {
+    params: { threadId: 't1' },
+    result: {
+      turns: [
+        {
+          turnId: 'turn-1',
+          threadId: 't1',
+          providerId: 'prv_test',
+          modelId: 'model-x',
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          cacheWriteInputTokens: 1,
+          outputTokens: 3,
+          reasoningOutputTokens: 1,
+          costUsd: 0.01,
+          costSource: 'reported',
+          createdAt: at,
+        },
+      ],
+      total: {
+        inputTokens: 10,
+        cachedInputTokens: 2,
+        cacheWriteInputTokens: 1,
+        outputTokens: 3,
+        reasoningOutputTokens: 1,
+        costUsd: 0.01,
+      },
+    },
+  },
   'files.tree': { params: { threadId: 't1' }, result: { paths: ['src/a.ts'], truncated: false } },
   'files.read': {
     params: { threadId: 't1', path: 'src/a.ts' },
@@ -918,6 +947,7 @@ const expectedMethods: RpcMethod[] = [
   'threads.send',
   'threads.update',
   'todos.get',
+  'usage.get',
 ];
 
 describe('protocol envelope', () => {
@@ -996,8 +1026,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 97 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(97);
+  it('exposes exactly 98 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(98);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);

@@ -335,6 +335,35 @@ export const methods = {
     params: threadIdParam,
     result: TodoListSchema,
   },
+  'usage.get': {
+    params: threadIdParam,
+    result: z.object({
+      turns: z.array(
+        z.object({
+          turnId: IdSchema,
+          threadId: IdSchema,
+          providerId: z.string(),
+          modelId: z.string(),
+          inputTokens: z.number().int().nonnegative(),
+          cachedInputTokens: z.number().int().nonnegative(),
+          cacheWriteInputTokens: z.number().int().nonnegative(),
+          outputTokens: z.number().int().nonnegative(),
+          reasoningOutputTokens: z.number().int().nonnegative(),
+          costUsd: z.number().nonnegative().nullable(),
+          costSource: z.enum(['reported', 'estimated', 'unknown']),
+          createdAt: z.string(),
+        }),
+      ),
+      total: z.object({
+        inputTokens: z.number().int().nonnegative(),
+        cachedInputTokens: z.number().int().nonnegative(),
+        cacheWriteInputTokens: z.number().int().nonnegative(),
+        outputTokens: z.number().int().nonnegative(),
+        reasoningOutputTokens: z.number().int().nonnegative(),
+        costUsd: z.number().nonnegative().nullable(),
+      }),
+    }),
+  },
   'files.tree': {
     params: threadIdParam,
     result: z.object({ paths: z.string().array(), truncated: z.boolean() }),
