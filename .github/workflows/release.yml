@@ -144,6 +144,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      # gh release resolves the repository from the checkout, and --verify-tag
+      # needs the tag locally, so the publish job checks out the tagged commit
+      # with full history even though it builds nothing. Without this, run
+      # 46203587641 failed with "fatal: not a git repository" on
+      # `gh release create`.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download both artifact sets
         uses: actions/download-artifact@v4
         with:
