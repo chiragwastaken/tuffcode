@@ -193,9 +193,11 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     return settings;
   });
 
-  define('checkpoints.create', ({ threadId, label }) =>
-    createCheckpoint(deps.repos, threadId, label),
-  );
+  define('checkpoints.create', ({ threadId, label }) => {
+    // The live turn is the one the checkpoint belongs to; between turns it stays null.
+    const turnId = deps.runner.listActive().find((run) => run.threadId === threadId)?.turnId;
+    return createCheckpoint(deps.repos, threadId, label, turnId);
+  });
   define('checkpoints.list', ({ threadId }) => listCheckpoints(deps.repos, threadId));
   define('checkpoints.revert', async ({ threadId, checkpointId, confirm }) => {
     // The contract already pins confirm to true; passing it through keeps the

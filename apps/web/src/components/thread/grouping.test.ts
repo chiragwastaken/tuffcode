@@ -46,7 +46,7 @@ function persisted(
   createdAt: string,
   threadId = 'thread-1',
 ) {
-  return { id, threadId, role, content, createdAt } as const;
+  return { id, threadId, turnId: null, role, content, createdAt } as const;
 }
 
 describe('groupTimeline', () => {

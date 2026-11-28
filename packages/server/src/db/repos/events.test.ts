@@ -80,4 +80,30 @@ describe('events repo', () => {
       ctx.repos.events.append('thr_missing', 'thread.event', { type: 'error', message: 'x' }),
     ).toThrow('thread not found');
   });
+
+  it('removes events after a seq and continues the log without a gap', () => {
+    for (let index = 0; index < 4; index += 1) {
+      ctx.repos.events.append(THREAD_ID, 'thread.event', {
+        type: 'text.delta',
+        turnId: 'turn_1',
+        text: `chunk ${index}`,
+      });
+    }
+
+    // The boundary event stays; everything after it goes.
+    expect(ctx.repos.events.removeAfter(THREAD_ID, 2)).toBe(2);
+    expect(ctx.repos.events.since(THREAD_ID, 0, 10).map((row) => row.seq)).toEqual([1, 2]);
+    expect(ctx.repos.threads.get(THREAD_ID)?.lastSeq).toBe(2);
+
+    // The next append continues at the boundary, not at the old high-water mark.
+    expect(
+      ctx.repos.events.append(THREAD_ID, 'thread.event', {
+        type: 'turn.finished',
+        turnId: 'turn_1',
+        reason: 'complete',
+      }),
+    ).toBe(3);
+    expect(ctx.repos.events.removeAfter(THREAD_ID, 3)).toBe(0);
+    expect(ctx.repos.threads.get(THREAD_ID)?.lastSeq).toBe(3);
+  });
 });

@@ -422,7 +422,12 @@ describe('thread runner', () => {
 
     const sent = f.ctx.repos.messages.list('thr_a');
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ id: `msg_${turnId}_user`, role: 'user', content: 'hello' });
+    expect(sent[0]).toMatchObject({
+      id: `msg_${turnId}_user`,
+      role: 'user',
+      content: 'hello',
+      turnId,
+    });
 
     f.adapter.push(
       { type: 'text.delta', turnId, text: 'a' },
@@ -433,6 +438,7 @@ describe('thread runner', () => {
 
     const stored = f.ctx.repos.messages.list('thr_a');
     expect(stored.map((message) => message.role)).toEqual(['user', 'assistant']);
+    expect(stored.map((message) => message.turnId)).toEqual([turnId, turnId]);
     expect(stored[1]).toMatchObject({ id: `msg_${turnId}_assistant`, content: 'ab' });
   });
 
@@ -713,6 +719,10 @@ describe('thread runner', () => {
     expect(queued.turnId).not.toBe(first.turnId);
     // One row per message: the queued text is persisted at send time, not at delivery.
     expect(f.ctx.repos.messages.list('thr_a')).toHaveLength(2);
+    expect(f.ctx.repos.messages.list('thr_a').map((message) => message.turnId)).toEqual([
+      first.turnId,
+      queued.turnId,
+    ]);
     expect(f.adapter.sends.map((call) => call.text)).toEqual(['first']);
 
     const ended = waitForTurnEnd(f.bus);
@@ -732,6 +742,11 @@ describe('thread runner', () => {
 
     expect(f.turnStatus(queued.turnId)).toBe('complete');
     expect(f.ctx.repos.messages.list('thr_a')).toHaveLength(3);
+    expect(f.ctx.repos.messages.list('thr_a').map((message) => message.turnId)).toEqual([
+      first.turnId,
+      queued.turnId,
+      queued.turnId,
+    ]);
   });
 
   it('starts one turn when two sends arrive together', async () => {
