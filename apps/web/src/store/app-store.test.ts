@@ -499,3 +499,19 @@ describe('mergeSubagentView', () => {
     expect(stale.childThreadId).toBe('child-thread-1');
   });
 });
+
+describe('diagnostics', () => {
+  it('stores per-file counts for one thread and replaces them on update', () => {
+    const store = createAppStore();
+    store.getState().setDiagnostics('thread-1', [
+      { path: 'src/a.ts', errors: 2, warnings: 1, sources: ['typescript'] },
+    ]);
+    expect(store.getState().diagnostics['thread-1']).toEqual([
+      { path: 'src/a.ts', errors: 2, warnings: 1, sources: ['typescript'] },
+    ]);
+    expect(store.getState().diagnostics['thread-2']).toBeUndefined();
+
+    store.getState().setDiagnostics('thread-1', []);
+    expect(store.getState().diagnostics['thread-1']).toEqual([]);
+  });
+});

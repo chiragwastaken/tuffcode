@@ -918,6 +918,12 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     params: {},
     result: { path: 'C:/Users/Hp/AppData/Local/Tuffcode/logs/diagnostics.zip' },
   },
+  'diagnostics.get': {
+    params: { threadId: 'thr_1' },
+    result: {
+      files: [{ path: 'src/a.ts', errors: 2, warnings: 1, sources: ['typescript'] }],
+    },
+  },
 };
 
 const expectedMethods: RpcMethod[] = [
@@ -947,6 +953,7 @@ const expectedMethods: RpcMethod[] = [
   'council.start',
   'council.status',
   'diagnostics.export',
+  'diagnostics.get',
   'diff.applyHunks',
   'diff.get',
   'diff.hunks',

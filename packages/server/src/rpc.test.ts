@@ -33,6 +33,7 @@ const IMPLEMENTED = [
   'comments.list',
   'comments.resolve',
   'diagnostics.export',
+  'diagnostics.get',
   'diff.applyHunks',
   'diff.get',
   'diff.hunks',

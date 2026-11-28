@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { basename, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { scrubbedEnv } from '../git/runGit.js';
@@ -34,6 +34,8 @@ export const MAX_RESTARTS = 5;
 export const RESTART_WINDOW_MS = 10 * 60_000;
 export const TSC_TIMEOUT_MS = 20_000;
 export const TSC_CACHE_MS = 5_000;
+/** A burst of publishes becomes one UI update. */
+export const SUMMARY_COALESCE_MS = 250;
 
 const EXIT_GRACE_MS = 500;
 const CAP_RETRY_MS = 100;
@@ -54,6 +56,18 @@ export type LspCommandRunner = (
   options: { cwd: string; timeoutMs: number },
 ) => Promise<{ stdout: string }>;
 
+export interface DiagnosticsSummaryEntry {
+  path: string;
+  errors: number;
+  warnings: number;
+  sources: string[];
+}
+
+export interface DiagnosticsSummaryPayload {
+  worktree: string;
+  files: DiagnosticsSummaryEntry[];
+}
+
 export interface LspManagerOptions {
   resolveCommand: ResolveCommand;
   logger?: LspLogger;
@@ -70,6 +84,8 @@ export interface LspManagerOptions {
   /** Grace between the `exit` notification and the kill. Tests set it to 0. */
   exitGraceMs?: number;
   now?: () => number;
+  /** Coalesced per-file counts for the UI, at most once per SUMMARY_COALESCE_MS. */
+  onSummary?: (summary: DiagnosticsSummaryPayload) => void;
 }
 
 export interface LspDiagnosticsInput {
@@ -91,6 +107,8 @@ export interface LspManager {
   stats(): LspManagerStats;
   /** Every file the servers have published diagnostics for. Read only. */
   cached(): { uri: string; diagnostics: readonly LspDiagnostic[] }[];
+  /** The last coalesced per-file counts for one worktree. */
+  summaryFor(worktree: string): { files: DiagnosticsSummaryEntry[] };
 }
 
 interface ResolvedServer {
@@ -228,6 +246,61 @@ export function createLspManager(options: LspManagerOptions): LspManager {
       : { runCommand: options.eslintRunCommand }),
   });
   let disposed = false;
+  const summaries = new Map<
+    string,
+    Map<string, { errors: number; warnings: number; sources: Set<string> }>
+  >();
+  const lastSummaries = new Map<string, DiagnosticsSummaryEntry[]>();
+  let summaryTimer: NodeJS.Timeout | null = null;
+
+  function flushSummaries(): void {
+    summaryTimer = null;
+    for (const [worktree, files] of summaries) {
+      const entries: DiagnosticsSummaryEntry[] = [...files.entries()]
+        .map(([path, value]) => ({
+          path,
+          errors: value.errors,
+          warnings: value.warnings,
+          sources: [...value.sources].sort(),
+        }))
+        .sort((left, right) => right.errors - left.errors || left.path.localeCompare(right.path));
+      lastSummaries.set(worktree, entries);
+      options.onSummary?.({ worktree, files: entries });
+    }
+  }
+
+  /** Replaces the counts for one file; the publish is the whole truth for that file. */
+  function recordSummary(
+    server: ManagedServer,
+    uri: string,
+    diagnostics: readonly LspDiagnostic[],
+  ): void {
+    let path: string;
+    try {
+      path = relative(server.root, fileURLToPath(uri)).split('\\').join('/');
+    } catch {
+      return;
+    }
+    if (path.length === 0 || path.startsWith('..')) return;
+    let files = summaries.get(server.root);
+    if (files === undefined) {
+      files = new Map();
+      summaries.set(server.root, files);
+    }
+    const errors = diagnostics.filter((diagnostic) => diagnostic.severity === 1).length;
+    const entry = files.get(path) ?? { errors: 0, warnings: 0, sources: new Set<string>() };
+    entry.errors = errors;
+    entry.warnings = diagnostics.length - errors;
+    entry.sources.add(
+      server.resolved.definition.id === 'typescript-language-server' ? 'typescript' : 'tsc',
+    );
+    files.set(path, entry);
+    if (summaryTimer === null) {
+      // The Activity panel must not re-render per diagnostic: one flush per burst.
+      summaryTimer = setTimeout(flushSummaries, SUMMARY_COALESCE_MS);
+      summaryTimer.unref?.();
+    }
+  }
 
   async function realRoot(worktree: string): Promise<string> {
     const cached = roots.get(worktree);
@@ -415,6 +488,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     const { uri, version } = parsed.data;
     const diagnostics = normalizeDiagnostics(parsed.data.diagnostics);
     if (!store.set(uri, version ?? null, diagnostics)) return;
+    recordSummary(server, uri, diagnostics);
     // Deleting the current entry during iteration is safe for a Set.
     for (const waiter of server.waiters) {
       if (waiter.uri !== uri) continue;
@@ -713,9 +787,18 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     return [...primary, ...lint].slice(0, MAX_DIAGNOSTICS_PER_FILE);
   }
 
+  function summaryFor(worktree: string): { files: DiagnosticsSummaryEntry[] } {
+    const root = roots.get(worktree) ?? resolve(worktree);
+    return { files: lastSummaries.get(root) ?? [] };
+  }
+
   async function dispose(): Promise<void> {
     if (disposed) return;
     disposed = true;
+    if (summaryTimer !== null) {
+      clearTimeout(summaryTimer);
+      summaryTimer = null;
+    }
     const remaining = [...servers.values()];
     servers.clear();
     for (const server of remaining) {
@@ -743,5 +826,6 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     dispose,
     stats: () => ({ servers: servers.size, keys: [...servers.keys()] }),
     cached: () => store.entries(),
+    summaryFor,
   };
 }
