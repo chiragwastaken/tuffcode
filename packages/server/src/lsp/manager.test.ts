@@ -474,8 +474,11 @@ describe('createLspManager', () => {
       timeoutMs: 20_000,
     });
 
-    await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 1;' });
+    // Same text inside the 5 second window is one run; changed text re-runs tsc.
+    await manager.diagnosticsFor({ worktree: root, filePath, text: '' });
     expect(runCommand).toHaveBeenCalledTimes(1);
+    await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 1;' });
+    expect(runCommand).toHaveBeenCalledTimes(2);
     await manager.dispose();
   });
 

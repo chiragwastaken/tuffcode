@@ -477,6 +477,24 @@ async function handleChat(
     return;
   }
 
+  if (prompt.includes('diagnostics-write')) {
+    streamToolCall(response, 'call_e2e_diag_write', 'write', {
+      path: 'broken.ts',
+      content: 'export const value: string = 42;\n',
+    });
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('diagnostics-fix')) {
+    streamToolCall(response, 'call_e2e_diag_fix', 'write', {
+      path: 'broken.ts',
+      content: 'export const value: string = "ok";\n',
+    });
+    response.end();
+    return;
+  }
+
   if (prompt.includes('show-code')) {
     await streamText(response, MOCK_CODE_REPLY);
     response.end();

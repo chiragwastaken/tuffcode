@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { basename, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -250,6 +251,8 @@ export function createLspManager(options: LspManagerOptions): LspManager {
           warnings: value.warnings,
           sources: [...value.sources].sort(),
         }))
+        // A fixed file leaves the Problems list and the badge instead of showing 0/0.
+        .filter((entry) => entry.errors + entry.warnings > 0)
         .sort((left, right) => right.errors - left.errors || left.path.localeCompare(right.path));
       lastSummaries.set(worktree, entries);
       options.onSummary?.({ worktree, files: entries });
@@ -257,36 +260,54 @@ export function createLspManager(options: LspManagerOptions): LspManager {
   }
 
   /** Replaces the counts for one file; the publish is the whole truth for that file. */
-  function recordSummary(
-    server: ManagedServer,
-    uri: string,
+  function recordSummaryPath(
+    root: string,
+    filePath: string,
     diagnostics: readonly LspDiagnostic[],
+    source: string,
   ): void {
     let path: string;
     try {
-      path = relative(server.root, fileURLToPath(uri)).split('\\').join('/');
+      path = relative(root, filePath).split('\\').join('/');
     } catch {
       return;
     }
     if (path.length === 0 || path.startsWith('..')) return;
-    let files = summaries.get(server.root);
+    let files = summaries.get(root);
     if (files === undefined) {
       files = new Map();
-      summaries.set(server.root, files);
+      summaries.set(root, files);
     }
     const errors = diagnostics.filter((diagnostic) => diagnostic.severity === 1).length;
     const entry = files.get(path) ?? { errors: 0, warnings: 0, sources: new Set<string>() };
     entry.errors = errors;
     entry.warnings = diagnostics.length - errors;
-    entry.sources.add(
-      server.resolved.definition.id === 'typescript-language-server' ? 'typescript' : 'tsc',
-    );
+    entry.sources.add(source);
     files.set(path, entry);
     if (summaryTimer === null) {
       // The Activity panel must not re-render per diagnostic: one flush per burst.
       summaryTimer = setTimeout(flushSummaries, SUMMARY_COALESCE_MS);
       summaryTimer.unref?.();
     }
+  }
+
+  function recordSummary(
+    server: ManagedServer,
+    uri: string,
+    diagnostics: readonly LspDiagnostic[],
+  ): void {
+    let filePath: string;
+    try {
+      filePath = fileURLToPath(uri);
+    } catch {
+      return;
+    }
+    recordSummaryPath(
+      server.root,
+      filePath,
+      diagnostics,
+      server.resolved.definition.id === 'typescript-language-server' ? 'typescript' : 'tsc',
+    );
   }
 
   async function realRoot(worktree: string): Promise<string> {
@@ -652,7 +673,8 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     input: LspDiagnosticsInput,
   ): Promise<LspDiagnostic[]> {
     if (isAborted(input.signal)) throw abortError();
-    const cached = tscCache.get(root);
+    const cacheKey = `${root}\u0000${createHash('sha256').update(input.text).digest('hex')}`;
+    const cached = tscCache.get(cacheKey);
     let stdout: string;
     if (cached !== undefined && now() - cached.at < TSC_CACHE_MS) {
       // A burst of edits shares one whole-project run.
@@ -663,7 +685,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
         timeoutMs: TSC_TIMEOUT_MS,
       });
       stdout = result.stdout;
-      tscCache.set(root, { at: now(), stdout });
+      tscCache.set(cacheKey, { at: now(), stdout });
     }
     if (isAborted(input.signal)) throw abortError();
     const wanted = new Set<string>([resolve(input.filePath)]);
@@ -702,6 +724,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
         code,
       });
     }
+    recordSummaryPath(root, input.filePath, diagnostics, 'tsc');
     return diagnostics.slice(0, MAX_DIAGNOSTICS_PER_FILE);
   }
 
