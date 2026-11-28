@@ -9,6 +9,7 @@
     "build:server": "node scripts/build-server.mjs",
     "smoke:server": "node scripts/smoke-server.mjs",
     "bench:memory": "node scripts/bench-memory.mjs",
+    "bench:check": "node scripts/bench-memory.mjs --check --idle 0",
     "build:win": "pnpm --filter @tuffcode/desktop run build:win",
     "typecheck": "pnpm -r --if-present run typecheck && tsc --noEmit -p e2e/tsconfig.json",
     "lint": "oxlint .",

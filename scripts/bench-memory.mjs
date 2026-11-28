@@ -17,6 +17,9 @@
  *                                                     three warm starts, then idle sampling
  *   node scripts/bench-memory.mjs --exe <exe> --runs 4 --idle 60
  *   node scripts/bench-memory.mjs --exe <exe> --keep-profile   keep the temp profile
+ *   node scripts/bench-memory.mjs --check             fail when a measured budget is exceeded
+ *   node scripts/bench-memory.mjs --check --max-initial-kb 1200 --max-total-mb 500
+ *                                                     override a budget limit
  *
  * A dev build can be sampled too, but only a packaged install has a meaningful first
  * launch number. Without `--exe` the app has to be running already; start it with a
@@ -52,6 +55,11 @@ const exePath = exe === null ? null : resolve(exe);
 const installDir = exePath === null ? null : dirname(exePath);
 const runs = Number(option('--runs', exePath === null ? '0' : '4'));
 const keepProfile = args.includes('--keep-profile');
+const check = args.includes('--check');
+const maxTotalMb = Number(option('--max-total-mb', '450'));
+const maxInitialKb = Number(option('--max-initial-kb', '1500'));
+const maxFirstLaunchMs = Number(option('--max-first-launch-ms', '2800'));
+const maxWarmMedianMs = Number(option('--max-warm-median-ms', '400'));
 
 /** Processes whose name is the packaged app, the dev app or the bundled server. */
 const NAME_PATTERN = /tuffcode/i;
@@ -278,11 +286,15 @@ if (exePath !== null) {
 if (keptChild === null) {
   const before = sample();
   if (before.length === 0) {
-    console.error('bench-memory: no Tuffcode process is running. Start the app first.');
-    process.exit(1);
+    // A headless gate has no app to sample; the size budgets still run.
+    if (!check) {
+      console.error('bench-memory: no Tuffcode process is running. Start the app first.');
+      process.exit(1);
+    }
+  } else {
+    await sleep(idleSeconds * 1000);
+    idleProcesses = sample();
   }
-  await sleep(idleSeconds * 1000);
-  idleProcesses = sample();
 }
 
 const totalMb =
@@ -314,6 +326,26 @@ const report = {
   chunks: chunks.slice(0, 15),
 };
 
+/** One line per exceeded budget; memory and startup metrics only count when measured. */
+function budgetViolations() {
+  const violations = [];
+  const compare = (label, value, limit, unit) => {
+    if (value === null) return;
+    if (value <= limit) return;
+    violations.push(`bench-memory: over budget: ${label} ${value} ${unit} > ${limit} ${unit}`);
+  };
+  if (idleProcesses.length > 0) compare('total working set', totalMb, maxTotalMb, 'MB');
+  if (initial.length === 0) {
+    violations.push('bench-memory: no built renderer chunks found; run a build first');
+  }
+  compare('largest initial chunk', largest?.kb ?? 0, maxInitialKb, 'kB');
+  compare('first launch', firstLaunchMs, maxFirstLaunchMs, 'ms');
+  compare('warm median', warmMedianMs, maxWarmMedianMs, 'ms');
+  return violations;
+}
+
+const violations = check ? budgetViolations() : [];
+
 if (keptChild !== null) stop(keptChild);
 
 if (json) {
@@ -326,13 +358,13 @@ if (json) {
     );
   }
   console.log(
-    `  total${' '.repeat(12)}${String(totalMb).padStart(8)} MB  budget 450 MB (stretch 400)`,
+    `  total${' '.repeat(12)}${String(totalMb).padStart(8)} MB  budget ${String(maxTotalMb)} MB (stretch 400)`,
   );
   if (firstLaunchMs !== null) {
     console.log('');
-    console.log(`First launch: ${String(firstLaunchMs)} ms (budget 2800 ms)`);
+    console.log(`First launch: ${String(firstLaunchMs)} ms (budget ${String(maxFirstLaunchMs)} ms)`);
     console.log(
-      `Warm starts: ${warmRunsMs.map(String).join(', ')} ms, median ${String(warmMedianMs)} ms (budget 400 ms)`,
+      `Warm starts: ${warmRunsMs.map(String).join(', ')} ms, median ${String(warmMedianMs)} ms (budget ${String(maxWarmMedianMs)} ms)`,
     );
     if (profile !== null && keepProfile) console.log(`Profile: ${profile.root}`);
   }
@@ -341,7 +373,7 @@ if (json) {
     `Renderer chunks: ${String(report.chunkCount)}, largest initial ${String(report.largestChunkKb)} kB (${report.largestChunk})`,
   );
   console.log(
-    `  initial payload ${String(report.initialPayloadKb)} kB across ${String(initial.length)} chunks, budget 1500 kB for the largest`,
+    `  initial payload ${String(report.initialPayloadKb)} kB across ${String(initial.length)} chunks, budget ${String(maxInitialKb)} kB for the largest`,
   );
   for (const chunk of initial) {
     console.log(`  ${String(chunk.kb).padStart(8)} kB  ${chunk.file}`);
@@ -354,6 +386,14 @@ if (json) {
   if (report.serverBundleMb !== null) {
     console.log('');
     console.log(`Server bundle: ${String(report.serverBundleMb)} MB`);
+  }
+}
+
+if (check) {
+  if (violations.length === 0) {
+    if (!json) console.log('bench-memory: all budgets pass');
+  } else {
+    for (const line of violations) console.error(line);
   }
 }
 
@@ -371,3 +411,5 @@ if (profile !== null && !keepProfile) {
     );
   }
 }
+
+if (check) process.exit(violations.length > 0 ? 1 : 0);
