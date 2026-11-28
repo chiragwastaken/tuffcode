@@ -37,21 +37,29 @@ async function failureOf(run: () => Promise<unknown>): Promise<unknown> {
 describe('git argv', () => {
   it('adds core.longpaths to runGit only on win32', async () => {
     const cwd = tempDir();
-    const posix = await failureOf(() => runGit(['status'], cwd));
-    expect(posix).toBeInstanceOf(GitError);
-    expect(posix).toMatchObject({ args: ['status'] });
+    const win32Args = ['-c', 'core.longpaths=true', 'status'];
 
-    const win32 = await withPlatform('win32', () => failureOf(() => runGit(['status'], cwd)));
-    expect(win32).toBeInstanceOf(GitError);
-    expect(win32).toMatchObject({ args: ['-c', 'core.longpaths=true', 'status'] });
+    const native = await failureOf(() => runGit(['status'], cwd));
+    expect(native).toBeInstanceOf(GitError);
+    expect(native).toMatchObject({ args: process.platform === 'win32' ? win32Args : ['status'] });
+
+    const flipped = await withPlatform(process.platform === 'win32' ? 'linux' : 'win32', () =>
+      failureOf(() => runGit(['status'], cwd)),
+    );
+    expect(flipped).toBeInstanceOf(GitError);
+    expect(flipped).toMatchObject({ args: process.platform === 'win32' ? ['status'] : win32Args });
   });
 
   it('adds core.longpaths to the plugin git runner only on win32', async () => {
     const cwd = tempDir();
-    const posix = await failureOf(() => defaultGit()(['status'], cwd));
-    expect(posix).toMatchObject({ cmd: 'git status' });
+    const win32Cmd = 'git -c core.longpaths=true status';
 
-    const win32 = await withPlatform('win32', () => failureOf(() => defaultGit()(['status'], cwd)));
-    expect(win32).toMatchObject({ cmd: 'git -c core.longpaths=true status' });
+    const native = await failureOf(() => defaultGit()(['status'], cwd));
+    expect(native).toMatchObject({ cmd: process.platform === 'win32' ? win32Cmd : 'git status' });
+
+    const flipped = await withPlatform(process.platform === 'win32' ? 'linux' : 'win32', () =>
+      failureOf(() => defaultGit()(['status'], cwd)),
+    );
+    expect(flipped).toMatchObject({ cmd: process.platform === 'win32' ? 'git status' : win32Cmd });
   });
 });
