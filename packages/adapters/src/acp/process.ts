@@ -68,10 +68,11 @@ function terminateChild(child: ChildProcessWithoutNullStreams): Promise<void> {
       killProcessTree(child);
     } else {
       terminateProcessTree(child);
+      // Escalate even when the child already exited: an agent can trap SIGTERM and exit
+      // normally while a grandchild that ignores SIGTERM keeps running. The group kill
+      // tolerates ESRCH, and the direct signal handles a child that is already gone.
       setTimeout(() => {
-        if (child.exitCode === null) {
-          killProcessTree(child);
-        }
+        killProcessTree(child);
       }, 2000).unref();
     }
     setTimeout(finish, 5000).unref();

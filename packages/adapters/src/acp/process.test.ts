@@ -87,4 +87,35 @@ describe('terminate', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.runIf(!isWindows)(
+    'kills a grandchild when the agent traps SIGTERM and exits normally',
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'tuffcode-acp-'));
+      const pidFile = join(dir, 'pid');
+      // The agent exits 0 on SIGTERM while its grandchild ignores SIGTERM, so the group
+      // SIGKILL escalation must not depend on the child still being alive. The inner
+      // shell writes its pid only after installing the ignore, so the TERM cannot race it.
+      const script =
+        `trap 'exit 0' TERM; ` +
+        `sh -c 'trap "" TERM; echo $$ > ${JSON.stringify(pidFile)}; exec sleep 300' & ` +
+        `wait`;
+      const agent = startAcpProcess({
+        command: '/bin/sh',
+        args: ['-c', script],
+        cwd: dir,
+        env: {},
+      });
+      try {
+        const grandchild = await readPid(pidFile);
+        expect(() => process.kill(grandchild, 0)).not.toThrow();
+        await agent.terminate();
+        expect(agent.child.exitCode).toBe(0);
+        await expectGone(grandchild);
+      } finally {
+        killProcessTree(agent.child);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });
