@@ -1,11 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  attachBrowserBridge,
   attachSecretBridge,
   deliverNotification,
   handleChildMessage,
   isExternalUrl,
+  parseBrowserCall,
   parseNotifyRequest,
   parsePickFileRequest,
+  type BrowserPage,
   type NotificationDelivery,
   type NotificationShowOptions,
   type SecretBridgeChild,
@@ -376,5 +379,200 @@ describe('round 5 notification delivery', () => {
         },
       ),
     ).toEqual({ supported: true, shown: false, error: 'no toast surface' });
+  });
+});
+
+
+function fakeHost(): {
+  host: { postMessage(message: unknown): void; on(event: 'message', listener: (message: unknown) => void): void };
+  messages: unknown[];
+  send(message: unknown): void;
+} {
+  const messages: unknown[] = [];
+  const listeners: Array<(message: unknown) => void> = [];
+  return {
+    host: {
+      postMessage: (message) => {
+        messages.push(message);
+      },
+      on: (_event, listener) => {
+        listeners.push(listener);
+      },
+    },
+    messages,
+    send: (message) => {
+      for (const listener of listeners) listener(message);
+    },
+  };
+}
+
+function fakeBrowserPage(): {
+  page: BrowserPage;
+  emit(event: string): void;
+  loaded: string[];
+  destroyed(): boolean;
+} {
+  const state = { url: '', title: '', loading: false };
+  const listeners = new Map<string, Array<() => void>>();
+  const loaded: string[] = [];
+  let isDestroyed = false;
+  const page: BrowserPage = {
+    loadURL: async (url) => {
+      loaded.push(url);
+      state.url = url;
+      state.title = 'Example Domain';
+    },
+    getURL: () => state.url,
+    getTitle: () => state.title,
+    isLoading: () => state.loading,
+    canGoBack: () => false,
+    canGoForward: () => false,
+    on: (event, listener) => {
+      const list = listeners.get(event) ?? [];
+      list.push(listener);
+      listeners.set(event, list);
+    },
+    destroy: () => {
+      isDestroyed = true;
+    },
+  };
+  return {
+    page,
+    emit: (event) => {
+      for (const listener of listeners.get(event) ?? []) listener();
+    },
+    loaded,
+    destroyed: () => isDestroyed,
+  };
+}
+
+describe('browser bridge', () => {
+  it('accepts only http(s) navigate calls and the state probe', () => {
+    expect(parseBrowserCall({ method: 'state' })).toEqual({ method: 'state' });
+    expect(parseBrowserCall({ method: 'navigate', url: 'https://example.com' })).toEqual({
+      method: 'navigate',
+      url: 'https://example.com',
+    });
+    expect(parseBrowserCall({ method: 'navigate', url: 'http://localhost:3000' })).toEqual({
+      method: 'navigate',
+      url: 'http://localhost:3000',
+    });
+    expect(parseBrowserCall({ method: 'navigate', url: 'javascript:alert(1)' })).toBeNull();
+    expect(parseBrowserCall({ method: 'navigate', url: 'file:///etc/passwd' })).toBeNull();
+    expect(parseBrowserCall({ method: 'navigate', url: 'data:text/html,hi' })).toBeNull();
+    expect(parseBrowserCall({ method: 'navigate' })).toBeNull();
+    expect(parseBrowserCall({ method: 'click', selector: 'a' })).toBeNull();
+    expect(parseBrowserCall('navigate')).toBeNull();
+  });
+
+  it('navigates a hidden page, replies with url and title, and pushes state', async () => {
+    const { host, messages, send } = fakeHost();
+    const page = fakeBrowserPage();
+    const bridge = attachBrowserBridge(host, {
+      createPage: () => page.page,
+      notify: (message) => messages.push(message),
+    });
+
+    send({ id: 'b1', type: 'browser.call', call: { method: 'navigate', url: 'https://example.com' } });
+    await vi.waitFor(() =>
+      expect(messages).toContainEqual({
+        id: 'b1',
+        type: 'browser.reply',
+        ok: true,
+        value: { method: 'navigate', url: 'https://example.com', title: 'Example Domain' },
+      }),
+    );
+    expect(page.loaded).toEqual(['https://example.com']);
+
+    page.emit('did-stop-loading');
+    expect(messages).toContainEqual({
+      type: 'browser.state',
+      state: {
+        url: 'https://example.com',
+        title: 'Example Domain',
+        loading: false,
+        canGoBack: false,
+        canGoForward: false,
+      },
+    });
+
+    bridge.takeover(true);
+    expect(messages).toContainEqual({ type: 'browser.takeover', active: true });
+
+    bridge.dispose();
+    expect(page.destroyed()).toBe(true);
+  });
+
+  it('answers a state call with the current page state', async () => {
+    const { host, messages, send } = fakeHost();
+    const page = fakeBrowserPage();
+    attachBrowserBridge(host, {
+      createPage: () => page.page,
+      notify: (message) => messages.push(message),
+    });
+
+    send({ id: 'b2', type: 'browser.call', call: { method: 'state' } });
+    await vi.waitFor(() =>
+      expect(messages).toContainEqual({
+        id: 'b2',
+        type: 'browser.reply',
+        ok: true,
+        value: {
+          method: 'state',
+          state: {
+            url: '',
+            title: '',
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+          },
+        },
+      }),
+    );
+  });
+
+  it('refuses an unsupported call without creating a page', () => {
+    const { host, messages, send } = fakeHost();
+    let created = 0;
+    attachBrowserBridge(host, {
+      createPage: () => {
+        created += 1;
+        return fakeBrowserPage().page;
+      },
+      notify: (message) => messages.push(message),
+    });
+
+    send({ id: 'b3', type: 'browser.call', call: { method: 'navigate', url: 'file:///etc/passwd' } });
+
+    expect(messages).toEqual([
+      { id: 'b3', type: 'browser.reply', ok: false, error: 'Unsupported browser call.' },
+    ]);
+    expect(created).toBe(0);
+  });
+
+  it('leaves a browser call to the browser bridge instead of answering it as a secret error', () => {
+    const { child, messages } = createChild();
+    const { store } = createStore();
+
+    const reply = handleChildMessage(
+      child,
+      { id: 'b4', type: 'browser.call', call: { method: 'state' } },
+      store,
+    );
+
+    expect(reply).toBeNull();
+    expect(messages).toEqual([]);
+  });
+
+  it('ignores secret traffic on the same port', () => {
+    const { host, messages, send } = fakeHost();
+    attachBrowserBridge(host, {
+      createPage: () => fakeBrowserPage().page,
+      notify: (message) => messages.push(message),
+    });
+
+    send({ id: 'r20', type: 'secret.get', key: 'openai' });
+
+    expect(messages).toEqual([]);
   });
 });

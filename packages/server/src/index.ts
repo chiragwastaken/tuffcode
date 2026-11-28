@@ -28,6 +28,7 @@ export * from './runner/rpc.js';
 export * from './subagents/service.js';
 export * from './subagents/rpc.js';
 export * from './subagents/types.js';
+export * from './browser/bridge.js';
 export * from './secrets/bridge.js';
 export * from './server.js';
 

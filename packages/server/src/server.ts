@@ -37,6 +37,7 @@ import { createTerminalHandlers } from './pty/handlers.js';
 import { TerminalService } from './pty/service.js';
 import { createRpcHandlers, type RpcHandlers } from './rpc.js';
 import { createRunner, type Runner } from './runner/runner.js';
+import { createBrowserBridge, type Browser } from './browser/bridge.js';
 import { createSecretBridge, type SecretPort, type Secrets } from './secrets/bridge.js';
 import { createSkillHandlers } from './skills/handlers.js';
 import { createSubagents } from './subagents/service.js';
@@ -66,7 +67,7 @@ export interface StartServerOptions {
   dbFile?: string;
   port?: number;
   writeServerJson?: boolean;
-  /** Electron's utilityProcess message port for the safeStorage bridge. */
+  /** Electron's utilityProcess message port for the safeStorage and browser bridges. */
   parentPort?: SecretPort;
   /** Handler maps owned by other slices, merged into the registry. */
   featureHandlers?: readonly RpcHandlers[];
@@ -91,6 +92,7 @@ export interface RunningServer {
   runner: Runner;
   providers: ProvidersService;
   secrets: Secrets;
+  browser: Browser;
   mcp: McpService;
   /** Effective remote access settings right now; replaced when the user saves. */
   readonly remote: RemoteSettings;
@@ -167,6 +169,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const logger = options.logger ?? createLogger({ dir: logsDir(), channel: 'server' });
   const adapterLogger = createLogger({ dir: logsDir(), channel: 'adapter' });
   const secrets = createSecretBridge(options.parentPort);
+  const browser = createBrowserBridge(options.parentPort);
   const resolveCommand = createResolveCommand();
   const warnings = createWarningLog();
   bus.subscribe((event) => {
@@ -454,6 +457,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     await runner.disposeAll();
     mcp.dispose();
     secrets.dispose();
+    browser.dispose();
     await terminals.disposeAll();
     await closeRemoteListener();
     await ws.close();
@@ -502,6 +506,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     runner,
     providers,
     secrets,
+    browser,
     mcp,
     get remote() {
       return remote;

@@ -298,6 +298,10 @@ export function handleChildMessage(
     logger?.warn('ignored a secret message without a usable id');
     return null;
   }
+  // The browser bridge owns its own messages; do not answer them as secret errors.
+  if (typeof message === 'object' && message !== null && 'type' in message) {
+    if (message.type === 'browser.call') return null;
+  }
 
   const reply = resolveRequest(id, message as Record<string, unknown>, secretStore, logger);
   try {
@@ -319,4 +323,170 @@ export function attachSecretBridge(
   host.on('message', (message) => {
     handleChildMessage(host, message, secretStore, logger);
   });
+}
+
+
+/** The page state the browser bridge reports; it never carries page content. */
+export interface BrowserState {
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+export type BrowserCall =
+  | { method: 'navigate'; url: string }
+  | { method: 'state' };
+
+export type BrowserCallResult =
+  | { method: 'navigate'; url: string; title: string }
+  | { method: 'state'; state: BrowserState };
+
+export type BrowserReply =
+  | { id: string; type?: 'browser.reply'; ok: true; value: BrowserCallResult }
+  | { id: string; type?: 'browser.reply'; ok: false; error: string };
+
+export type BrowserPageEvent =
+  | 'did-start-loading'
+  | 'did-stop-loading'
+  | 'did-navigate'
+  | 'did-navigate-in-page'
+  | 'page-title-updated';
+
+/** The Electron surface the bridge drives; a hidden BrowserWindow in production. */
+export interface BrowserPage {
+  loadURL(url: string): Promise<void>;
+  getURL(): string;
+  getTitle(): string;
+  isLoading(): boolean;
+  canGoBack(): boolean;
+  canGoForward(): boolean;
+  on(event: BrowserPageEvent, listener: () => void): void;
+  destroy(): void;
+}
+
+export interface BrowserHostOptions {
+  /** Creates the hidden page on the first call, so an unused browser costs nothing. */
+  createPage(): BrowserPage;
+  notify(message: unknown): void;
+  logger?: SecretBridgeLogger;
+}
+
+export interface BrowserHost {
+  /** The view slice (#67) calls this when the user takes the page over or gives it back. */
+  takeover(active: boolean): void;
+  dispose(): void;
+}
+
+const UNSUPPORTED_CALL_ERROR = 'Unsupported browser call.';
+const BROWSER_CALL_FAILED_ERROR = 'The browser call failed.';
+
+/**
+ * Only an absolute http(s) URL may be loaded from the bridge. A file, javascript or
+ * data URL would let a caller reach beyond a page.
+ */
+export function parseBrowserCall(value: unknown): BrowserCall | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record['method'] === 'state') return { method: 'state' };
+  if (record['method'] !== 'navigate') return null;
+  const url = record['url'];
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return null;
+  return { method: 'navigate', url: url.slice(0, 2_048) };
+}
+
+function browserState(page: BrowserPage): BrowserState {
+  return {
+    url: page.getURL(),
+    title: page.getTitle(),
+    loading: page.isLoading(),
+    canGoBack: page.canGoBack(),
+    canGoForward: page.canGoForward(),
+  };
+}
+
+/**
+ * The Electron-main side of the browser bridge. It answers `browser.call` requests with
+ * a typed reply, and pushes `browser.state` on every page transition plus
+ * `browser.takeover` when the view says the user took over. Page content and cookies
+ * stay in the page; the messages carry only URL, title and navigation flags.
+ */
+export function attachBrowserBridge(
+  host: SecretBridgeHost,
+  options: BrowserHostOptions,
+): BrowserHost {
+  let page: BrowserPage | null = null;
+
+  function notifyState(): void {
+    if (page === null) return;
+    options.notify({ type: 'browser.state', state: browserState(page) });
+  }
+
+  function ensurePage(): BrowserPage {
+    if (page !== null) return page;
+    const created = options.createPage();
+    for (const event of [
+      'did-start-loading',
+      'did-stop-loading',
+      'did-navigate',
+      'did-navigate-in-page',
+      'page-title-updated',
+    ] satisfies BrowserPageEvent[]) {
+      created.on(event, notifyState);
+    }
+    page = created;
+    return created;
+  }
+
+  function reply(message: BrowserReply): void {
+    try {
+      // Electron's utilityProcess message port has no targetOrigin; the rule targets window.postMessage.
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin
+      host.postMessage(message);
+    } catch (error) {
+      options.logger?.warn('could not reply to the server browser request', {
+        id: message.id,
+        error: errorName(error),
+      });
+    }
+  }
+
+  async function runCall(call: BrowserCall): Promise<BrowserCallResult> {
+    const current = ensurePage();
+    if (call.method === 'state') return { method: 'state', state: browserState(current) };
+    await current.loadURL(call.url);
+    return { method: 'navigate', url: current.getURL() || call.url, title: current.getTitle() };
+  }
+
+  host.on('message', (message) => {
+    if (typeof message !== 'object' || message === null) return;
+    const record = message as Record<string, unknown>;
+    if (record['type'] !== 'browser.call') return;
+    const id = readId(message);
+    if (id === null) {
+      options.logger?.warn('ignored a browser call without a usable id');
+      return;
+    }
+    const call = parseBrowserCall(record['call']);
+    if (call === null) {
+      reply({ id, type: 'browser.reply', ok: false, error: UNSUPPORTED_CALL_ERROR });
+      return;
+    }
+    void runCall(call).then(
+      (value) => reply({ id, type: 'browser.reply', ok: true, value }),
+      (error: unknown) => {
+        options.logger?.warn('browser call failed', { id, error: errorName(error) });
+        reply({ id, type: 'browser.reply', ok: false, error: BROWSER_CALL_FAILED_ERROR });
+      },
+    );
+  });
+
+  return {
+    takeover: (active) => options.notify({ type: 'browser.takeover', active }),
+    dispose: () => {
+      page?.destroy();
+      page = null;
+    },
+  };
 }
