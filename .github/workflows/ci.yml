@@ -5,15 +5,25 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Typecheck, lint and the vitest suite on both supported platforms. The matrix
+  # values are appended to the job name, so the base name stays "Check and test".
   check:
     name: Check and test
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -38,3 +48,116 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+  # The three artifacts a packaged launch needs: the bundled server, the Electron
+  # main/preload/renderer output, and the static web build the mobile server serves.
+  build:
+    name: Build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Build server
+        run: pnpm build:server
+
+      - name: Build desktop
+        run: pnpm build
+
+      - name: Build web
+        run: pnpm --filter @tuffcode/web build
+
+  # The Electron project launches the packaged app, so it needs a display. Linux
+  # gets one from Xvfb; the Windows runner has a desktop session already.
+  e2e:
+    name: Electron e2e
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # Electron links the same shared libraries as Chromium, so this one step
+      # covers the runner packages the app needs. No extra apt install.
+      - name: Install Playwright browsers and system dependencies
+        run: pnpm exec playwright install --with-deps chromium
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor,
+      # which makes Chromium fall back to the setuid helper. The runner owns the
+      # Electron binary, so that helper cannot be setuid root and the launch dies.
+      # The namespace sandbox is the safe path, so allow it where the key exists.
+      - name: Allow unprivileged user namespaces for the Chromium sandbox
+        if: runner.os == 'Linux'
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns > /dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      # playwright.config.ts starts the mobile web server for every project, so both
+      # artifacts it probes for must exist before the run: it spawns the server
+      # build itself when the bundle is missing, and on Windows that spawn of
+      # pnpm.cmd through execFileSync throws EINVAL. Building here keeps the run
+      # free of that path, and the global setup then reuses the warm output.
+      - name: Build server
+        run: pnpm build:server
+
+      - name: Build web
+        run: pnpm --filter @tuffcode/web build
+
+      - name: Run Electron e2e (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" pnpm exec playwright test --project=electron
+
+      - name: Run Electron e2e (Windows)
+        if: runner.os == 'Windows'
+        run: pnpm exec playwright test --project=electron
+
+      # The html report and the per-test trace/screenshot directories are the only
+      # way to see why a spec failed on a runner nobody can log into.
+      - name: Upload Playwright artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-${{ matrix.os }}
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 7
