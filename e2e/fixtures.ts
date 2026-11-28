@@ -144,6 +144,10 @@ async function launchOnce(workspace: E2EWorkspace): Promise<{
       LOCALAPPDATA: workspace.localAppData,
       APPDATA: workspace.appData,
       TUFFCODE_USER_DATA: workspace.userData,
+      // Git localizes its stderr and the specs assert English fragments plus the hint
+      // line, so pin the child locale instead of inheriting the developer's.
+      LC_ALL: 'C',
+      LANG: 'C',
     },
     timeout: 60_000,
   });
