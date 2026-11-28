@@ -120,6 +120,8 @@ export interface RpcClient {
   /** True once the session probe reported an unauthorized device. Terminal. */
   isSignedOut(): boolean;
   onSignedOut(callback: () => void): () => void;
+  /** Drops the current socket and dials again, for the manual Reconnect action. */
+  reconnect(): void;
   close(): void;
 }
 
@@ -548,6 +550,22 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
     emitStatus('closed');
   }
 
+  /**
+   * The manual Reconnect action: drop the current socket and dial now instead of
+   * waiting out the backoff. When #141 lands, this guard must also include its
+   * `signedOut` flag so a revoked phone cannot resurrect itself from this button.
+   */
+  function reconnect(): void {
+    if (closedByUser) return;
+    attempt = 0;
+    resetConnection();
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    connect();
+  }
+
   connect();
 
   return {
@@ -568,6 +586,7 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
       signedOutListeners.add(callback);
       return () => signedOutListeners.delete(callback);
     },
+    reconnect,
     close,
   };
 }

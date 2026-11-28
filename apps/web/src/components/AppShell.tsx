@@ -19,6 +19,7 @@ import {
   type PointerEvent,
 } from 'react';
 import { useAppStore } from '../store/app-store';
+import { useRpc } from '../rpc/rpc-context';
 import { InspectorPanel } from './inspector/InspectorPanel';
 import {
   EMPTY_DOCK,
@@ -83,6 +84,7 @@ export function AppShell() {
   const connection = useAppStore((state) => state.connection);
   const bootstrap = useAppStore((state) => state.bootstrap);
   const meta = CONNECTION_META[connection];
+  const rpc = useRpc();
   const matchRoute = useMatchRoute();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
@@ -377,7 +379,7 @@ export function AppShell() {
                 aria-label={`Connection: ${meta.label}`}
                 className={cn(
                   buttonVariants({ variant: 'ghost', size: 'sm' }),
-                  'h-11 gap-1.5 px-2 text-2xs max-md:hidden md:h-8',
+                  'size-11 shrink-0 gap-1.5 px-2 text-2xs md:h-8 md:w-auto',
                 )}
               >
                 <span aria-hidden="true" className={cn('size-2 rounded-full', meta.dot)} />
@@ -409,7 +411,7 @@ export function AppShell() {
                     size="sm"
                     className="mt-1 w-full"
                     data-testid="connection-reconnect"
-                    onClick={() => window.location.reload()}
+                    onClick={() => rpc.reconnect()}
                   >
                     Reconnect
                   </Button>

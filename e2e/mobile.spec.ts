@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { asRecord, base, createCode, desktop, served, state } from './mobile-state';
 
 /**
@@ -514,4 +514,56 @@ test('disabling remote access cuts every paired device', async ({ browser }) => 
     await first.close();
     await second.close();
   }
+});
+
+/**
+ * The topbar status control has to stay reachable at phone widths: a 44 by 44 target,
+ * beside the dock button, opening the state sheet with a Reconnect that rebuilds the
+ * socket in place.
+ */
+async function assertConnectionControl(page: Page, context: BrowserContext): Promise<void> {
+  await openPaired(page);
+  await openThread(page);
+  const trigger = page.getByTestId('connection-status');
+  await expect(trigger).toBeVisible();
+  const box = await trigger.boundingBox();
+  expect(box?.width ?? 0, 'the status control must be at least 44 px wide').toBeGreaterThanOrEqual(44);
+  expect(box?.height ?? 0, 'the status control must be at least 44 px tall').toBeGreaterThanOrEqual(44);
+  const dock = page.getByTestId('phone-dock-menu');
+  await expect(dock).toBeVisible();
+  const dockBox = await dock.boundingBox();
+  if (box !== null && dockBox !== null) {
+    const separated = box.x + box.width <= dockBox.x || dockBox.x + dockBox.width <= box.x;
+    expect(separated, 'the status control must not overlap the dock button').toBe(true);
+  }
+
+  await trigger.click();
+  await expect(page.getByTestId('connection-popover')).toBeVisible();
+  await expect(page.getByTestId('connection-port')).not.toHaveText('unknown');
+  await expect(page.getByTestId('connection-version')).not.toHaveText('unknown');
+
+  // Drop the network, wait for the state to leave open, restore it, then let the
+  // Reconnect action rebuild the socket without a page reload.
+  await context.setOffline(true);
+  await expect.poll(async () => statusOf(page), { timeout: 30_000 }).not.toBe('open');
+  await context.setOffline(false);
+  if (!(await page.getByTestId('connection-popover').isVisible())) await trigger.click();
+  await page.getByTestId('connection-reconnect').click();
+  await expect.poll(async () => statusOf(page), { timeout: 20_000 }).toBe('open');
+}
+
+test.describe('phone connection state at 360 px', () => {
+  test.use({ viewport: { width: 360, height: 640 }, hasTouch: true, isMobile: true });
+
+  test('shows the state and reconnects from the topbar', async ({ page, context }) => {
+    await assertConnectionControl(page, context);
+  });
+});
+
+test.describe('phone connection state at 430 px', () => {
+  test.use({ viewport: { width: 430, height: 932 }, hasTouch: true, isMobile: true });
+
+  test('shows the state and reconnects from the topbar', async ({ page, context }) => {
+    await assertConnectionControl(page, context);
+  });
 });
