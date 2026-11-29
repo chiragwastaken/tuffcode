@@ -16,9 +16,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The nightly channel is a prerelease on a `nightly` tag, never `latest`, so
-  # stable clients and the stable update channel never see these builds.
-  NIGHTLY_TAG: nightly
+  # `nightly` is the update channel, not a git tag: electron-updater's GitHub
+  # provider only sees releases whose tag is valid semver with a prerelease, so
+  # each build gets its own `v<version>-nightly.<date>.<sha>` tag and the
+  # channel files are `nightly.yml` and `nightly-linux.yml`.
+  NIGHTLY_CHANNEL: nightly
 
 jobs:
   linux:
@@ -72,16 +74,17 @@ jobs:
       - name: Build AppImage and deb
         run: |
           pnpm --filter @tuffcode/desktop exec electron-builder --linux AppImage deb --publish never \
+            -c.publish.channel=$NIGHTLY_CHANNEL \
             -c.linux.executableName=tuffcode \
             -c.appImage.artifactName='Tuffcode-${version}-${arch}.AppImage' \
             -c.deb.artifactName='Tuffcode_${version}_${arch}.deb'
 
-      - name: Write SHA256SUMS
+      - name: Write SHA256SUMS-linux
         run: |
           cd apps/desktop/dist
-          sha256sum Tuffcode-*.AppImage Tuffcode_*.deb > SHA256SUMS
-          cat SHA256SUMS
-          sha256sum -c SHA256SUMS
+          sha256sum Tuffcode-*.AppImage Tuffcode_*.deb > SHA256SUMS-linux
+          cat SHA256SUMS-linux
+          sha256sum -c SHA256SUMS-linux
 
       # Ubuntu 24.04 restricts unprivileged user namespaces, which the packaged
       # Chromium sandbox needs on a runner that cannot use the setuid helper.
@@ -176,8 +179,8 @@ jobs:
           path: |
             apps/desktop/dist/Tuffcode-*.AppImage
             apps/desktop/dist/Tuffcode_*.deb
-            apps/desktop/dist/SHA256SUMS
-            apps/desktop/dist/latest-linux.yml
+            apps/desktop/dist/SHA256SUMS-linux
+            apps/desktop/dist/nightly-linux.yml
           if-no-files-found: error
 
   windows:
@@ -217,20 +220,25 @@ jobs:
           echo "STAMP=$stamp" >> "$GITHUB_ENV"
           echo "nightly version $stamp"
 
-      # build:win is --publish never; the publish job owns the tag.
+      # build:win is --publish never but hardcodes the default channel, so the
+      # installer is built the same way with the nightly channel manifest.
       - name: Build NSIS installer
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
-        run: pnpm --filter @tuffcode/desktop run build:win
+        run: |
+          pnpm -w run build:server
+          pnpm --filter @tuffcode/desktop run build
+          pnpm --filter @tuffcode/desktop exec electron-builder --win nsis --publish never \
+            -c.publish.channel=$NIGHTLY_CHANNEL
 
-      - name: Write SHA256SUMS
+      - name: Write SHA256SUMS-windows
         shell: bash
         run: |
           cd apps/desktop/dist
-          sha256sum Tuffcode-Setup-*.exe > SHA256SUMS
-          cat SHA256SUMS
-          sha256sum -c SHA256SUMS
+          sha256sum Tuffcode-Setup-*.exe > SHA256SUMS-windows
+          cat SHA256SUMS-windows
+          sha256sum -c SHA256SUMS-windows
 
       # Smoke: install the NSIS build silently, run the installed app, and
       # require /health to report the stamp.
@@ -324,9 +332,9 @@ jobs:
           name: nightly-windows
           path: |
             apps/desktop/dist/Tuffcode-Setup-*.exe
-            apps/desktop/dist/latest.yml
+            apps/desktop/dist/nightly.yml
             apps/desktop/dist/*.blockmap
-            apps/desktop/dist/SHA256SUMS
+            apps/desktop/dist/SHA256SUMS-windows
           if-no-files-found: error
 
   publish:
@@ -350,23 +358,29 @@ jobs:
         with:
           path: dist
 
-      - name: Create or update the nightly prerelease
+      - name: Resolve the nightly tag
+        run: |
+          version=$(awk '/^version:/{print $2}' dist/nightly-linux/nightly-linux.yml)
+          case "$version" in
+            *-nightly.*) ;;
+            *) echo "::error::version $version is not a nightly version"; exit 1 ;;
+          esac
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          echo "nightly version $version, tag v$version"
+
+      # electron-updater's GitHub provider only lists releases whose tag is valid
+      # semver with a prerelease identifier, so each build gets its own tag. A
+      # rolling `nightly` tag would be invisible to the updater.
+      - name: Create the nightly prerelease
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          version=$(grep -m1 '^version:' dist/nightly-linux/latest-linux.yml | awk '{print $2}')
-          if [ -z "$version" ]; then
-            echo "::error::latest-linux.yml has no version"
-            exit 1
-          fi
-          if gh release view "$NIGHTLY_TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release edit "$NIGHTLY_TAG" --repo "$REPO" --prerelease \
-              --title "Nightly $version" --notes "Automated nightly build $version from $GITHUB_SHA."
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release $TAG already exists; reusing it for the asset upload"
           else
-            gh release create "$NIGHTLY_TAG" --repo "$REPO" --prerelease \
-              --target "$GITHUB_SHA" --title "Nightly $version" \
-              --notes "Automated nightly build $version from $GITHUB_SHA."
+            gh release create "$TAG" --repo "$REPO" --prerelease --target "$GITHUB_SHA" \
+              --title "Nightly $TAG" --notes "Automated nightly build $TAG from $GITHUB_SHA."
           fi
 
       # The nightly tag is created by this workflow, so assert it exists on the
@@ -375,36 +389,58 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$NIGHTLY_TAG" >/dev/null \
-            || { echo "::error::nightly tag $NIGHTLY_TAG does not exist on the remote"; exit 1; }
-          echo "nightly tag $NIGHTLY_TAG exists"
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null \
+            || { echo "::error::nightly tag $TAG does not exist on the remote"; exit 1; }
+          echo "nightly tag $TAG exists"
 
       - name: Upload nightly assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          gh release upload "$NIGHTLY_TAG" --repo "$REPO" --clobber \
+          gh release upload "$TAG" --repo "$REPO" --clobber \
             dist/nightly-linux/* dist/nightly-windows/*
 
+      # Verify what the release serves, not the local copies: download the assets
+      # back and check both per-platform checksum files against them.
       - name: Verify the prerelease and its checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          draft=$(gh release view "$NIGHTLY_TAG" --repo "$REPO" --json isDraft --jq '.isDraft')
-          pre=$(gh release view "$NIGHTLY_TAG" --repo "$REPO" --json isPrerelease --jq '.isPrerelease')
-          echo "nightly release draft=$draft prerelease=$pre"
+          draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq '.isDraft')
+          pre=$(gh release view "$TAG" --repo "$REPO" --json isPrerelease --jq '.isPrerelease')
+          echo "nightly release $TAG draft=$draft prerelease=$pre"
           [ "$draft" = "false" ] || { echo "::error::nightly release is a draft"; exit 1; }
           [ "$pre" = "true" ] || { echo "::error::nightly release is not a prerelease"; exit 1; }
-          assets=$(gh release view "$NIGHTLY_TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+          if ! grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9a-f]{7}' <<<"$TAG"; then
+            echo "::error::tag $TAG is not a semver prerelease the updater can see"
+            exit 1
+          fi
+          assets=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
           printf '%s\n' "$assets"
-          for name in latest.yml latest-linux.yml SHA256SUMS; do
+          for name in nightly.yml nightly-linux.yml SHA256SUMS-linux SHA256SUMS-windows; do
             grep -qx "$name" <<<"$assets" || { echo "::error::missing $name"; exit 1; }
           done
           grep -Eq '^Tuffcode-Setup-.*\.exe$' <<<"$assets" || { echo "::error::missing installer"; exit 1; }
           grep -Eq '^Tuffcode-.*\.AppImage$' <<<"$assets" || { echo "::error::missing AppImage"; exit 1; }
           grep -Eq '^Tuffcode_.*\.deb$' <<<"$assets" || { echo "::error::missing deb"; exit 1; }
-          # Verify the bytes GitHub stored, not just the names.
-          ( cd dist/nightly-linux && sha256sum -c SHA256SUMS )
-          ( cd dist/nightly-windows && sha256sum -c SHA256SUMS )
+          rm -rf downloaded && mkdir downloaded && cd downloaded
+          gh release download "$TAG" --repo "$REPO" --clobber
+          sha256sum -c SHA256SUMS-linux
+          sha256sum -c SHA256SUMS-windows
+
+      # One nightly at a time: the previous per-version release and its tag are
+      # deleted only after the new one is verified, so the releases list stays
+      # flat and a failed publish never leaves zero nightlies.
+      - name: Delete superseded nightly releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.' | grep -vx "$TAG" \
+            | while read -r old; do
+                echo "deleting superseded nightly $old"
+                gh release delete "$old" --repo "$REPO" --yes --cleanup-tag
+              done || true
