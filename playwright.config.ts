@@ -66,6 +66,32 @@ export default defineConfig({
       testMatch: /mobile\.spec\.ts$/,
       use: { ...devices['Pixel 7'], baseURL: mobileBaseUrl },
     },
+    // The mandated Android range is 360 px to 430 px wide. Both ends run Chromium with
+    // touch and a mobile viewport so the phone shell is proven across that span.
+    {
+      name: 'mobile-360',
+      testMatch: /mobile\.spec\.ts$/,
+      use: {
+        browserName: 'chromium',
+        viewport: { width: 360, height: 640 },
+        isMobile: true,
+        hasTouch: true,
+        deviceScaleFactor: 2,
+        baseURL: mobileBaseUrl,
+      },
+    },
+    {
+      name: 'mobile-430',
+      testMatch: /mobile\.spec\.ts$/,
+      use: {
+        browserName: 'chromium',
+        viewport: { width: 430, height: 932 },
+        isMobile: true,
+        hasTouch: true,
+        deviceScaleFactor: 2,
+        baseURL: mobileBaseUrl,
+      },
+    },
     {
       name: 'iphone-13',
       testMatch: /mobile\.spec\.ts$/,
