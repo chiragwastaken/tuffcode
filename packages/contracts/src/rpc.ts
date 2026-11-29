@@ -351,6 +351,14 @@ export const methods = {
     params: threadIdParam,
     result: z.object({ turnId: z.string().nullable() }),
   },
+  /**
+   * Stops the live turn and sends every pending steer and queued message as one new
+   * turn. The pending set is consumed, not dropped, so no text is lost or duplicated.
+   */
+  'threads.sendNow': {
+    params: idParam,
+    result: z.object({ turnId: z.string() }),
+  },
   'threads.interrupt': {
     params: idParam,
     result: EmptyObjectSchema,

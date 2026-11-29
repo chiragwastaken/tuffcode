@@ -69,6 +69,7 @@ const IMPLEMENTED = [
   'threads.list',
   'threads.search',
   'threads.send',
+  'threads.sendNow',
   'threads.steer',
   'threads.steerCancel',
   'threads.update',

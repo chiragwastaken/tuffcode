@@ -987,6 +987,35 @@ describe('thread runner', () => {
     expect(f.adapter.sends.map((call) => call.text)).toEqual(['one', 'two', 'three']);
   });
 
+  it('send now stops the turn and sends the pending set as one turn', async () => {
+    const f = setup();
+    const first = await f.runner.send('thr_a', 'first');
+    const queuedOne = await f.runner.send('thr_a', 'queued one');
+    const queuedTwo = await f.runner.send('thr_a', 'queued two');
+    expect([queuedOne.queued, queuedTwo.queued]).toEqual([true, true]);
+    const steer = f.runner.steer('thr_a', first.turnId, 'steer one');
+    expect(steer.steerId).toBeTruthy();
+
+    const now = await f.runner.sendNow('thr_a');
+
+    // One new turn, reusing the first queued turn id; the old turn is interrupted and
+    // the second queued turn id never becomes a turn row.
+    expect(now.turnId).toBe(queuedOne.turnId);
+    expect(f.turnStatus(first.turnId)).toBe('interrupted');
+    expect(f.turnStatus(now.turnId)).toBe('running');
+    expect(f.turnStatus(queuedTwo.turnId)).toBeUndefined();
+    // One user message per pending item, in order, and no duplicate from the stopped turn.
+    const users = f.ctx.repos.messages
+      .list('thr_a')
+      .filter((message) => message.role === 'user')
+      .map((message) => message.content);
+    expect(users).toEqual(['first', 'queued one', 'queued two', 'steer one']);
+    // The new turn's prompt carries the pending set in one call.
+    await vi.waitFor(() => expect(f.adapter.sends).toHaveLength(2));
+    expect(f.adapter.sends[1]?.ctx.turnId).toBe(now.turnId);
+    expect(f.adapter.sends[1]?.text).toBe('queued one\n\nqueued two\n\nsteer one');
+  });
+
   it('refuses a ninth queued message', async () => {
     const f = setup();
     await f.runner.send('thr_a', 'first');

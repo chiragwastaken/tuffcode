@@ -69,6 +69,8 @@ export interface Runner {
   steerCancel(threadId: string, turnId: string, steerId: string): void;
   /** The turn running on a thread right now, or null when it is idle. */
   activeTurn(threadId: string): string | null;
+  /** Stops the live turn and sends the pending steers and queue as one turn. */
+  sendNow(threadId: string): Promise<{ turnId: string }>;
   disposeThread(threadId: string): Promise<void>;
   disposeAll(): Promise<void>;
   recoverOrphanedRuns(): void;
@@ -1138,6 +1140,95 @@ export function createRunner(deps: RunnerDeps): Runner {
         await disposable.dispose().catch(() => {
           logger.warn('interrupted session dispose failed', { threadId, turnId: run.turnId });
         });
+      }
+    },
+
+    /**
+     * Stops the live turn and sends the pending steers and queued messages as one new
+     * turn. Unlike interrupt, the queue is consumed: every pending row stays in the
+     * transcript once, and the new turn's prompt carries their text in order.
+     */
+    async sendNow(threadId) {
+      const thread = repos.threads.get(threadId);
+      if (thread === undefined) throw notFound('thread not found');
+      const project = repos.projects.get(thread.projectId);
+      if (project === undefined) throw notFound('project not found');
+      const provider = repos.providers.get(thread.providerId);
+      if (provider === undefined) throw notFound('provider not found');
+      if (!provider.enabled) throw new RpcError('provider-unavailable', 'provider is disabled');
+      const worktreePath = thread.worktreePath;
+      if (worktreePath === null) throw conflict('thread has no worktree');
+
+      const run = active.get(threadId);
+      const backlog = queued.get(threadId) ?? [];
+      const pendingSteers: { steerId: string; text: string }[] = [];
+      if (run !== undefined) {
+        for (const entry of run.steers) {
+          // False means the adapter already read it, so it belongs to the stopped turn.
+          if (run.session?.cancelSteer?.(entry.steerId) === false) continue;
+          pendingSteers.push({ steerId: entry.steerId, text: entry.text });
+        }
+      }
+      if (run === undefined && backlog.length === 0 && pendingSteers.length === 0) {
+        throw conflict('nothing pending to send');
+      }
+      const texts = [...backlog.map((entry) => entry.text), ...pendingSteers.map((entry) => entry.text)]
+        .filter((text) => text.trim().length > 0);
+      const attachments = backlog.flatMap((entry) => entry.attachments);
+      if (texts.length === 0 && attachments.length === 0) {
+        throw badRequest('the pending set is empty');
+      }
+
+      // The first queued turn already owns a user row, so the new turn reuses its id and
+      // recordTurnStart leaves that row alone. A steer-only set gets a fresh id and its
+      // rows are replaced by the one recordTurnStart writes.
+      const first = backlog[0];
+      const turnId = first?.turnId ?? newId('turn');
+      const createdAt = first?.createdAt ?? nowIso();
+
+      // Fence the old run and claim the single slot before the first await.
+      if (run !== undefined) {
+        const state = turnState.get(run.turnId);
+        if (state !== undefined) state.cancelled = true;
+        denyPending(threadId);
+        sessions.delete(threadId);
+        if (run.session !== null) settleTurn(thread, run.turnId, 'interrupted', state);
+        run.controller.abort();
+      }
+      queued.delete(threadId);
+      if (backlog.length === 0 && run !== undefined) {
+        repos.messages.removeMany(
+          pendingSteers.map((entry) => `msg_${run.turnId}_${entry.steerId}`),
+        );
+      }
+      const controller = reserveTurn(threadId, turnId);
+
+      // The slot is claimed, so the old adapter can be stopped without racing a send.
+      if (run !== undefined && run.session !== null) {
+        const stopped = run.session;
+        await stopped.interrupt().catch(() => {
+          logger.warn('send now interrupt failed', { threadId, turnId: run.turnId });
+        });
+        await stopped.dispose().catch(() => {
+          logger.warn('send now dispose failed', { threadId, turnId: run.turnId });
+        });
+      }
+
+      try {
+        return await startTurn({
+          thread,
+          project,
+          provider,
+          worktreePath,
+          text: texts.join('\n\n'),
+          attachments,
+          turnId,
+          createdAt,
+          controller,
+        });
+      } catch (error) {
+        if (active.get(threadId)?.turnId === turnId) active.delete(threadId);
+        throw error;
       }
     },
 

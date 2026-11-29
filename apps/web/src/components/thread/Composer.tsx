@@ -535,6 +535,24 @@ export function Composer({ thread }: ComposerProps) {
     }
   }
 
+  /**
+   * Stops the live turn and sends the pending steers and queued messages as one turn.
+   * The draft stays in the box; only what the user already queued or steered moves.
+   */
+  async function sendNow(): Promise<void> {
+    if (!thread || stopping) return;
+    setStopping(true);
+    try {
+      await rpc.request('threads.sendNow', { id: thread.id });
+      setPendingSteers([]);
+      setQueuedNotice(null);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not send the pending messages.');
+    } finally {
+      setStopping(false);
+    }
+  }
+
   async function send(mode: 'queue' | 'steer' = 'queue'): Promise<void> {
     if (!thread || !canSend) return;
     const text = input.trim();
@@ -1150,19 +1168,30 @@ export function Composer({ thread }: ComposerProps) {
                   )}
 
                   {running ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={stopping}
-                      onClick={() => void stop()}
-                    >
-                      {stopping ? (
-                        <Spinner size="sm" label="Stopping" />
-                      ) : (
-                        <Square strokeWidth={1.75} />
-                      )}
-                      Stop
-                    </Button>
+                    <>
+                      <Button
+                        data-testid="composer-send-now"
+                        size="sm"
+                        variant="outline"
+                        disabled={stopping}
+                        onClick={() => void sendNow()}
+                      >
+                        Send now
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={stopping}
+                        onClick={() => void stop()}
+                      >
+                        {stopping ? (
+                          <Spinner size="sm" label="Stopping" />
+                        ) : (
+                          <Square strokeWidth={1.75} />
+                        )}
+                        Stop
+                      </Button>
+                    </>
                   ) : (
                     <Button
                       data-testid="composer-send"
