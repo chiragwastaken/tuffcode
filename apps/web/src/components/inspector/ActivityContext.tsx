@@ -6,6 +6,7 @@ import { toast } from 'sonner';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
 import { compactThread, type CompactRpc } from '../thread/compact';
+import { selectProjects, selectThread } from '../../store/device-registry';
 import {
   CONTEXT_BAR_TONE_CLASS,
   contextBarTone,
@@ -116,8 +117,10 @@ function useThreadUsage(threadId: string): RpcResult<'usage.get'> | null {
  */
 export function ActivityContext({ threadId, showPrompt }: { threadId: string; showPrompt: boolean }) {
   const rpc = useRpc();
-  const thread = useAppStore((state) => state.threads[threadId]);
-  const project = useAppStore((state) => state.projects.find((entry) => entry.id === thread?.projectId));
+  const thread = useAppStore((state) => selectThread(state, threadId));
+  const project = useAppStore((state) =>
+    selectProjects(state).find((entry) => entry.id === thread?.projectId),
+  );
   const provider = useAppStore((state) => state.providers.find((entry) => entry.id === thread?.providerId));
   const threshold = useAppStore((state) => state.settings?.contextWarningThreshold ?? 0.8);
   const usage = useContextUsage(threadId);

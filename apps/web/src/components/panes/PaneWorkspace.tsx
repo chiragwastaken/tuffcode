@@ -24,6 +24,7 @@ import {
   type RefObject,
 } from 'react';
 import { useAppStore } from '../../store/app-store';
+import { selectThreads } from '../../store/device-registry';
 import { requestTerminalAt } from '../terminal/terminal-requests';
 import {
   MAX_PANES,
@@ -793,7 +794,7 @@ function PaneHeader({
   onClosePane,
   onDragStart,
 }: PaneHeaderProps) {
-  const threads = useAppStore((state) => state.threads);
+  const threads = useAppStore(selectThreads);
   const titleOf = (id: string): string | undefined => threads[id]?.title;
   const activeLabel = paneSurfaceLabel(pane.activeTab, titleOf);
 

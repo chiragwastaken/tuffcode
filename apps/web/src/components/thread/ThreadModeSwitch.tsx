@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { selectThread } from '../../store/device-registry';
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
 
 type ThreadMode = 'work' | 'council';
@@ -31,7 +32,9 @@ export function ThreadModeSwitch({
   testId = 'thread-mode-switch',
 }: ThreadModeSwitchProps) {
   const rpc = useRpc();
-  const thread = useAppStore((state) => (threadId === null ? undefined : state.threads[threadId]));
+  const thread = useAppStore((state) =>
+    threadId === null ? undefined : selectThread(state, threadId),
+  );
   const upsertThread = useAppStore((state) => state.upsertThread);
   const [switching, setSwitching] = useState(false);
 

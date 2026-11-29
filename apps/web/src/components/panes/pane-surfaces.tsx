@@ -16,6 +16,7 @@ import { Suspense, lazy, useRef, type RefObject } from 'react';
 import { BrowserPane } from '../browser/BrowserPane';
 import { FilesPanel } from '../files/FilesPanel';
 import { useAppStore } from '../../store/app-store';
+import { selectProjects, selectThread } from '../../store/device-registry';
 import { BrainPanel } from '../inspector/BrainPanel';
 import { CouncilPanel } from '../inspector/CouncilPanel';
 import { SubagentPane } from '../subagents/SubagentPane';
@@ -114,9 +115,9 @@ export function PaneSurfaceView({
 
 /** Another chat beside the route's thread, with its own timeline and composer. */
 function SideChat({ threadId }: { threadId: string }) {
-  const thread = useAppStore((state) => state.threads[threadId]);
+  const thread = useAppStore((state) => selectThread(state, threadId));
   const projectName = useAppStore(
-    (state) => state.projects.find((project) => project.id === thread?.projectId)?.name,
+    (state) => selectProjects(state).find((project) => project.id === thread?.projectId)?.name,
   );
   const stageRef = useRef<HTMLDivElement | null>(null);
   if (thread === undefined) {

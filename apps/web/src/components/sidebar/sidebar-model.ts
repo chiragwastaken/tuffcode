@@ -1,4 +1,5 @@
 import type { Project, SubagentType, Thread } from '@tuffcode/contracts';
+import type { DeviceEntry } from '../../store/device-registry';
 import { SUBAGENT_TYPES, SUBAGENT_TYPE_LABEL } from '../subagents/subagent-model';
 
 /** A project plus the threads that belong to it, newest first. */
@@ -79,12 +80,79 @@ export function filterGroups(
   return filtered;
 }
 
-/** A project row, a thread row, a nested child row, or the empty placeholder. */
+/** A device plus its project groups, in registry order. */
+export interface DeviceThreadGroup {
+  device: DeviceEntry;
+  groups: ProjectThreadGroup[];
+}
+
+/** Groups every device's threads under its projects; a peer needs no extra shape. */
+export function groupThreadsByDevice(devices: readonly DeviceEntry[]): DeviceThreadGroup[] {
+  return devices.map((device) => ({
+    device,
+    groups: groupThreadsByProject(device.projects, Object.values(device.threads)),
+  }));
+}
+
+/** Root threads a device shows, for its header count. */
+export function countRootThreads(groups: readonly ProjectThreadGroup[]): number {
+  let count = 0;
+  for (const group of groups) {
+    for (const thread of group.threads) {
+      if (thread.parentThreadId === null) count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * The sidebar's top level: one row per device when there is more than one, then the
+ * selected device's projects and chats. A single device emits exactly the project
+ * rows `buildSidebarItems` emits, so today's sidebar does not change.
+ *
+ * Only the selected device expands. The others stay one row with their count, which
+ * is what makes switching change the visible chats.
+ */
+export function buildDeviceSidebarItems(
+  deviceGroups: readonly DeviceThreadGroup[],
+  activeDeviceId: string | null,
+  isCollapsed: (deviceId: string, projectId: string) => boolean,
+): SidebarItem[] {
+  const showDeviceRows = deviceGroups.length > 1;
+  const selected = activeDeviceId ?? deviceGroups[0]?.device.id ?? null;
+  const items: SidebarItem[] = [];
+  for (const entry of deviceGroups) {
+    const active = entry.device.id === selected;
+    if (showDeviceRows) {
+      items.push({
+        kind: 'device',
+        device: entry.device,
+        threadCount: countRootThreads(entry.groups),
+        active,
+      });
+      if (!active) continue;
+    }
+    if (entry.groups.length === 0) {
+      // A device with no chats keeps its row and says so instead of vanishing. A
+      // lone device stays empty here so the sidebar renders today's spacer.
+      if (showDeviceRows) items.push({ kind: 'device-empty', deviceId: entry.device.id });
+      continue;
+    }
+    items.push(
+      ...buildSidebarItems(entry.groups, (projectId) => isCollapsed(entry.device.id, projectId)),
+    );
+  }
+  return items;
+}
+
+/** A device row, a project row, a thread row, a nested child row, or a placeholder. */
 export type SidebarItem =
+  | { kind: 'device'; device: DeviceEntry; threadCount: number; active: boolean }
   | { kind: 'project'; project: Project; threadCount: number; collapsed: boolean }
   | { kind: 'thread'; thread: Thread }
   | { kind: 'child'; thread: Thread; parentId: string; depth: number }
-  | { kind: 'empty'; projectId: string };
+  | { kind: 'empty'; projectId: string }
+  | { kind: 'device-empty'; deviceId: string };
 
 /** Rows stop indenting after three levels; deeper descendants keep the last step. */
 export const MAX_CHILD_DEPTH = 3;
@@ -156,6 +224,8 @@ function compareChildren(a: Thread, b: Thread): number {
 
 export function sidebarItemKey(item: SidebarItem): string {
   switch (item.kind) {
+    case 'device':
+      return `device:${item.device.id}`;
     case 'project':
       return `project:${item.project.id}`;
     case 'thread':
@@ -164,15 +234,19 @@ export function sidebarItemKey(item: SidebarItem): string {
       return `child:${item.thread.id}`;
     case 'empty':
       return `empty:${item.projectId}`;
+    case 'device-empty':
+      return `device-empty:${item.deviceId}`;
   }
 }
 
 /** Row heights from D38: a 48px thread row, a 44px child, 32px for the rest. */
 export const SIDEBAR_ITEM_HEIGHT: Record<SidebarItem['kind'], number> = {
+  device: 32,
   project: 32,
   thread: 48,
   child: 44,
   empty: 32,
+  'device-empty': 32,
 };
 
 /** The 2px gap between sidebar rows, kept out of the measured row height. */
@@ -246,6 +320,17 @@ export function needsVirtualization(groups: readonly ProjectThreadGroup[]): bool
     if (rows > VIRTUALIZE_AFTER) return true;
   }
   return false;
+}
+
+/** Only the selected device's chats mount, so its thread count decides. */
+export function needsDeviceVirtualization(
+  deviceGroups: readonly DeviceThreadGroup[],
+  activeDeviceId: string | null,
+): boolean {
+  const selected = activeDeviceId ?? deviceGroups[0]?.device.id ?? null;
+  const entry =
+    deviceGroups.find((group) => group.device.id === selected) ?? deviceGroups[0];
+  return entry === undefined ? false : needsVirtualization(entry.groups);
 }
 
 /** Storage key for the projects whose threads are collapsed in the sidebar. */

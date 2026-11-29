@@ -1,5 +1,6 @@
-import type { AdapterEvent, Message, ThreadEventRow } from '@tuffcode/contracts';
+import type { AdapterEvent, Message, Project, Thread, ThreadEventRow } from '@tuffcode/contracts';
 import { describe, expect, it } from 'vitest';
+import { selectActiveThread, selectThreads, type DeviceEntry } from './device-registry';
 import {
   MAX_EVENTS_PER_SUBAGENT,
   MAX_EVENTS_PER_THREAD,
@@ -513,5 +514,136 @@ describe('diagnostics', () => {
 
     store.getState().setDiagnostics('thread-1', []);
     expect(store.getState().diagnostics['thread-1']).toEqual([]);
+  });
+});
+
+/** A thread fixture for the device tests, shared by both registry and store cases. */
+function deviceThread(id: string, projectId: string, updatedAt: string): Thread {
+  return {
+    id,
+    projectId,
+    parentThreadId: null,
+    title: id,
+    providerId: 'provider-1',
+    modelId: 'model-1',
+    executionMode: 'work',
+    permissionMode: 'ask',
+    status: 'idle',
+    worktreePath: null,
+    branch: null,
+    baseBranch: null,
+    prUrl: null,
+    reasoningEffort: null,
+    lastSeq: 0,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt,
+  };
+}
+
+describe('device switching', () => {
+  const bootstrap = {
+    port: 4310,
+    version: '0.0.0',
+    platform: 'linux',
+    deviceId: 'dev-local',
+  };
+
+  const localProject: Project = {
+    id: 'p-local',
+    name: 'Local',
+    path: '/work/local',
+    defaultBranch: 'main',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    lastOpenedAt: null,
+  };
+
+  const peerProject: Project = {
+    ...localProject,
+    id: 'p-peer',
+    name: 'Peer',
+    path: '/work/peer',
+  };
+
+  const localThread = deviceThread('t-local', 'p-local', '2026-01-02T00:00:00.000Z');
+  const peerThread = deviceThread('t-peer', 'p-peer', '2026-01-09T00:00:00.000Z');
+
+  function seeded(): ReturnType<typeof createAppStore> {
+    const store = createAppStore();
+    store.getState().setBootstrap(bootstrap);
+    store.getState().upsertProject(localProject);
+    store.getState().upsertThread(localThread);
+    const peer: DeviceEntry = {
+      id: 'peer',
+      label: 'Studio',
+      platform: 'win32',
+      connected: false,
+      projects: [peerProject],
+      threads: { 't-peer': peerThread },
+    };
+    store.setState((state) => ({ devices: [...state.devices, peer] }));
+    return store;
+  }
+
+  it('seeds one local device from bootstrap', () => {
+    const store = createAppStore();
+    store.getState().setBootstrap(bootstrap);
+
+    expect(store.getState().devices).toEqual([
+      {
+        id: 'dev-local',
+        label: 'This device',
+        platform: 'linux',
+        connected: true,
+        projects: [],
+        threads: {},
+      },
+    ]);
+    expect(store.getState().activeDeviceId).toBe('dev-local');
+  });
+
+  it('shows the selected device chats and resolves its active thread', () => {
+    const store = seeded();
+
+    store.getState().setActiveDevice('peer');
+
+    expect(store.getState().activeDeviceId).toBe('peer');
+    expect(store.getState().activeThreadId).toBe('t-peer');
+    expect(selectThreads(store.getState())).toEqual({ 't-peer': peerThread });
+    expect(selectActiveThread(store.getState())?.id).toBe('t-peer');
+
+    store.getState().setActiveDevice('dev-local');
+
+    expect(store.getState().activeThreadId).toBe('t-local');
+    expect(selectActiveThread(store.getState())?.id).toBe('t-local');
+  });
+
+  it('qualifies setActiveThread by the device that owns the thread', () => {
+    const store = seeded();
+
+    store.getState().setActiveThread('t-peer');
+
+    expect(store.getState().activeDeviceId).toBe('peer');
+    expect(selectActiveThread(store.getState())?.id).toBe('t-peer');
+  });
+
+  it('keeps local mutations on the local device while a peer is selected', () => {
+    const store = seeded();
+    store.getState().setActiveDevice('peer');
+    const created = deviceThread('t-new', 'p-local', '2026-01-10T00:00:00.000Z');
+
+    store.getState().upsertThread(created);
+
+    const devices = store.getState().devices;
+    expect(devices.find((entry) => entry.id === 'dev-local')?.threads['t-new']).toEqual(created);
+    expect(devices.find((entry) => entry.id === 'peer')?.threads['t-new']).toBeUndefined();
+  });
+
+  it('advances the local thread cursor in the registry', () => {
+    const store = seeded();
+
+    store.getState().appendEvent('t-local', textEvent(1));
+
+    const entry = store.getState().devices.find((device) => device.id === 'dev-local');
+    expect(entry?.threads['t-local']?.lastSeq).toBe(1);
   });
 });

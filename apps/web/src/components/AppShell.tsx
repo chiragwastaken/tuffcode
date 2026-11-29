@@ -21,6 +21,7 @@ import {
 import { useAppStore } from '../store/app-store';
 import type { RpcClient } from '../rpc/client';
 import { useRpc } from '../rpc/rpc-context';
+import { selectThread } from '../store/device-registry';
 import { InspectorPanel } from './inspector/InspectorPanel';
 import {
   EMPTY_DOCK,
@@ -105,7 +106,7 @@ export function AppShell() {
   const visibility = shellVisibility(pathname);
   const threadMatch = matchRoute({ to: '/project/$projectId/thread/$threadId' });
   const threadId = threadMatch === false ? null : threadMatch.threadId;
-  const thread = useAppStore((state) => (threadId === null ? undefined : state.threads[threadId]));
+  const thread = useAppStore((state) => (threadId === null ? undefined : selectThread(state, threadId)));
   const hasThread = threadId !== null;
   const showModeSwitch = hasThread && !visibility.backToWorkspace;
   const dockTabs = visibleDockTabs(dock, thread);

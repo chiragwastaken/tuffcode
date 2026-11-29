@@ -14,6 +14,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { selectProjects } from '../../store/device-registry';
 import {
   buildCreateThreadParams,
   resolveInitialProject,
@@ -46,7 +47,7 @@ export function NewThreadDialog({
   onCreated,
 }: NewThreadDialogProps) {
   const rpc = useRpc();
-  const projects = useAppStore((state) => state.projects);
+  const projects = useAppStore(selectProjects);
   const settings = useAppStore((state) => state.settings);
   const [projectId, setProjectId] = useState<string | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceChoice>('folder');

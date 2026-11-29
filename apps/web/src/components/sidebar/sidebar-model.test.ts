@@ -1,15 +1,19 @@
 import type { Project, Thread } from '@tuffcode/contracts';
 import { describe, expect, it } from 'vitest';
+import type { DeviceEntry } from '../../store/device-registry';
 import {
   SIDEBAR_COLLAPSED_KEY,
   SIDEBAR_ITEM_HEIGHT,
   VIRTUALIZE_AFTER,
+  buildDeviceSidebarItems,
   buildSidebarItems,
   childThreadLabel,
   filterGroups,
   formatRelativeTime,
+  groupThreadsByDevice,
   groupThreadsByProject,
   isCouncilChild,
+  needsDeviceVirtualization,
   needsVirtualization,
   readCollapsedProjects,
   sidebarItemHeight,
@@ -56,6 +60,24 @@ function makeThread(
 
 function group(project: Project, threads: Thread[]): ProjectThreadGroup {
   return { project, threads };
+}
+
+function makeDevice(input: {
+  id: string;
+  label?: string;
+  platform?: string;
+  connected?: boolean;
+  projects?: Project[];
+  threads?: Thread[];
+}): DeviceEntry {
+  return {
+    id: input.id,
+    label: input.label ?? input.id,
+    platform: input.platform ?? 'linux',
+    connected: input.connected ?? true,
+    projects: input.projects ?? [],
+    threads: Object.fromEntries((input.threads ?? []).map((thread) => [thread.id, thread])),
+  };
 }
 
 function groupsWithThreadCount(count: number): ProjectThreadGroup[] {
@@ -329,7 +351,14 @@ describe('buildSidebarItems', () => {
 
     const items = buildSidebarItems([group(alpha, [root, child])], () => false);
 
-    expect(SIDEBAR_ITEM_HEIGHT).toEqual({ project: 32, thread: 48, child: 44, empty: 32 });
+    expect(SIDEBAR_ITEM_HEIGHT).toEqual({
+      device: 32,
+      project: 32,
+      thread: 48,
+      child: 44,
+      empty: 32,
+      'device-empty': 32,
+    });
     expect(items.map(sidebarItemHeight)).toEqual([32, 48, 44]);
   });
 
@@ -482,5 +511,142 @@ describe('formatRelativeTime', () => {
 
   it('renders nothing for an unparseable timestamp', () => {
     expect(formatRelativeTime('not-a-date', now)).toBe('');
+  });
+});
+
+describe('device grouping', () => {
+  const alpha = makeProject({ id: 'p1', name: 'Alpha' });
+  const beta = makeProject({ id: 'p2', name: 'Beta' });
+  const peerProject = makeProject({ id: 'p9', name: 'Studio' });
+  const localThread = makeThread({ id: 't1', projectId: 'p1', title: 'Local one' });
+  const peerThread = makeThread({ id: 't9', projectId: 'p9', title: 'Peer one' });
+
+  function twoDevices(): DeviceEntry[] {
+    return [
+      makeDevice({ id: 'local', label: 'This device', projects: [alpha, beta], threads: [localThread] }),
+      makeDevice({
+        id: 'peer',
+        label: 'Studio',
+        platform: 'win32',
+        connected: false,
+        projects: [peerProject],
+        threads: [peerThread],
+      }),
+    ];
+  }
+
+  it('groups threads by device, then by project inside each device', () => {
+    const groups = groupThreadsByDevice(twoDevices());
+
+    expect(groups.map((entry) => entry.device.id)).toEqual(['local', 'peer']);
+    expect(groups[0]?.groups.map((entry) => entry.project.id)).toEqual(['p1', 'p2']);
+    expect(groups[0]?.groups[0]?.threads.map((thread) => thread.id)).toEqual(['t1']);
+    expect(groups[1]?.groups.map((entry) => entry.project.id)).toEqual(['p9']);
+    expect(groups[1]?.groups[0]?.threads.map((thread) => thread.id)).toEqual(['t9']);
+  });
+
+  it('renders one device byte-identically to the current grouping helper', () => {
+    const groups = groupThreadsByProject([alpha, beta], [localThread]);
+    const deviceGroups = groupThreadsByDevice([
+      makeDevice({ id: 'local', projects: [alpha, beta], threads: [localThread] }),
+    ]);
+
+    expect(
+      buildDeviceSidebarItems(deviceGroups, 'local', (_deviceId, projectId) =>
+        projectId === 'p2',
+      ),
+    ).toEqual(
+      buildSidebarItems(groups, (projectId) => projectId === 'p2'),
+    );
+  });
+
+  it('keeps the single device empty state to today\'s spacer', () => {
+    const deviceGroups = groupThreadsByDevice([makeDevice({ id: 'local' })]);
+
+    expect(buildDeviceSidebarItems(deviceGroups, 'local', () => false)).toEqual([]);
+    expect(buildSidebarItems([], () => false)).toEqual([]);
+  });
+
+  it('renders two device groups with only the selected one expanded', () => {
+    const items = buildDeviceSidebarItems(groupThreadsByDevice(twoDevices()), 'local', () => false);
+
+    expect(items.map(sidebarItemKey)).toEqual([
+      'device:local',
+      'project:p1',
+      'thread:t1',
+      'project:p2',
+      'empty:p2',
+      'device:peer',
+    ]);
+    expect(items[0]).toMatchObject({ kind: 'device', active: true, threadCount: 1 });
+    expect(items[5]).toMatchObject({ kind: 'device', active: false, threadCount: 1 });
+    expect(items[5]).toMatchObject({ device: { connected: false, label: 'Studio' } });
+  });
+
+  it('switching devices changes the visible chats', () => {
+    const deviceGroups = groupThreadsByDevice(twoDevices());
+
+    const local = buildDeviceSidebarItems(deviceGroups, 'local', () => false);
+    const peer = buildDeviceSidebarItems(deviceGroups, 'peer', () => false);
+
+    expect(local.map(sidebarItemKey)).toEqual([
+      'device:local',
+      'project:p1',
+      'thread:t1',
+      'project:p2',
+      'empty:p2',
+      'device:peer',
+    ]);
+    expect(peer.map(sidebarItemKey)).toEqual([
+      'device:local',
+      'device:peer',
+      'project:p9',
+      'thread:t9',
+    ]);
+  });
+
+  it('keeps a device with no chats as an empty group rather than dropping it', () => {
+    const deviceGroups = groupThreadsByDevice([
+      makeDevice({ id: 'local', projects: [alpha], threads: [localThread] }),
+      makeDevice({ id: 'peer', label: 'New laptop' }),
+    ]);
+
+    expect(buildDeviceSidebarItems(deviceGroups, 'peer', () => false).map(sidebarItemKey)).toEqual([
+      'device:local',
+      'device:peer',
+      'device-empty:peer',
+    ]);
+  });
+
+  it('qualifies collapse state per device without changing the local keys', () => {
+    const deviceGroups = groupThreadsByDevice(twoDevices());
+    const collapsed = new Set(['p1', 'peer:p9']);
+
+    const items = buildDeviceSidebarItems(deviceGroups, 'local', (deviceId, projectId) =>
+      collapsed.has(deviceId === 'local' ? projectId : `${deviceId}:${projectId}`),
+    );
+
+    expect(items.map(sidebarItemKey)).toEqual([
+      'device:local',
+      'project:p1',
+      'project:p2',
+      'empty:p2',
+      'device:peer',
+    ]);
+    expect(items[1]).toMatchObject({ kind: 'project', collapsed: true });
+  });
+
+  it('counts only the selected device when deciding on virtualization', () => {
+    const threads = Array.from({ length: VIRTUALIZE_AFTER + 1 }, (_, index) =>
+      makeThread({ id: `t${index}`, projectId: 'p1', title: `Thread ${index}` }),
+    );
+    const deviceGroups = groupThreadsByDevice([
+      makeDevice({ id: 'local', projects: [alpha], threads }),
+      makeDevice({ id: 'peer', projects: [peerProject] }),
+    ]);
+
+    expect(needsDeviceVirtualization(deviceGroups, 'local')).toBe(true);
+    expect(needsDeviceVirtualization(deviceGroups, 'peer')).toBe(false);
+    expect(needsVirtualization(groupThreadsByProject([alpha], threads))).toBe(true);
   });
 });

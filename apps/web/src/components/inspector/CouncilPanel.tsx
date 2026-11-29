@@ -5,6 +5,7 @@ import { MessagesSquare, RefreshCw, X } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { selectThread } from '../../store/device-registry';
 import { CouncilBoard } from '../council/CouncilBoard';
 import type { BoardNode } from '../council/council-board';
 import { goalIdFromLatest } from '../council/council-goal-source';
@@ -37,8 +38,10 @@ const POLL_INTERVAL_MS = 3000;
 export function CouncilPanel({ threadId }: CouncilPanelProps) {
   const rpc = useRpc();
   const navigate = useNavigate();
-  const projectId = useAppStore((state) => state.threads[threadId]?.projectId);
-  const executionMode = useAppStore((state) => state.threads[threadId]?.executionMode ?? 'work');
+  const projectId = useAppStore((state) => selectThread(state, threadId)?.projectId);
+  const executionMode = useAppStore(
+    (state) => selectThread(state, threadId)?.executionMode ?? 'work',
+  );
   const upsertThread = useAppStore((state) => state.upsertThread);
 
   const [goalId, setGoalId] = useState<string | null>(null);
