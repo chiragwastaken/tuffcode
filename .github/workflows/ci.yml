@@ -143,11 +143,14 @@ jobs:
       - name: Build server
         run: pnpm build:server
 
-      - name: Build desktop
-        run: pnpm build
-
+      # Order matters: both builds write apps/web/dist, but the web build uses
+      # absolute /assets URLs for the server and the desktop build uses relative
+      # URLs for Electron's file:// load. The desktop build must run last.
       - name: Build web
         run: pnpm --filter @tuffcode/web build
+
+      - name: Build desktop
+        run: pnpm build
 
       - name: Run Electron e2e (Linux)
         if: runner.os == 'Linux'
