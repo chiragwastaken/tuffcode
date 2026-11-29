@@ -32,7 +32,7 @@ export function subscribeTerminalRequests(listener: () => void): () => void {
   };
 }
 
-export type TerminalShellFamily = 'posix' | 'powershell';
+export type TerminalShellFamily = 'posix' | 'powershell' | 'cmd';
 
 /**
  * The shell family the terminal resolves for this host. AppShell records the host
@@ -48,9 +48,10 @@ function detectedShellFamily(): TerminalShellFamily {
 }
 
 /**
- * A `cd` for the thread's shell. POSIX single quotes escape a literal quote as `'\''`;
- * PowerShell single quotes double it. Both keep `"`, `$`, a backtick, `!` and spaces
- * literal, so no character reaches the shell as syntax.
+ * A `cd` for the thread's shell. The server reports the family it resolved, because the
+ * shell is user configured: `cmd.exe` treats single quotes literally, PowerShell doubles
+ * a single quote, and a POSIX shell escapes it as `'\''`. All three keep `$`, a backtick,
+ * `!` and spaces literal, so no character reaches the shell as syntax.
  */
 export function terminalCdCommand(
   path: string,
@@ -61,6 +62,8 @@ export function terminalCdCommand(
   const quoted =
     family === 'powershell'
       ? `'${target.replaceAll("'", "''")}'`
-      : `'${target.replaceAll("'", "'\\''")}'`;
+      : family === 'cmd'
+        ? `"${target}"`
+        : `'${target.replaceAll("'", "'\\''")}'`;
   return `cd ${quoted}\r`;
 }

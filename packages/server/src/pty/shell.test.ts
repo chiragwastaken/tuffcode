@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { RpcError } from '../errors.js';
-import { rawShellCandidates, shellCandidates, resolveShell } from './shell.js';
+import { rawShellCandidates, shellCandidates, resolveShell, shellFamily } from './shell.js';
 
 function only(...available: string[]): (command: string) => boolean {
   return (command) => available.includes(command);
@@ -104,5 +104,15 @@ describe('shellCandidates', () => {
       'powershell.exe',
       'cmd.exe',
     ]);
+  });
+
+  it('classifies the resolved shell for cd quoting', () => {
+    expect(shellFamily('C:\\Windows\\System32\\cmd.exe')).toBe('cmd');
+    expect(shellFamily('C:\\Program Files\\PowerShell\\7\\pwsh.exe')).toBe('powershell');
+    expect(
+      shellFamily('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'),
+    ).toBe('powershell');
+    expect(shellFamily('C:\\Program Files\\Git\\bin\\bash.exe')).toBe('posix');
+    expect(shellFamily('/bin/bash')).toBe('posix');
   });
 });

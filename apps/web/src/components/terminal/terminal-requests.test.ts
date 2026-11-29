@@ -44,4 +44,15 @@ describe('terminalCdCommand', () => {
       expect(terminalCdCommand(path, family)).toBe(expected);
     },
   );
+
+  it.each([
+    ['posix', "src/it's $a`b!c d/f.ts", "cd 'src/it'\\''s $a`b!c d'\r"],
+    ['powershell', "src/it's $a`b!c d/f.ts", "cd 'src/it''s $a`b!c d'\r"],
+    ['cmd', "src/it's $a`b!c d/f.ts", 'cd "src/it\'s $a`b!c d"\r'],
+  ] as [TerminalShellFamily, string, string][])(
+    'quotes the same special directory for %s',
+    (family, path, expected) => {
+      expect(terminalCdCommand(path, family)).toBe(expected);
+    },
+  );
 });

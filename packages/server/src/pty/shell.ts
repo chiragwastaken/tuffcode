@@ -14,6 +14,19 @@ export const POSIX_FALLBACK_SHELLS: readonly string[] = ['/bin/bash', '/bin/sh',
 export const FALLBACK_SHELLS: readonly string[] =
   process.platform === 'win32' ? WINDOWS_FALLBACK_SHELLS : POSIX_FALLBACK_SHELLS;
 
+/** The quoting family of a resolved shell; the renderer needs it to build `cd`. */
+export type ShellFamily = 'posix' | 'powershell' | 'cmd';
+
+/** Classifies a resolved shell path by the quoting rules its `cd` needs. */
+export function shellFamily(shell: string): ShellFamily {
+  const name = (shell.split(/[\\/]/).at(-1) ?? '').toLowerCase();
+  if (name === 'cmd' || name === 'cmd.exe') return 'cmd';
+  if (name === 'pwsh' || name === 'pwsh.exe' || name === 'powershell' || name === 'powershell.exe') {
+    return 'powershell';
+  }
+  return 'posix';
+}
+
 function isFile(path: string): boolean {
   try {
     return statSync(path).isFile();
