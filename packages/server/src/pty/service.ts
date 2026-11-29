@@ -3,8 +3,8 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { newId, normalizePath, toLongPath, type Logger } from '@tuffcode/shared';
 import { spawn, type IPty } from 'node-pty';
 import type { Repos } from '../db/repos/index.js';
+import type { WarningLog } from '../diagnostics.js';
 import { conflict, notFound } from '../errors.js';
-import type { EventBus } from '../events.js';
 import { scrubbedEnv } from '../git/runGit.js';
 import { resolveShell, type ShellExists } from './shell.js';
 
@@ -31,7 +31,8 @@ export interface TerminalServiceOptions {
   /** Test seam: replaces node-pty's `spawn`. */
   spawnPty?: typeof spawn;
   logger: Logger;
-  bus: EventBus;
+  /** The diagnostics warning log; a close that cannot confirm the exit lands here. */
+  warnings: WarningLog;
 }
 
 interface Session extends TerminalSessionInfo {
@@ -249,10 +250,12 @@ async function killSession(session: Session): Promise<boolean> {
 
 /**
  * Records a close that could not confirm the exit. Teardown never throws, so a
- * surviving child is reported to the log and the diagnostics export instead: the
- * pid and the pty's session id are what a bug report needs.
+ * surviving child is reported to the log and the diagnostics warning log instead:
+ * the pid and the pty's session id are what a bug report needs. This deliberately
+ * does not emit `server.warning`: that event type is on the remote allowlist, and a
+ * paired phone has no use for the desktop's process layout.
  */
-function reportCloseTimeout(session: Session, logger: Logger, bus: EventBus): void {
+function reportCloseTimeout(session: Session, logger: Logger, warnings: WarningLog): void {
   const pid = session.pty.pid;
   // forkpty makes the shell a session leader, so its session id is its pid; Windows
   // has no POSIX session, and a pty without a pid has neither.
@@ -263,17 +266,11 @@ function reportCloseTimeout(session: Session, logger: Logger, bus: EventBus): vo
     pid,
     sessionId,
   });
-  bus.emit({
-    kind: 'event',
-    type: 'server.warning',
-    payload: {
-      message:
-        sessionId === null
-          ? `terminal ${session.terminalId} did not exit after close (pid ${pid})`
-          : `terminal ${session.terminalId} did not exit after close (pid ${pid}, session ${sessionId})`,
-      code: 'pty.close',
-    },
-  });
+  warnings.push(
+    sessionId === null
+      ? `terminal ${session.terminalId} did not exit after close (pid ${pid})`
+      : `terminal ${session.terminalId} did not exit after close (pid ${pid}, session ${sessionId})`,
+  );
 }
 
 /**
@@ -286,7 +283,7 @@ export class TerminalService {
   readonly #shellExists: ShellExists | undefined;
   readonly #spawnPty: typeof spawn;
   readonly #logger: Logger;
-  readonly #bus: EventBus;
+  readonly #warnings: WarningLog;
   readonly #sessions = new Map<string, Session>();
 
   constructor(options: TerminalServiceOptions) {
@@ -295,7 +292,7 @@ export class TerminalService {
     this.#shellExists = options.shellExists;
     this.#spawnPty = options.spawnPty ?? spawn;
     this.#logger = options.logger;
-    this.#bus = options.bus;
+    this.#warnings = options.warnings;
   }
 
   get size(): number {
@@ -375,7 +372,7 @@ export class TerminalService {
     const session = this.#session(terminalId);
     this.#sessions.delete(terminalId);
     const exited = await killSession(session);
-    if (!exited) reportCloseTimeout(session, this.#logger, this.#bus);
+    if (!exited) reportCloseTimeout(session, this.#logger, this.#warnings);
     return exited;
   }
 
@@ -386,7 +383,7 @@ export class TerminalService {
     await Promise.all(
       sessions.map(async (session) => {
         if (!(await killSession(session))) {
-          reportCloseTimeout(session, this.#logger, this.#bus);
+          reportCloseTimeout(session, this.#logger, this.#warnings);
         }
       }),
     );

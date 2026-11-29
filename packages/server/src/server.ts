@@ -302,7 +302,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       bus.emit({ kind: 'event', type: 'terminal.data', threadId, payload: { terminalId, data } });
     },
     logger,
-    bus,
+    warnings,
   });
 
   const sockets = createRemoteSockets();

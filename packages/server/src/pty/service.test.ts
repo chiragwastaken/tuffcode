@@ -1,9 +1,10 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Thread } from '@tuffcode/contracts';
+import type { ServerEvent, Thread } from '@tuffcode/contracts';
 import type { Logger } from '@tuffcode/shared';
 import type { IPty } from 'node-pty';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createWarningLog } from '../diagnostics.js';
 import { RpcError } from '../errors.js';
 import { createEventBus } from '../events.js';
 import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
@@ -126,7 +127,7 @@ describe('TerminalService', () => {
         for (const waiter of waiters) waiter();
       },
       logger: silentLogger(),
-      bus: createEventBus(),
+      warnings: createWarningLog(),
     });
   });
 
@@ -395,23 +396,28 @@ describe('TerminalService', () => {
   );
 
   it(
-    'returns false and reports when the exit never arrives',
+    'records an unconfirmed close in the diagnostics log without a server event',
     async () => {
       const worktree = join(ctx.env.root, 'wt-no-exit');
       mkdirSync(worktree, { recursive: true });
       addThread(ctx, 'thr_no_exit', worktree);
       const logged: Array<{ message: string; fields?: Record<string, unknown> }> = [];
-      const warnings: string[] = [];
-      const bus = createEventBus();
-      bus.subscribe((event) => {
-        if (event.type === 'server.warning') warnings.push(event.payload.message);
-      });
       const logger: Logger = {
         ...silentLogger(),
         warn: (message, fields) => {
           logged.push({ message, fields });
         },
       };
+      const warnings = createWarningLog();
+      // The server's wiring: a `server.warning` on the bus is the only way a frame
+      // reaches a socket, and it is also what feeds this log. The close path must
+      // land in the log without touching the bus, or a paired phone would get it.
+      const bus = createEventBus();
+      const busEvents: ServerEvent[] = [];
+      bus.subscribe((event) => {
+        busEvents.push(event);
+        if (event.type === 'server.warning') warnings.push(event.payload.message);
+      });
       // A pty that never emits onExit and whose pid cannot be signalled: the exit
       // wait has to time out and the close has to report instead of throwing.
       const pid = 2_147_483_647;
@@ -427,7 +433,7 @@ describe('TerminalService', () => {
         repos: ctx.repos,
         onData: () => undefined,
         logger,
-        bus,
+        warnings,
         spawnPty: () => stuck,
       });
 
@@ -440,8 +446,15 @@ describe('TerminalService', () => {
         pid,
         sessionId: isWindows ? null : pid,
       });
-      expect(warnings).toHaveLength(1);
-      expect(warnings[0]).toContain(String(pid));
+      expect(busEvents).toEqual([]);
+      expect(warnings.list()).toHaveLength(1);
+      expect(warnings.list()[0]).toContain(String(pid));
+
+      // Control: the observer and the server's log wiring are live, so the empty
+      // event list above is an absence, not a broken subscription.
+      bus.emit({ kind: 'event', type: 'server.warning', payload: { message: 'control' } });
+      expect(busEvents).toHaveLength(1);
+      expect(warnings.list()).toHaveLength(2);
     },
     ROUND_TRIP_TIMEOUT_MS,
   );
