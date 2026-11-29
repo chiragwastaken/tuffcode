@@ -63,12 +63,12 @@ import { DEFAULT_CONTEXT_WARNING_THRESHOLD } from './context-meter';
 import { ContextMeter } from './ContextMeter';
 import {
   addLocalUserMessage,
-  clearLocalUserMessages,
   failLocalUserMessage,
   nextLocalUserMessageId,
   resolveLocalUserMessage,
 } from './local-messages';
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
+import { reloadThreadTranscript } from './transcript-reload';
 import { sendFeedback } from './send-feedback';
 import {
   filterPalette,
@@ -139,8 +139,6 @@ export function Composer({ thread }: ComposerProps) {
   const settings = useAppStore((state) => state.settings);
   const providers = useAppStore((state) => state.providers);
   const upsertThread = useAppStore((state) => state.upsertThread);
-  const setMessages = useAppStore((state) => state.setMessages);
-  const setEvents = useAppStore((state) => state.setEvents);
 
   const [input, setInput] = useState(() => takePendingDraft(thread?.id) ?? '');
   const [hint, setHint] = useState<string | null>(null);
@@ -358,13 +356,7 @@ export function Composer({ thread }: ComposerProps) {
 
   /** Re-reads the transcript after the server rewrote it (clear or compact). */
   async function refreshTranscript(threadId: string): Promise<void> {
-    const [messages, page] = await Promise.all([
-      rpc.request('messages.list', { threadId }),
-      rpc.request('threads.events', { id: threadId, sinceSeq: 0, limit: 1000 }),
-    ]);
-    setMessages(threadId, messages);
-    setEvents(threadId, page.events);
-    clearLocalUserMessages(threadId);
+    await reloadThreadTranscript(rpc, threadId);
   }
 
   /** Runs one slash input through the server and carries out what it decided. */
