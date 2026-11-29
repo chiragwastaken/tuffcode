@@ -11,9 +11,12 @@ import {
   formatPercent,
   formatSegmentPercent,
   formatTokenCount,
+  formatUsd,
   isContextWarning,
   limitSourceLabel,
   segmentPercent,
+  spendWarnings,
+  todayCostUsd,
   usagePercent,
   type ContextUsage,
 } from './context-meter';
@@ -53,6 +56,88 @@ describe('context meter percent', () => {
     expect(formatTokenCount(200_000)).toBe('200k');
     expect(formatTokenCount(1_000_000)).toBe('1M');
     expect(formatTokenCount(1_250_000)).toBe('1.3M');
+  });
+});
+
+describe('spend formatting and warnings', () => {
+  it('formats USD without lying about sub-cent or unknown values', () => {
+    const cases: [number | null | undefined, string][] = [
+      [null, 'Unknown'],
+      [undefined, 'Unknown'],
+      [Number.NaN, 'Unknown'],
+      [-1, 'Unknown'],
+      [0, '$0.00'],
+      [0.0004, '<$0.01'],
+      [0.0099, '<$0.01'],
+      [0.01, '$0.01'],
+      [0.014, '$0.01'],
+      [1.5, '$1.50'],
+      [12.3, '$12.30'],
+    ];
+    for (const [value, expected] of cases) {
+      expect(formatUsd(value)).toBe(expected);
+    }
+  });
+
+  it('sums only known costs from the local day', () => {
+    const now = new Date(2026, 0, 15, 12, 0, 0);
+    const today = new Date(2026, 0, 15, 10, 0, 0).toISOString();
+    const yesterday = new Date(2026, 0, 14, 23, 0, 0).toISOString();
+    const rows = [
+      { createdAt: today, costUsd: 0.2 },
+      { createdAt: today, costUsd: 0.3 },
+      { createdAt: today, costUsd: null },
+      { createdAt: yesterday, costUsd: 9 },
+    ];
+    expect(todayCostUsd(rows, now)).toBeCloseTo(0.5);
+    expect(todayCostUsd([{ createdAt: today, costUsd: null }], now)).toBeNull();
+    expect(todayCostUsd([], now)).toBeNull();
+  });
+
+  it('warns only for enabled thresholds with a known total', () => {
+    const off = spendWarnings({
+      threadUsd: 100,
+      todayUsd: 100,
+      warnUsdPerThread: 0,
+      warnUsdPerDay: 0,
+    });
+    expect(off).toEqual({ thread: false, day: false });
+
+    expect(
+      spendWarnings({
+        threadUsd: 5,
+        todayUsd: 1,
+        warnUsdPerThread: 5,
+        warnUsdPerDay: 2,
+      }),
+    ).toEqual({ thread: true, day: false });
+
+    expect(
+      spendWarnings({
+        threadUsd: 1,
+        todayUsd: 2,
+        warnUsdPerThread: 5,
+        warnUsdPerDay: 2,
+      }),
+    ).toEqual({ thread: false, day: true });
+
+    expect(
+      spendWarnings({
+        threadUsd: 5,
+        todayUsd: 2,
+        warnUsdPerThread: 5,
+        warnUsdPerDay: 2,
+      }),
+    ).toEqual({ thread: true, day: true });
+
+    expect(
+      spendWarnings({
+        threadUsd: null,
+        todayUsd: null,
+        warnUsdPerThread: 5,
+        warnUsdPerDay: 2,
+      }),
+    ).toEqual({ thread: false, day: false });
   });
 });
 

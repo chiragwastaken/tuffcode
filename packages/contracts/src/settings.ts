@@ -161,6 +161,11 @@ const SettingsFields = {
   subagentModels: SubagentModelsSchema,
   subagentConcurrency: z.number().int().min(1).max(8),
   contextWarningThreshold: z.number().min(0.5).max(0.95),
+  /** Soft spend warnings in USD. 0 disables a threshold; a warning never blocks a turn. */
+  spend: z.object({
+    warnUsdPerThread: z.number().min(0).default(0),
+    warnUsdPerDay: z.number().min(0).default(0),
+  }),
   autoCompact: z.boolean(),
   maxOutputTokens: z.number().int().min(256).max(65536),
   showContextMeter: z.boolean(),
@@ -207,6 +212,7 @@ export const SettingsSchema = z.object({
   subagentModels: SettingsFields.subagentModels.default(emptySubagentModels),
   subagentConcurrency: SettingsFields.subagentConcurrency.default(4),
   contextWarningThreshold: SettingsFields.contextWarningThreshold.default(0.8),
+  spend: SettingsFields.spend.default(() => ({ warnUsdPerThread: 0, warnUsdPerDay: 0 })),
   autoCompact: SettingsFields.autoCompact.default(true),
   maxOutputTokens: SettingsFields.maxOutputTokens.default(8192),
   showContextMeter: SettingsFields.showContextMeter.default(true),
