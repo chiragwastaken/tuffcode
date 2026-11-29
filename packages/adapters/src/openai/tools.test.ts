@@ -1,3 +1,4 @@
+import { browserRefRegistry } from '@tuffcode/contracts';
 import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1143,12 +1144,45 @@ describe('classifyExtraTool', () => {
     expect(classifyExtraTool('mcp', { action: 'call' }, 'accept-edits')).toBe('approve');
   });
 
+  it('asks for browser interactions, fails closed on an unknown ref, and always asks for a submit', () => {
+    browserRefRegistry.reset();
+    // No snapshot yet: an unknown ref asks in every mode rather than guessing.
+    for (const action of ['click', 'type', 'scroll', 'press']) {
+      expect(
+        classifyExtraTool('browser', { action, ref: 9, role: 'button', name: 'Go' }, 'full-auto'),
+      ).toBe('approve');
+    }
+    browserRefRegistry.remember([
+      { ref: 1, role: 'button', name: 'Menu', submit: false, password: false, form: false },
+      { ref: 2, role: 'button', name: 'Sign in', submit: true, password: false, form: true },
+      { ref: 3, role: 'input', name: 'Password', submit: false, password: true, form: true },
+    ]);
+    const safe = { action: 'click', ref: 1, role: 'button', name: 'Menu' };
+    expect(classifyExtraTool('browser', safe, 'read-only')).toBe('deny');
+    expect(classifyExtraTool('browser', safe, 'ask')).toBe('approve');
+    expect(classifyExtraTool('browser', safe, 'accept-edits')).toBe('approve');
+    expect(classifyExtraTool('browser', safe, 'full-auto')).toBe('allow');
+    expect(classifyExtraTool('browser', { ...safe, submit: true }, 'full-auto')).toBe('approve');
+    // A submit button and a password field ask in every mode.
+    expect(
+      classifyExtraTool('browser', { action: 'click', ref: 2, role: 'button', name: 'Sign in' }, 'full-auto'),
+    ).toBe('approve');
+    expect(
+      classifyExtraTool(
+        'browser',
+        { action: 'type', ref: 3, role: 'input', name: 'Password', text: 'x' },
+        'full-auto',
+      ),
+    ).toBe('approve');
+    browserRefRegistry.reset();
+  });
+
   it('allows every read-only browser action in every mode', () => {
     for (const action of ['snapshot', 'console', 'requests', 'url']) {
       expect(decisions('browser', { action })).toEqual(['allow', 'allow', 'allow', 'allow']);
     }
     for (const mode of MODES) {
-      expect(classifyExtraTool('browser', { action: 'click' }, mode)).toBe('deny');
+      // An interaction follows the ladder; a missing action is always refused.
       expect(classifyExtraTool('browser', {}, mode)).toBe('deny');
     }
   });

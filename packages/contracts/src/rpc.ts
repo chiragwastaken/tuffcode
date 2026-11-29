@@ -1024,6 +1024,14 @@ export const methods = {
     }),
     result: McpServerSchema,
   },
+  'browser.get': {
+    params: threadIdParam,
+    result: z.object({ takeover: z.boolean() }),
+  },
+  'browser.takeover': {
+    params: z.object({ threadId: IdSchema, active: z.boolean() }),
+    result: z.object({ takeover: z.boolean() }),
+  },
   'diagnostics.export': {
     params: EmptyObjectSchema,
     result: z.object({ path: z.string() }),

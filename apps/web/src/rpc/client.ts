@@ -82,6 +82,7 @@ export interface EventSink {
     subagentAnswered(input: SubagentAnsweredInput): void;
     setTodos(threadId: string, phases: TodoPhase[]): void;
     setPlugins(plugins: InstalledPlugin[]): void;
+    setBrowserTakeover(active: boolean): void;
   };
 }
 
@@ -335,6 +336,9 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
         break;
       case 'plugins.updated':
         state.setPlugins(event.payload);
+        break;
+      case 'browser.takeover':
+        state.setBrowserTakeover(event.payload.active);
         break;
       default:
         break;

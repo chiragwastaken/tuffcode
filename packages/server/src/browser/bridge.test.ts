@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { createBrowserBridge, type BrowserPort, type BrowserState } from './bridge.js';
+import {
+  TAKEOVER_MESSAGE,
+  createBrowserBridge,
+  type BrowserPort,
+  type BrowserState,
+} from './bridge.js';
 
 function fakePort(): {
   port: BrowserPort;
@@ -139,5 +144,32 @@ describe('createBrowserBridge', () => {
 
     expect(browser.available).toBe(false);
     await expect(browser.call({ method: 'state' })).rejects.toThrow(/unavailable/);
+  });
+});
+
+describe('takeover lease', () => {
+  it('refuses agent calls while the user owns the page and clears on release', async () => {
+    const fake = fakePort();
+    const browser = createBrowserBridge(fake.port);
+    const seen: boolean[] = [];
+    browser.onTakeover((active) => seen.push(active));
+
+    browser.setTakeover(true);
+    expect(browser.isTakenOver()).toBe(true);
+    await expect(browser.call({ method: 'state' })).rejects.toThrow(TAKEOVER_MESSAGE);
+
+    browser.setTakeover(false);
+    expect(browser.isTakenOver()).toBe(false);
+    expect(seen).toEqual([true, false]);
+    browser.dispose();
+  });
+
+  it('takes the lease from the view notification and clears it on dispose', () => {
+    const fake = fakePort();
+    const browser = createBrowserBridge(fake.port);
+    fake.deliver({ type: 'browser.takeover', active: true });
+    expect(browser.isTakenOver()).toBe(true);
+    browser.dispose();
+    expect(browser.isTakenOver()).toBe(false);
   });
 });

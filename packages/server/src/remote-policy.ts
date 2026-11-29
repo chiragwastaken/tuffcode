@@ -18,6 +18,8 @@ export type RemotePrincipal = 'desktop' | 'remote';
  */
 export const REMOTE_ALLOWED_METHODS: Readonly<Record<string, true>> = {
   'app.health': true,
+  'browser.get': true,
+  'browser.takeover': true,
   'checkpoints.list': true,
   'commands.list': true,
   'comments.add': true,
@@ -88,6 +90,7 @@ export const PHONE_SURFACE_METHODS: readonly string[] = [
  */
 export const REMOTE_ALLOWED_EVENTS: Readonly<Record<string, true>> = {
   'approval.requested': true,
+  'browser.takeover': true,
   'commands.updated': true,
   'context.updated': true,
   'council.updated': true,

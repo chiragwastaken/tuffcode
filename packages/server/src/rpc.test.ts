@@ -2,6 +2,7 @@ import type { AdapterSession, Message, ServerEvent } from '@tuffcode/contracts';
 import { AdapterUnavailableError, RPC_METHODS, methods } from '@tuffcode/contracts';
 import { cacheRoot } from '@tuffcode/shared';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import type { Browser } from './browser/bridge.js';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createCommandHandlers } from './commands/handlers.js';
@@ -24,6 +25,8 @@ const IMPLEMENTED = [
   'brain.preview',
   'brain.reset',
   'brain.upsert',
+  'browser.get',
+  'browser.takeover',
   'checkpoints.create',
   'checkpoints.list',
   'checkpoints.revert',
@@ -212,9 +215,21 @@ function makeHandlers(
     ...createCommandHandlers({ repos: ctx.repos, bus }),
     ...createSkillHandlers({ repos: ctx.repos, bus }),
   ]);
+  const browser: Browser = {
+    available: true,
+    call: async () => {
+      throw new Error('the browser bridge is not used in this test');
+    },
+    onState: () => () => undefined,
+    onTakeover: () => () => undefined,
+    isTakenOver: () => false,
+    setTakeover: () => undefined,
+    dispose: () => undefined,
+  };
   const handlers = createRpcHandlers({
     repos: ctx.repos,
     bus,
+    browser,
     version: '0.1.0',
     startedAt: Date.now(),
     dbPath: ctx.env.root,
