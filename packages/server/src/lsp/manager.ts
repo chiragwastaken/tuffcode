@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { scrubbedEnv } from '../git/runGit.js';
 import { createLspClient, type LspClient, type LspLogger, type LspSpawn } from './client.js';
-import { createEslintProvider } from './eslint.js';
+import { createEslintProvider, type EslintRunner } from './eslint.js';
 import {
   MAX_DIAGNOSTICS_PER_FILE,
   createDiagnosticStore,
@@ -61,6 +61,8 @@ export interface LspManagerOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   runCommand?: LspCommandRunner;
+  /** Test seam for the ESLint provider's CLI run. */
+  eslintRunCommand?: EslintRunner;
   idleMs?: number;
   maxServers?: number;
   waitMs?: number;
@@ -215,7 +217,14 @@ export function createLspManager(options: LspManagerOptions): LspManager {
   const fallbacks = new Map<string, ResolvedServer | null>();
   const roots = new Map<string, string>();
   const tscCache = new Map<string, { at: number; stdout: string }>();
-  const eslint = createEslintProvider({ resolveCommand, platform, logger });
+  const eslint = createEslintProvider({
+    resolveCommand,
+    platform,
+    logger,
+    ...(options.eslintRunCommand === undefined
+      ? {}
+      : { runCommand: options.eslintRunCommand }),
+  });
   let disposed = false;
 
   async function realRoot(worktree: string): Promise<string> {
@@ -689,8 +698,12 @@ export function createLspManager(options: LspManagerOptions): LspManager {
   /** Language server or `tsc` results, then ESLint as a sibling provider. */
   async function diagnosticsFor(input: LspDiagnosticsInput): Promise<LspDiagnostic[] | null> {
     const primary = await languageDiagnostics(input);
-    if (primary === null) return null;
+    // A plain JavaScript project has no TypeScript tooling but may still have ESLint;
+    // the lint provider must run even when the language server has nothing to say.
     const lint = await eslint.diagnosticsFor(input);
+    if (primary === null) {
+      return lint === null ? null : lint.slice(0, MAX_DIAGNOSTICS_PER_FILE);
+    }
     if (lint === null || lint.length === 0) return primary;
     return [...primary, ...lint].slice(0, MAX_DIAGNOSTICS_PER_FILE);
   }
