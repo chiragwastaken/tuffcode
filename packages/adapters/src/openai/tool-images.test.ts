@@ -89,7 +89,8 @@ class FakeClient implements ChatStreamer {
   constructor(private readonly streams: ReadableStream<Uint8Array>[]) {}
 
   async stream(request: ChatRequestBody): Promise<ReadableStream<Uint8Array>> {
-    this.requests.push(request);
+    // Snapshot the request: the turn strips images from the live history when it settles.
+    this.requests.push({ ...request, messages: structuredClone(request.messages) });
     const next = this.streams[this.index];
     this.index += 1;
     if (next === undefined) throw new Error('unexpected request');
@@ -121,11 +122,12 @@ describe('openai tool result images', () => {
 
   it('inlines the image as an image_url part when the turn has vision', async () => {
     const client = new FakeClient([streamOf(toolCallPayload()), streamOf(textPayload())]);
+    const messages: ChatMessage[] = [{ role: 'user', content: 'take a screenshot' }];
     const events = await collect(
       runTurn({
         ctx: context({ vision: true }),
         client,
-        messages: [{ role: 'user', content: 'take a screenshot' }],
+        messages,
         state: createToolSessionState(),
         deps,
         signal: new AbortController().signal,
@@ -140,6 +142,31 @@ describe('openai tool result images', () => {
       { type: 'image_url', image_url: { url: `data:image/png;base64,${h.png}` } },
     ] satisfies ChatContentPart[]);
     expect(JSON.stringify(events)).not.toContain(h.png);
+
+    // The image is turn-only: the retained history keeps the text, never the image.
+    const retained = messages.find((entry) => entry.role === 'tool');
+    expect(retained?.content).toBe('captured the page');
+    expect(
+      messages.some(
+        (entry) =>
+          Array.isArray(entry.content) && entry.content.some((part) => part.type === 'image_url'),
+      ),
+    ).toBe(false);
+
+    // A later non-vision turn replays that history without any image payload.
+    const second = new FakeClient([streamOf(textPayload())]);
+    await collect(
+      runTurn({
+        ctx: context({ vision: false }),
+        client: second,
+        messages,
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    expect(JSON.stringify(second.requests[0]?.messages)).not.toContain('data:image/png');
   });
 
   it('names the skipped image when the turn has no vision', async () => {

@@ -117,11 +117,12 @@ describe('anthropic tool result images', () => {
       streamOf(fixture('tool-use-stream')),
       streamOf(fixture('text-stream')),
     ]);
+    const messages: AnthropicMessage[] = [{ role: 'user', content: 'take a screenshot' }];
     const events = await collect(
       runTurn({
         ctx: context({ vision: true }),
         client,
-        messages: [{ role: 'user', content: 'take a screenshot' }],
+        messages,
         state: createToolSessionState(),
         deps,
         signal: new AbortController().signal,
@@ -148,6 +149,35 @@ describe('anthropic tool result images', () => {
     );
     expect(separateImageMessages).toEqual([]);
     expect(JSON.stringify(events)).not.toContain(h.png);
+
+    // The image is turn-only: the retained tool_result keeps the text, never the image.
+    expect(
+      messages.some(
+        (message) =>
+          Array.isArray(message.content) &&
+          message.content.some((block) => block.type === 'image'),
+      ),
+    ).toBe(false);
+    const retained = messages
+      .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+      .find((block) => block.type === 'tool_result') as AnthropicToolResultBlock;
+    expect(retained.content).toBe('captured the page');
+
+    // A later non-vision turn replays that history without any image payload.
+    const second = new FakeClient([streamOf(fixture('text-stream'))]);
+    await collect(
+      runTurn({
+        ctx: context({ vision: false }),
+        client: second,
+        messages,
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    expect(JSON.stringify(second.requests[0]?.messages)).not.toContain('base64');
   });
 
   it('names the skipped image when the turn has no vision', async () => {

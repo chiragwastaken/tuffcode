@@ -70,6 +70,20 @@ function toolMessageContent(
   return parts;
 }
 
+/**
+ * Images are turn-only: once the turn settles, an image-bearing tool message keeps only
+ * its text, so a later request never resends a screenshot, even on a non-vision turn.
+ */
+function stripToolImages(messages: ChatMessage[]): void {
+  for (const message of messages) {
+    if (message.role !== 'tool' || !Array.isArray(message.content)) continue;
+    message.content = message.content
+      .filter((part) => part.type === 'text')
+      .map((part) => part.text ?? '')
+      .join(LF);
+  }
+}
+
 export interface RunTurnOptions {
   ctx: TurnContext;
   client: ChatStreamer;
@@ -594,6 +608,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
     }
   }
 
+  stripToolImages(messages);
   yield { type: 'turn.finished', turnId, reason };
 }
 

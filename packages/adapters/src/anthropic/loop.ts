@@ -78,6 +78,23 @@ function toolResultContent(
   return blocks;
 }
 
+/**
+ * Images are turn-only: once the turn settles, a tool_result keeps only its text, so a
+ * later request never resends a screenshot, even on a non-vision turn.
+ */
+function stripToolImages(messages: AnthropicMessage[]): void {
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block.type !== 'tool_result' || !Array.isArray(block.content)) continue;
+      block.content = block.content
+        .filter((part) => part.type === 'text')
+        .map((part) => part.text)
+        .join(LF);
+    }
+  }
+}
+
 export interface RunTurnOptions {
   ctx: TurnContext;
   client: MessagesStreamer;
@@ -685,6 +702,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
     }
   }
 
+  stripToolImages(messages);
   yield { type: 'turn.finished', turnId, reason };
 }
 
