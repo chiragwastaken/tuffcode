@@ -1,5 +1,6 @@
 import { networkInterfaces } from 'node:os';
 import type { PermissionMode, RemoteSettings, Settings } from '@tuffcode/contracts';
+import { discoverInterfaces, type InterfaceMap } from './interfaces.js';
 
 /**
  * Which principal opened a socket. The desktop renderer presents the bearer token from
@@ -209,15 +210,6 @@ export interface PairingLinkResult {
   readonly error?: PairingLinkError;
 }
 
-/** The shape `os.networkInterfaces()` returns, narrowed to what discovery reads. */
-export interface InterfaceAddress {
-  readonly address: string;
-  readonly family: string | number;
-  readonly internal: boolean;
-}
-
-export type InterfaceTable = Readonly<Record<string, readonly InterfaceAddress[] | undefined>>;
-
 const IPV4_HOST = /^\d{1,3}(\.\d{1,3}){3}$/;
 
 function isPrivateIpv4(address: string): boolean {
@@ -232,11 +224,6 @@ function isPrivateIpv4(address: string): boolean {
   );
 }
 
-/** Bridges, container networks and similar are not reachable from a phone. */
-function isVirtualInterfaceName(name: string): boolean {
-  return /^(docker|podman|veth|virbr|br-|cni|flannel|kube)/i.test(name);
-}
-
 function compareIpv4(left: string, right: string): number {
   const a = left.split('.').map(Number);
   const b = right.split('.').map(Number);
@@ -248,27 +235,24 @@ function compareIpv4(left: string, right: string): number {
 }
 
 /**
- * The address to put in a pairing link when the user has not set one. Only RFC1918
- * IPv4 qualifies: a public address is not something this process should publish on its
- * own, and link-local is never dialable. The sort makes the pick stable across calls,
- * so pressing Refresh cannot flip the link between two interfaces.
+ * The address to put in a pairing link when the user has not set one. The interface
+ * classes come from `discoverInterfaces`; pairing narrows those candidates to an
+ * RFC1918 IPv4 on a `lan` interface. A public address is not something this process
+ * should publish on its own, and link-local is never dialable. The sort makes the pick
+ * stable across calls, so pressing Refresh cannot flip the link between two interfaces.
  */
 export function discoverLanAddress(
-  interfaces: InterfaceTable = networkInterfaces(),
+  interfaces: InterfaceMap = networkInterfaces(),
 ): string | undefined {
-  const candidates: { name: string; address: string }[] = [];
-  for (const [name, addresses] of Object.entries(interfaces)) {
-    for (const address of addresses ?? []) {
-      if (address.internal) continue;
-      if (address.family !== 'IPv4' && address.family !== 4) continue;
-      if (!isPrivateIpv4(address.address)) continue;
-      candidates.push({ name, address: address.address });
-    }
-  }
+  const candidates = discoverInterfaces(interfaces)
+    .filter(
+      (candidate) =>
+        candidate.family === 'IPv4' &&
+        candidate.class === 'lan' &&
+        isPrivateIpv4(candidate.address),
+    )
+    .map((candidate) => ({ name: candidate.name, address: candidate.address }));
   candidates.sort((left, right) => {
-    const virtual =
-      Number(isVirtualInterfaceName(left.name)) - Number(isVirtualInterfaceName(right.name));
-    if (virtual !== 0) return virtual;
     if (left.name !== right.name) return left.name < right.name ? -1 : 1;
     return compareIpv4(left.address, right.address);
   });
@@ -367,7 +351,7 @@ export function pairingBaseRefusal(
 export function resolvePairingBase(
   remote: RemoteSettings,
   requestOrigin: string | undefined,
-  interfaces: InterfaceTable = networkInterfaces(),
+  interfaces: InterfaceMap = networkInterfaces(),
 ): PairingLinkResult {
   const publicUrl = remote.publicUrl.trim().replace(/\/+$/, '');
   if (publicUrl.length > 0) {
