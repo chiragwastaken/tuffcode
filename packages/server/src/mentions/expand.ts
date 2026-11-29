@@ -114,6 +114,15 @@ export function expandMentionFiles(options: ExpandMentionOptions): MentionExpans
       const realTarget = realpathSync(target);
       if (!isInside(realRoot, realTarget)) throw new Error('symlink escapes the worktree');
       target = realTarget;
+      // The mention name can be an innocent alias for a secret, so the guard runs on
+      // the resolved file as well as on the typed path.
+      if (
+        isSecretShaped(realTarget) &&
+        !confirmed.has(token.path) &&
+        !confirmed.has(basename(realTarget))
+      ) {
+        throw new Error('secret-shaped file; confirm it explicitly');
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : 'cannot resolve path';
       expansion.refused.push({ path: token.path, reason });

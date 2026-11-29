@@ -52,6 +52,15 @@ describe('mention expansion', () => {
     expect(expansion.text).not.toContain('5 | e');
   });
 
+  it('refuses an innocent symlink that resolves to a secret-shaped file', () => {
+    write('.env', 'TOKEN=hidden');
+    symlinkSync(join(root, '.env'), join(root, 'notes.md'));
+    const expansion = expandMentionFiles({ root, message: 'read @notes.md' });
+    expect(expansion.text).not.toContain('TOKEN=hidden');
+    expect(expansion.refused[0]?.reason).toContain('secret-shaped');
+    expect(expansion.included).toEqual([]);
+  });
+
   it('refuses a symlink that escapes the worktree', () => {
     const secret = join(outside, 'secret.txt');
     writeFileSync(secret, 'top secret contents');
