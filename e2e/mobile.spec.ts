@@ -315,6 +315,50 @@ test('reconnects after the network drops', async ({ page, context, browserName }
     .toBe('open');
 });
 
+test('shows signed out after a revoked session and stays there on reload', async ({ page }) => {
+  // Pair a device for this test alone. The seeded session is shared by every
+  // openPaired test, so revoking it here would break the rest of the run.
+  await pair(page);
+  const listed = await fetch(desktop('/remote/sessions'), {
+    headers: { authorization: `Bearer ${state().token}` },
+  });
+  const body = asRecord(await listed.json(), 'session list');
+  const sessions = Array.isArray(body['sessions']) ? body['sessions'] : [];
+  const newest = sessions
+    .map((session) => asRecord(session, 'session'))
+    .find((session) => session['deviceName'] !== 'Seeded phone');
+  if (newest === undefined) throw new Error('the paired session was not listed');
+  const id = newest['id'];
+  if (typeof id !== 'string') throw new Error('the paired session has no id');
+  const revoked = await fetch(desktop('/remote/sessions/revoke'), {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${state().token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ id }),
+  });
+  expect(await revoked.json()).toEqual({ revoked: 1 });
+
+  // The socket drops, the client probes /bootstrap, and a 401 replaces the app.
+  await expect(page.getByTestId('signed-out')).toBeVisible({ timeout: 20_000 });
+  await expect(
+    page.getByText('This device is no longer paired, open a new link from the desktop'),
+  ).toBeVisible();
+
+  // A reload must land on the same screen without dialing the socket at all.
+  let created = 0;
+  page.on('websocket', () => {
+    created += 1;
+  });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await expect(page.getByTestId('signed-out')).toBeVisible({ timeout: 20_000 });
+  const settle = Promise.withResolvers<void>();
+  setTimeout(settle.resolve, 3_000);
+  await settle.promise;
+  expect(created, 'a signed-out page must not open a socket').toBe(0);
+});
+
 test('pairs a second device and revoke cuts only that one', async ({ browser }) => {
   const first = await browser.newContext();
   const second = await browser.newContext();
@@ -328,8 +372,11 @@ test('pairs a second device and revoke cuts only that one', async ({ browser }) 
       headers: { authorization: `Bearer ${state().token}` },
     });
     const sessions = (await listed.json()) as { sessions: { id: string; connected: boolean }[] };
-    expect(sessions.sessions.filter((session) => session.connected)).toHaveLength(2);
-    const newest = sessions.sessions[0];
+    const connected = sessions.sessions.filter((session) => session.connected);
+    expect(connected).toHaveLength(2);
+    // Revoked rows from earlier tests stay in the list, so the newest *connected*
+    // session is the second device this test just paired.
+    const newest = connected[0];
     if (newest === undefined) throw new Error('no paired sessions were listed');
 
     const revoked = await fetch(desktop('/remote/sessions/revoke'), {
