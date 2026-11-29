@@ -1,3 +1,4 @@
+import type { ProviderKind } from '@tuffcode/contracts';
 import type { MetaIndex, ModelPrice } from '../providers/models-dev.js';
 
 export type CostSource = 'reported' | 'estimated' | 'unknown';
@@ -43,8 +44,12 @@ export function resolvePrice(index: MetaIndex, modelId: string): ModelPrice | nu
 }
 
 /**
- * Estimates USD from the five counts. `inputTokens` is the full input count, so the
- * cached part is charged at the cache-read price and the remainder at the input price.
+ * Estimates USD from the five counts. `inputTokens` is the total input including cache
+ * reads for OpenAI and Codex, but Anthropic reports `input_tokens` excluding cache reads
+ * and cache creations. The provider decides which shape applies: for `claude`/`anthropic`
+ * the reported input is already the uncached part; for the inclusive shape the cached
+ * part is subtracted (clamped at zero). Normalizing at the adapter boundary would remove
+ * this branch; until then the provider is required so the assumption cannot be implicit.
  * A reported adapter cost wins and is returned as-is, never added to the estimate.
  * An unknown price yields `{ usd: null, source: 'unknown' }`, not zero.
  */
@@ -52,6 +57,7 @@ export function estimateCost(
   index: MetaIndex,
   modelId: string,
   usage: UsageCounts,
+  provider: ProviderKind,
   reportedUsd?: number | null,
 ): CostEstimate {
   if (typeof reportedUsd === 'number' && Number.isFinite(reportedUsd) && reportedUsd >= 0) {
@@ -60,8 +66,9 @@ export function estimateCost(
   const price = resolvePrice(index, modelId);
   if (price === null) return { usd: null, source: 'unknown' };
 
+  const excludesCache = provider === 'claude' || provider === 'anthropic';
   const cached = usage.cachedInputTokens ?? 0;
-  const uncachedInput = Math.max(0, usage.inputTokens - cached);
+  const uncachedInput = excludesCache ? usage.inputTokens : Math.max(0, usage.inputTokens - cached);
   const output = usage.outputTokens + (usage.reasoningOutputTokens ?? 0);
   const usd =
     (uncachedInput * price.input +

@@ -94,22 +94,68 @@ describe('bare-id price merge', () => {
 
 describe('estimateCost', () => {
   it('charges uncached input, cached input, cache writes and output at their prices', () => {
-    const estimate = estimateCost(INDEX, 'openai/gpt-5', USAGE);
+    const estimate = estimateCost(INDEX, 'openai/gpt-5', USAGE, 'codex');
     expect(estimate.source).toBe('estimated');
     // 600k*1.25 + 400k*0.125 + 100k*1.25 + 250k*10, per million.
     expect(estimate.usd).toBeCloseTo(3.425, 10);
   });
 
+  it('charges the same logical usage for Anthropic and Codex frames', () => {
+    // Same logical input: 600k uncached, 400k cache read, 200k output, 50k reasoning.
+    const anthropic = estimateCost(
+      INDEX,
+      'openai/gpt-5',
+      {
+        inputTokens: 600_000,
+        cachedInputTokens: 400_000,
+        outputTokens: 200_000,
+        reasoningOutputTokens: 50_000,
+      },
+      'claude',
+    );
+    const codex = estimateCost(
+      INDEX,
+      'openai/gpt-5',
+      {
+        inputTokens: 1_000_000,
+        cachedInputTokens: 400_000,
+        outputTokens: 200_000,
+        reasoningOutputTokens: 50_000,
+      },
+      'codex',
+    );
+    expect(anthropic.source).toBe('estimated');
+    expect(codex.source).toBe('estimated');
+    expect(anthropic.usd).toBeCloseTo(3.3, 10);
+    expect(codex.usd).toBeCloseTo(3.3, 10);
+  });
+
+  it('does not go negative when cache reads exceed the reported input', () => {
+    const usage = { inputTokens: 100_000, cachedInputTokens: 300_000, outputTokens: 0 };
+    const anthropic = estimateCost(INDEX, 'openai/gpt-5', usage, 'claude');
+    const codex = estimateCost(INDEX, 'openai/gpt-5', usage, 'codex');
+    // Anthropic: 100k at the input price plus 300k at the cache-read price.
+    expect(anthropic.usd).toBeCloseTo(0.1625, 10);
+    // Codex: the inclusive input is smaller than the cache reads, so the uncached part
+    // clamps to zero and only the cache reads are charged.
+    expect(codex.usd).toBeCloseTo(0.0375, 10);
+    expect(anthropic.usd).toBeGreaterThan(0);
+    expect(codex.usd).toBeGreaterThan(0);
+  });
+
   it('returns a reported cost as-is and never adds an estimate', () => {
-    expect(estimateCost(INDEX, 'openai/gpt-5', USAGE, 1.5)).toEqual({
+    expect(estimateCost(INDEX, 'openai/gpt-5', USAGE, 'codex', 1.5)).toEqual({
       usd: 1.5,
       source: 'reported',
     });
-    expect(estimateCost(INDEX, 'openai/gpt-5', USAGE, 0)).toEqual({ usd: 0, source: 'reported' });
+    expect(estimateCost(INDEX, 'openai/gpt-5', USAGE, 'codex', 0)).toEqual({
+      usd: 0,
+      source: 'reported',
+    });
   });
 
   it('keeps unknown as null instead of zero', () => {
-    expect(estimateCost(INDEX, 'unknown-model', USAGE)).toEqual({
+    expect(estimateCost(INDEX, 'unknown-model', USAGE, 'codex')).toEqual({
       usd: null,
       source: 'unknown',
     });
