@@ -1,3 +1,4 @@
+export * from './browser-policy';
 export * from './eol';
 export * from './ids';
 export * from './logger';

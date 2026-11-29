@@ -64,7 +64,29 @@ export interface BrowserViewState {
   obscured: boolean;
   bounds: BrowserViewBounds | null;
   denial: string | null;
+  approval: BrowserApprovalRequest | null;
 }
+
+/** One remembered browser-origin approval; expiry is an ISO timestamp. */
+export interface BrowserPolicyApproval {
+  origin: string;
+  expiresAt: string;
+}
+
+/** The browser policy the pane reports from settings. */
+export interface BrowserPolicyState {
+  allowedOrigins: string[];
+  deniedOrigins: string[];
+  approvals: BrowserPolicyApproval[];
+}
+
+/** A private navigation waiting on the approval card. */
+export interface BrowserApprovalRequest {
+  origin: string;
+  url: string;
+}
+
+export type BrowserApprovalDecision = 'allow' | 'deny';
 
 /** Absent in a browser tab and on a paired phone, where the pane keeps the iframe. */
 export interface BrowserViewBridge {
@@ -74,6 +96,11 @@ export interface BrowserViewBridge {
   openDevTools(): void;
   getState(): Promise<BrowserViewState | null>;
   onDenied(callback: (denial: string) => void): () => void;
+  /** Absent in a preload older than this build. */
+  setPolicy?(policy: BrowserPolicyState): void;
+  decideApproval?(origin: string, decision: BrowserApprovalDecision, remember: boolean): void;
+  clearCookies?(): Promise<void>;
+  onApproval?(callback: (request: BrowserApprovalRequest) => void): () => void;
 }
 
 export interface TuffcodeBridge {
