@@ -36,6 +36,7 @@ import {
   WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
   attachBrowserBridge,
   attachSecretBridge,
+  bootstrapWithLiveSecrets,
   createRetainer,
   deliverNotification,
   isExternalUrl,
@@ -67,7 +68,7 @@ import {
 } from './cli';
 import { createShutdownController, installShutdownSources } from './lifecycle';
 import { createApplicationMenu, popupApplicationMenu } from './menu';
-import { createSecretStore } from './secrets';
+import { createSecretStore, type SecretStore } from './secrets';
 import {
   readServerConnection,
   resolveServerEntry,
@@ -95,6 +96,8 @@ let mainWindow: BrowserWindow | null = null;
 let browserHost: BrowserHost | null = null;
 let server: RunningServer | null = null;
 let bootstrap: BootstrapInfo | null = null;
+
+let secretStore: SecretStore | null = null;
 
 // One shutdown path for a window close, a POSIX signal and a logind shutdown.
 const shutdown = createShutdownController({
@@ -462,7 +465,8 @@ function windowFromEvent(event: IpcMainInvokeEvent): BrowserWindow | null {
 function registerIpcHandlers(): void {
   ipcMain.handle(BOOTSTRAP_CHANNEL, (): BootstrapInfo => {
     if (bootstrap === null) throw new Error('The Tuffcode server is not ready yet.');
-    return bootstrap;
+    // Live status: the write path re-checks on every request, so the banner must too.
+    return bootstrapWithLiveSecrets(bootstrap, secretStore?.status() ?? null);
   });
 
   ipcMain.handle(CHECK_UPDATES_CHANNEL, (): Promise<UpdateCheckOutcome> => checkNow());
@@ -708,8 +712,9 @@ async function bootstrapApplication(): Promise<void> {
     return;
   }
   server = running;
-  const secretStore = createSecretStore();
-  attachSecretBridge(running.child, secretStore, logger);
+  const store = createSecretStore();
+  secretStore = store;
+  attachSecretBridge(running.child, store, logger);
   browserHost = attachBrowserBridge(running.child, {
     createPage: createBrowserPage,
     notify: (message) => {
@@ -721,7 +726,7 @@ async function bootstrapApplication(): Promise<void> {
   });
   // Recorded once at startup, and again on every refused request, so a bug report has
   // the backend that Electron actually selected. No key value is ever logged.
-  const secrets = secretStore.status();
+  const secrets = store.status();
   logger.info('secret storage status', {
     mode: secrets.mode,
     backend: secrets.backend,

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   attachBrowserBridge,
   attachSecretBridge,
+  bootstrapWithLiveSecrets,
   createRetainer,
   deliverNotification,
   handleChildMessage,
@@ -12,6 +13,7 @@ import {
   parseTrayReport,
   type BrowserPage,
   type NotificationDelivery,
+  type BootstrapInfo,
   type NotificationShowOptions,
   type SecretBridgeChild,
   type SecretBridgeLogger,
@@ -113,6 +115,45 @@ function createStore(initial: Record<string, string> = {}, options: StoreOptions
   };
   return { store, values };
 }
+
+describe('bootstrapWithLiveSecrets', () => {
+  const boot: BootstrapInfo = {
+    port: 4321,
+    token: 'token',
+    version: '1.0.0',
+    platform: 'linux',
+    home: '/home/tester',
+    secrets: {
+      mode: 'unavailable',
+      backend: 'basic_text',
+      encryptionAvailable: false,
+      detail: 'Tuffcode cannot store keys because no unlocked login keyring is available.',
+    },
+  };
+
+  it('answers with the status read now, not the one captured at boot', () => {
+    const next = bootstrapWithLiveSecrets(boot, {
+      mode: 'safeStorage',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: true,
+      detail: null,
+    });
+
+    expect(next.secrets).toEqual({
+      mode: 'safeStorage',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: true,
+      detail: null,
+    });
+    expect(next).toMatchObject({ port: 4321, token: 'token', home: '/home/tester' });
+    // The stored reply is never mutated; a later request recomputes from it.
+    expect(boot.secrets.mode).toBe('unavailable');
+  });
+
+  it('keeps the boot status when no live store exists yet', () => {
+    expect(bootstrapWithLiveSecrets(boot, null)).toBe(boot);
+  });
+});
 
 describe('handleChildMessage', () => {
   it('returns a stored secret for secret.get', async () => {

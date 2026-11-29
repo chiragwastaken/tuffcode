@@ -15,6 +15,18 @@ export interface BootstrapInfo {
   secrets: SecretsStatus;
 }
 
+/**
+ * The `getBootstrap` answer. Port, token and version come from boot, but the
+ * secret-storage status is the one read now, so unlocking the keyring clears the
+ * Settings banner without a restart. A null status keeps the boot value.
+ */
+export function bootstrapWithLiveSecrets(
+  info: BootstrapInfo,
+  status: SecretsStatus | null,
+): BootstrapInfo {
+  return status === null ? info : { ...info, secrets: status };
+}
+
 export type Theme = 'dark' | 'light' | 'system';
 
 export type UpdateStatus = 'available' | 'current' | 'unavailable' | 'error';

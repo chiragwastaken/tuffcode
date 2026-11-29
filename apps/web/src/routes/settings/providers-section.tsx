@@ -11,8 +11,9 @@ import {
   Spinner,
 } from '@tuffcode/ui';
 import { Pencil, Plus, RefreshCw, Star, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
+import { readBridge } from '../../bootstrap';
 import { ConfirmDialog } from '../../components/settings/confirm-dialog';
 import { InlineAlert } from '../../components/settings/inline-alert';
 import { ProviderDialog } from '../../components/settings/provider-dialog';
@@ -62,6 +63,23 @@ export function ProvidersSection() {
   const [deleteTarget, setDeleteTarget] = useState<ProviderView | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  // The keyring can be unlocked while the app runs. Re-read the live status when this
+  // section mounts so the banner matches what the write path will do.
+  useEffect(() => {
+    const bridge = readBridge();
+    if (bridge?.browser === true || typeof bridge?.getBootstrap !== 'function') return;
+    let cancelled = false;
+    void bridge
+      .getBootstrap()
+      .then((info) => {
+        if (!cancelled) useAppStore.getState().setBootstrap(info);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   function openAdd(): void {
     setEditing(null);

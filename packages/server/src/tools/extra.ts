@@ -5,6 +5,7 @@ import {
   ProviderKindSchema,
   ReasoningEffortSchema,
   SettingsPatchSchema,
+  envSecretsSelected,
   type BrainEntry,
   type ExtraToolName,
   type ExtraToolResult,
@@ -396,6 +397,9 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
       return view;
     } catch (error) {
       if (input.secret !== undefined && failure(error).includes(SECRETS_UNAVAILABLE_MARKER)) {
+        // The env backend's message names the variable, and Settings has no key field in
+        // that mode, so pointing at Settings would send the agent somewhere useless.
+        if (envSecretsSelected(process.env)) throw error;
         throw new Error('keys cannot be stored here; set the key in Settings > Providers', {
           cause: error,
         });
@@ -527,6 +531,7 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
     } catch (error) {
       const hasSecret = token !== undefined || secretEnv !== undefined;
       if (hasSecret && failure(error).includes(SECRETS_UNAVAILABLE_MARKER)) {
+        if (envSecretsSelected(process.env)) throw error;
         throw new Error('keys cannot be stored here; set the value in Settings > MCP env', {
           cause: error,
         });

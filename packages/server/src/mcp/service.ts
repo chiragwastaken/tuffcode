@@ -252,14 +252,15 @@ export function createMcpService(
       if (credential !== undefined && credential.length > 0 && options.secrets === undefined) {
         throw badRequest(secretsBridgeUnavailableMessage());
       }
-      // The env backend never stores, so refuse before the row exists and name where the
-      // credential belongs instead of writing a server that cannot authenticate.
+      // The env backend never stores, so refuse before the row exists. A row gets a
+      // secretRef only when a credential was stored, so a server without one can never
+      // read the environment: say that instead of naming a variable nothing will read.
       if (credential !== undefined && credential.length > 0 && options.secrets?.backend === 'env') {
-        const knownId = input.id ?? existing?.id;
+        const ref = existing === undefined ? null : repos.mcp.secretRef(existing.id);
         throw badRequest(
-          knownId === undefined
-            ? `Tuffcode cannot store keys because it is running with ${SECRETS_BACKEND_ENV_VAR}=env. Save this server without a credential first, then set TUFFCODE_SECRET_MCP_<ID> in the environment of the Tuffcode process.`
-            : `Tuffcode cannot store keys because it is running with ${SECRETS_BACKEND_ENV_VAR}=env. Set ${envSecretName(secretKeyFor(knownId))} in the environment of the Tuffcode process instead; nothing was written to disk.`,
+          ref === null
+            ? `MCP connector credentials are not read from the environment, so Tuffcode cannot store this one while it runs with ${SECRETS_BACKEND_ENV_VAR}=env. Save the server without authentication, or start Tuffcode without that variable so the OS keyring can store the credential.`
+            : `Tuffcode cannot store keys because it is running with ${SECRETS_BACKEND_ENV_VAR}=env. This server already reads ${envSecretName(ref)} from the environment; set it there instead. Nothing was written to disk.`,
         );
       }
       // Changing the mode invalidates the stored credential, which belonged to the old one.

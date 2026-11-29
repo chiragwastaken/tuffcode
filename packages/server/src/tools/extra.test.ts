@@ -41,6 +41,8 @@ interface HarnessOptions {
   diagnostics?: (input: { cwd: string; path?: string }) => Promise<string>;
   /** The read-only browser port; absent leaves the browser tool unavailable. */
   browserRead?: (action: BrowserReadAction) => Promise<BrowserReadData>;
+  /** The exact failure text; defaults to the generic keyring sentence. */
+  secretStorageMessage?: string;
 }
 
 interface Harness {
@@ -85,7 +87,7 @@ describe('extra tools', () => {
       upsert: async (input): Promise<ProviderView> => {
         providerCalls.push(input);
         if (options.secretStorageDown === true && input.secret !== undefined) {
-          throw new Error('Tuffcode cannot store keys in this test');
+          throw new Error(options.secretStorageMessage ?? 'Tuffcode cannot store keys in this test');
         }
         const id = input.id ?? 'prv_new';
         return ctx.repos.providers.upsert({
@@ -114,7 +116,7 @@ describe('extra tools', () => {
       save: async (input) => {
         mcpSaves.push(input);
         if (options.secretStorageDown === true && (input.secret ?? input.secretEnv) !== undefined) {
-          throw new Error('Tuffcode cannot store keys in this test');
+          throw new Error(options.secretStorageMessage ?? 'Tuffcode cannot store keys in this test');
         }
         // Mirrors the real service: only the row fields reach the database.
         return ctx.repos.mcp.upsert({
@@ -636,6 +638,37 @@ describe('extra tools', () => {
     expect(result).toContain('Settings > Providers');
     expect(result).not.toContain('sk-unavailable');
     expect(h.events).toEqual([]);
+  });
+
+  it('surfaces the env variable from the config tool instead of the Settings pointer', async () => {
+    const previous = process.env['TUFFCODE_SECRETS_BACKEND'];
+    process.env['TUFFCODE_SECRETS_BACKEND'] = 'env';
+    try {
+      const h = harness({
+        secretStorageDown: true,
+        secretStorageMessage:
+          'The environment variable TUFFCODE_SECRET_PROVIDER_PRV_NEW is not set. Tuffcode is running with TUFFCODE_SECRETS_BACKEND=env, so it reads keys from the environment and never stores them. Set TUFFCODE_SECRET_PROVIDER_PRV_NEW in the environment of the Tuffcode process and restart.',
+      });
+
+      const result = await h.run(
+        'config',
+        {
+          action: 'provider.add',
+          kind: 'openai-compatible',
+          label: 'Remote',
+          baseUrl: 'https://api.example.test/v1',
+          secret: 'sk-env',
+        },
+        'C:/work',
+      );
+
+      expect(result).toContain('TUFFCODE_SECRET_PROVIDER_PRV_NEW');
+      expect(result).not.toContain('Settings > Providers');
+      expect(result).not.toContain('sk-env');
+    } finally {
+      if (previous === undefined) delete process.env['TUFFCODE_SECRETS_BACKEND'];
+      else process.env['TUFFCODE_SECRETS_BACKEND'] = previous;
+    }
   });
 
   it('appends a provider model without touching the stored secret', async () => {

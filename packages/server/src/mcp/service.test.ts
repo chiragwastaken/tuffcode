@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { McpServer, McpTool } from '@tuffcode/contracts';
+import { envSecretName, type McpServer, type McpTool } from '@tuffcode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEventBus } from '../events.js';
 import { createEnvSecrets, type Secrets } from '../secrets/bridge.js';
@@ -298,6 +298,8 @@ describe('MCP connector auth', () => {
       secrets: createEnvSecrets({ TUFFCODE_SECRETS_BACKEND: 'env' }),
     });
 
+    // A server with no secretRef never reads the environment, so the message must not
+    // promise a variable that nothing would read.
     await expect(
       service.save({
         label: 'remote',
@@ -306,8 +308,34 @@ describe('MCP connector auth', () => {
         authMode: 'bearer',
         secret: 'token-1',
       }),
-    ).rejects.toThrow(/TUFFCODE_SECRET_MCP_<ID>/);
+    ).rejects.toThrow(/not read from the environment/);
     expect(ctx.repos.mcp.list()).toHaveLength(0);
+  });
+
+  it('names the variable for a server that already reads one in env mode', async () => {
+    const stored = createMcpService(ctx.repos, { secrets: fakeSecrets() });
+    const saved = await stored.save({
+      label: 'remote',
+      transport: 'http',
+      url: 'https://mcp.example.com/mcp',
+      authMode: 'bearer',
+      secret: 'token-1',
+    });
+
+    const envService = createMcpService(ctx.repos, {
+      secrets: createEnvSecrets({ TUFFCODE_SECRETS_BACKEND: 'env' }),
+    });
+    await expect(
+      envService.save({
+        id: saved.id,
+        label: 'remote',
+        transport: 'http',
+        url: 'https://mcp.example.com/mcp',
+        authMode: 'bearer',
+        secret: 'token-2',
+      }),
+    ).rejects.toThrow(envSecretName(`mcp:${saved.id}`));
+    expect(ctx.repos.mcp.secretRef(saved.id)).toBe(`mcp:${saved.id}`);
   });
 
   it('composes the prefix into the stored header value', async () => {
