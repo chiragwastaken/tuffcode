@@ -24,6 +24,8 @@ export interface MessagesRepo {
   list(threadId: string, limit?: number): Message[];
   /** The rows one turn wrote, oldest first; rows from before turn linkage are absent. */
   listByTurn(threadId: string, turnId: string): Message[];
+  /** True when a row with this id still exists; turn-derived ids make this an ownership check. */
+  has(id: string): boolean;
   /** Deletes every message of one thread; returns the number of rows removed. */
   removeByThread(threadId: string): number;
   /**
@@ -157,6 +159,7 @@ export function createMessagesRepo(db: DatabaseSync): MessagesRepo {
         .map((row) => mapMessage(asRow(row))),
     listByTurn: (threadId, turnId) =>
       selectByTurn.all(threadId, turnId).map((row) => mapMessage(asRow(row))),
+    has: (id) => selectOne.get(id) !== undefined,
     removeByThread: (threadId) => Number(deleteByThread.run(threadId).changes),
     removeAfter: (threadId, createdAt, id) =>
       Number(deleteAfter.run(threadId, createdAt, createdAt, id).changes),

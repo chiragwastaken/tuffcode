@@ -17,6 +17,7 @@ import { createEventBus, type EventBus } from '../events.js';
 import { planPrompt } from '../prompt/service.js';
 import { createSecretBridge } from '../secrets/bridge.js';
 import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
+import { clearThread } from '../threads.js';
 import { createRunner, INTERRUPTED_MARKER, recordTurnStart, type Runner } from './runner.js';
 
 const ISO = '2026-11-24T10:00:00.000Z';
@@ -272,6 +273,11 @@ describe('thread runner', () => {
       adapter?: FakeAdapter;
       /** Parks adapter creation for the calls it answers, to hold a turn mid-assembly. */
       adapterGate?: (call: number) => Promise<void> | undefined;
+      /**
+       * Makes the runner's settings dependency throw while it returns true, to fail a
+       * queued start at a point after the clear that still owns its slot.
+       */
+      settingsThrows?: () => boolean;
     } = {},
   ): Fixture {
     const ctx = createTestContext();
@@ -315,7 +321,10 @@ describe('thread runner', () => {
       bus,
       logger: silentLogger(),
       secrets: createSecretBridge(undefined),
-      settings: () => ctx.repos.settings.get(),
+      settings: () => {
+        if (options.settingsThrows?.() === true) throw new Error('settings unavailable');
+        return ctx.repos.settings.get();
+      },
       createAdapter: async (provider, secret) => {
         adapterCalls.push({ provider, secret });
         const parked = options.adapterGate?.(adapterCalls.length);
@@ -1377,6 +1386,37 @@ describe('thread runner', () => {
     expect(f.ctx.repos.events.count('thr_a')).toBe(0);
     expect(f.ctx.repos.messages.list('thr_a')).toEqual([]);
     expect(f.ctx.repos.turns.listActive()).toEqual([]);
+  });
+
+  it('writes nothing for a queued message that fails after its thread was cleared', async () => {
+    // The queued start owns the slot when it reaches settings, so an injected failure
+    // there is the exceptional throw after the clear that failQueued has to fence.
+    let failStart = false;
+    const f = setup({ settingsThrows: () => failStart });
+    const first = await f.runner.send('thr_a', 'first');
+    const queued = await f.runner.send('thr_a', 'queued after the clear');
+    expect(queued.queued).toBe(true);
+
+    // The clear window: the live run is still attached while the row reads idle.
+    // clearThread is called directly because /clear also drops the backlog, and this
+    // test needs the queued entry to survive into the delivery that follows the clear.
+    f.ctx.repos.threads.update('thr_a', { status: 'idle', updatedAt: ISO });
+    await clearThread(f.ctx.repos, 'thr_a');
+
+    // The live run settles and hands the thread to the queued message, whose start fails.
+    failStart = true;
+    f.adapter.push({ type: 'turn.finished', turnId: first.turnId, reason: 'complete' });
+    await vi.waitFor(() => expect(f.runner.listActive()).toHaveLength(0));
+
+    expect(f.ctx.repos.messages.list('thr_a').filter((message) => message.role === 'user')).toEqual(
+      [],
+    );
+    expect(f.ctx.repos.turns.get(queued.turnId)).toBeUndefined();
+    expect(storedEvents(f).filter((row) => row.type === 'error')).toEqual([]);
+    // The cleared thread keeps only the boundary the live run wrote before the handover.
+    expect(finishPayloads(f)).toEqual([
+      { type: 'turn.finished', turnId: first.turnId, reason: 'complete' },
+    ]);
   });
 
   it('lets an immediate send start a fresh turn after an interrupt', async () => {

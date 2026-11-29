@@ -614,9 +614,10 @@ export function createRunner(deps: RunnerDeps): Runner {
   function failBeforeRun(thread: Thread, turnId: string, kind: string, error: unknown): never {
     const hint = error instanceof AdapterUnavailableError ? ` ${error.hint}` : '';
     const detail = `${errorMessage(error)}${hint}`;
-    // A clear or compact settles and deletes the turn while the adapter was being built,
-    // so a missing row is the fence: the caller still gets the failure, the emptied
-    // thread gets no error event and no turn row.
+    // A clear settles the turn and then deletes its row while the adapter was being
+    // built, so a missing row means the thread was emptied: the caller still gets the
+    // failure, the cleared thread gets no error event and no turn row. Compact keeps
+    // turn rows, so there the finished-row fence in settleTurn stops the second write.
     if (repos.turns.get(turnId) !== undefined) {
       appendEvent(thread.id, {
         type: 'error',
@@ -854,9 +855,10 @@ export function createRunner(deps: RunnerDeps): Runner {
       };
       // The adapter creation awaited, so the slot may have been taken away in the
       // meantime. The turn row exists now, so this one settles instead of vanishing,
-      // and the session it built must not outlive a disposed thread. A clear or compact
-      // settles and then deletes that row, so a missing row is the fence: nothing is
-      // written into the emptied thread.
+      // and the session it built must not outlive a disposed thread. A clear settles and
+      // deletes that row, so a missing row means the thread was emptied and nothing is
+      // written into it; compact keeps turn rows and relies on settleTurn's finished-row
+      // fence instead.
       if (!ownsSlot(thread.id, turnId) || controller.signal.aborted) {
         if (sessions.get(thread.id)?.session === session) {
           sessions.delete(thread.id);
@@ -956,8 +958,24 @@ export function createRunner(deps: RunnerDeps): Runner {
   /**
    * Fails a queued message whose turn never started. Its user row is already written, so
    * the turn row is created first: the thread must not read as running without one.
+   *
+   * A queued turn has no turn row until it starts, so the queued prompt's user row is the
+   * evidence that the message still belongs to this thread. Clear deletes both rows, and
+   * re-creating them here would repopulate a thread that no longer has the prompt, so a
+   * turn row and a user row that are both gone means there is nothing left to fail.
    */
   function failQueued(thread: Thread, entry: QueuedTurn, reason: string): void {
+    if (
+      repos.turns.get(entry.turnId) === undefined &&
+      !repos.messages.has(userMessageId(entry.turnId))
+    ) {
+      logger.warn('queued message failed after its thread was cleared', {
+        threadId: thread.id,
+        turnId: entry.turnId,
+        reason,
+      });
+      return;
+    }
     recordTurnStart(repos, {
       threadId: thread.id,
       turnId: entry.turnId,
