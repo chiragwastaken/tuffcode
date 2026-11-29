@@ -177,7 +177,15 @@ describe('anthropic tool result images', () => {
         requestApproval: async () => 'allow',
       }),
     );
-    expect(JSON.stringify(second.requests[0]?.messages)).not.toContain('base64');
+    const replay = second.requests[0]?.messages ?? [];
+    expect(
+      replay.some(
+        (message) =>
+          Array.isArray(message.content) &&
+          message.content.some((block) => block.type === 'image'),
+      ),
+    ).toBe(false);
+    expect(JSON.stringify(replay)).not.toContain('base64');
   });
 
   it('names the skipped image when the turn has no vision', async () => {

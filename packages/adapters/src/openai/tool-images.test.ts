@@ -166,7 +166,14 @@ describe('openai tool result images', () => {
         requestApproval: async () => 'allow',
       }),
     );
-    expect(JSON.stringify(second.requests[0]?.messages)).not.toContain('data:image/png');
+    const replay = second.requests[0]?.messages ?? [];
+    expect(
+      replay.some(
+        (entry) =>
+          Array.isArray(entry.content) && entry.content.some((part) => part.type === 'image_url'),
+      ),
+    ).toBe(false);
+    expect(JSON.stringify(replay)).not.toContain('data:image/png');
   });
 
   it('names the skipped image when the turn has no vision', async () => {
