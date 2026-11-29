@@ -27,7 +27,9 @@ export function createRunnerHandlers(deps: RunnerHandlerDeps): RpcHandlers {
   });
   handlers.set('threads.steer', (params) => {
     const { id, turnId, text } = params as RpcParams<'threads.steer'>;
-    return deps.runner.steer(id, turnId, text);
+    // The runner answers with ids; the RPC result also carries the `accepted` literal
+    // the contract requires, and dispatch validates the whole frame.
+    return { accepted: true as const, ...deps.runner.steer(id, turnId, text) };
   });
   handlers.set('threads.steerCancel', (params) => {
     const { id, turnId, steerId } = params as RpcParams<'threads.steerCancel'>;
