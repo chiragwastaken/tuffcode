@@ -346,6 +346,8 @@ export function createLspManager(options: LspManagerOptions): LspManager {
   async function enforceCap(keep: ManagedServer): Promise<void> {
     if (servers.size <= maxServers) return;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      // Re-check: another request may have evicted or removed an entry while we waited.
+      if (servers.size <= maxServers) return;
       let victim: ManagedServer | undefined;
       for (const server of servers.values()) {
         if (server === keep || server.disposing || server.busy > 0 || server.starting !== null) {
@@ -656,8 +658,9 @@ export function createLspManager(options: LspManagerOptions): LspManager {
       }
       if (error instanceof LspLimitError) {
         // The cap rejected this request; it is not a start failure, so the server is
-        // not disabled and its entry does not linger as failed.
-        servers.delete(server.key);
+        // not disabled. Only a never-started entry is removed: with maxServers=1 a
+        // request for another root can hit the cap while this server is live.
+        if (server.client === null && server.starting === null) servers.delete(server.key);
         const fallback = await resolveFallback(root, language);
         return fallback === null ? null : commandDiagnostics(fallback, root, input);
       }
