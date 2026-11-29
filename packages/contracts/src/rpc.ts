@@ -587,6 +587,8 @@ export const methods = {
       label: z.string(),
       config: ProviderConfigSchema,
       secret: z.string().optional(),
+      /** Record the reference only; the key is read from the environment. */
+      secretFromEnv: z.boolean().optional(),
     }),
     result: ProviderViewSchema,
   },

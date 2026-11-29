@@ -51,6 +51,7 @@ import {
   type NotificationDelivery,
   type NotificationShowOutcome,
   type NotifyTestResult,
+  type SecretsStatus,
   type UpdateCheckOutcome,
 } from './bridge';
 import { acquireSingleInstanceLock, isUpdaterRelaunch } from './instance-lock';
@@ -66,7 +67,7 @@ import {
 } from './cli';
 import { createShutdownController, installShutdownSources } from './lifecycle';
 import { createApplicationMenu, popupApplicationMenu } from './menu';
-import { createSecretStore, type SecretStatus } from './secrets';
+import { createSecretStore } from './secrets';
 import {
   readServerConnection,
   resolveServerEntry,
@@ -638,7 +639,7 @@ async function startServerProcess(): Promise<RunningServer | null> {
   }
 }
 
-function readBootstrap(port: number, secrets: SecretStatus): BootstrapInfo | null {
+function readBootstrap(port: number, secrets: SecretsStatus): BootstrapInfo | null {
   try {
     const connection = readServerConnection(serverJsonPath(), port);
     return {
@@ -718,8 +719,16 @@ async function bootstrapApplication(): Promise<void> {
     },
     logger,
   });
+  // Recorded once at startup, and again on every refused request, so a bug report has
+  // the backend that Electron actually selected. No key value is ever logged.
+  const secrets = secretStore.status();
+  logger.info('secret storage status', {
+    mode: secrets.mode,
+    backend: secrets.backend,
+    encryptionAvailable: secrets.encryptionAvailable,
+  });
 
-  const info = readBootstrap(running.port, secretStore.status());
+  const info = readBootstrap(running.port, secrets);
   if (info === null) {
     server = null;
     await stopServer(running, logger).catch(() => undefined);

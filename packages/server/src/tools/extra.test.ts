@@ -85,7 +85,7 @@ describe('extra tools', () => {
       upsert: async (input): Promise<ProviderView> => {
         providerCalls.push(input);
         if (options.secretStorageDown === true && input.secret !== undefined) {
-          throw new Error('secret storage unavailable');
+          throw new Error('Tuffcode cannot store keys in this test');
         }
         const id = input.id ?? 'prv_new';
         return ctx.repos.providers.upsert({
@@ -114,7 +114,7 @@ describe('extra tools', () => {
       save: async (input) => {
         mcpSaves.push(input);
         if (options.secretStorageDown === true && (input.secret ?? input.secretEnv) !== undefined) {
-          throw new Error('secret storage unavailable');
+          throw new Error('Tuffcode cannot store keys in this test');
         }
         // Mirrors the real service: only the row fields reach the database.
         return ctx.repos.mcp.upsert({

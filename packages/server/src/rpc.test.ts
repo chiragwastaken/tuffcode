@@ -232,6 +232,7 @@ function makeHandlers(
       runner,
       warnings: () => [],
       secretBridgeAvailable: false,
+    secretBackend: 'none',
     },
     featureHandlers: options.featureHandlers ?? [],
   });

@@ -28,12 +28,13 @@ afterEach(async () => {
   }
 });
 
-type FakeSecrets = Pick<Secrets, 'get' | 'set'> & { values: Map<string, string> };
+type FakeSecrets = Pick<Secrets, 'get' | 'set' | 'backend'> & { values: Map<string, string> };
 
 function fakeSecrets(): FakeSecrets {
   const values = new Map<string, string>();
   return {
     values,
+    backend: 'safeStorage',
     get: (key) => Promise.resolve(values.get(key) ?? null),
     set: (key, value) => {
       values.set(key, value);

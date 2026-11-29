@@ -21,6 +21,12 @@ export interface ProviderDetailFieldsProps {
   isFullForm: boolean;
   showLabel: boolean;
   hasSavedSecret: boolean;
+  /** True with `TUFFCODE_SECRETS_BACKEND=env`: no key is typed or stored. */
+  secretsFromEnv: boolean;
+  /** Why the OS keyring cannot store a key; null when it can. */
+  storageDetail: string | null;
+  /** The exact variable this provider reads, when its id is known. */
+  envVariable: string | null;
   detection: Detection;
   serverError: string | null;
   detecting: boolean;
@@ -52,6 +58,9 @@ export function ProviderDetailFields({
   isFullForm,
   showLabel,
   hasSavedSecret,
+  secretsFromEnv,
+  storageDetail,
+  envVariable,
   detection,
   serverError,
   detecting,
@@ -158,7 +167,26 @@ export function ProviderDetailFields({
             </Button>
           ) : null}
 
-          {auth === 'api-key' ? (
+          {auth === 'api-key' && storageDetail !== null ? (
+            <InlineAlert>{storageDetail}</InlineAlert>
+          ) : null}
+
+          {auth === 'api-key' && secretsFromEnv ? (
+            <InlineAlert tone="info">
+              Keys come from the environment and are not stored.{' '}
+              {envVariable === null ? (
+                'After saving, this provider reads the variable named on its card.'
+              ) : (
+                <>
+                  This provider reads{' '}
+                  <span className="font-mono">{envVariable}</span>. Set it in the environment of
+                  the Tuffcode process.
+                </>
+              )}
+            </InlineAlert>
+          ) : null}
+
+          {auth === 'api-key' && !secretsFromEnv ? (
             <FormField
               label="API key"
               htmlFor="provider-secret"

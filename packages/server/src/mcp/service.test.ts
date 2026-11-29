@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import type { McpServer, McpTool } from '@tuffcode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEventBus } from '../events.js';
-import type { Secrets } from '../secrets/bridge.js';
+import { createEnvSecrets, type Secrets } from '../secrets/bridge.js';
 import { createTestContext, type TestContext } from '../test-support.js';
 import { MCP_PROTOCOL_VERSION, type McpChild } from './client.js';
 import { MCP_TOOL_CACHE_TTL_MS, createMcpService, type McpService } from './service.js';
@@ -189,10 +189,13 @@ describe('MCP service', () => {
   });
 });
 
-function fakeSecrets(): Pick<Secrets, 'get' | 'set'> & { values: Map<string, string> } {
+function fakeSecrets(): Pick<Secrets, 'get' | 'set' | 'backend'> & {
+  values: Map<string, string>;
+} {
   const values = new Map<string, string>();
   return {
     values,
+    backend: 'safeStorage',
     get: (key) => Promise.resolve(values.get(key) ?? null),
     set: (key, value) => {
       values.set(key, value);
@@ -288,6 +291,23 @@ describe('MCP connector auth', () => {
     await expect(service.test(saved.id)).resolves.toMatchObject({ ok: true });
     expect(remote.seen.every((entry) => entry.apiKey === 'key-1')).toBe(true);
     expect(remote.seen.every((entry) => entry.authorization === undefined)).toBe(true);
+  });
+
+  it('refuses to store a connector credential in env mode and writes no row', async () => {
+    const service = createMcpService(ctx.repos, {
+      secrets: createEnvSecrets({ TUFFCODE_SECRETS_BACKEND: 'env' }),
+    });
+
+    await expect(
+      service.save({
+        label: 'remote',
+        transport: 'http',
+        url: 'https://mcp.example.com/mcp',
+        authMode: 'bearer',
+        secret: 'token-1',
+      }),
+    ).rejects.toThrow(/TUFFCODE_SECRET_MCP_<ID>/);
+    expect(ctx.repos.mcp.list()).toHaveLength(0);
   });
 
   it('composes the prefix into the stored header value', async () => {

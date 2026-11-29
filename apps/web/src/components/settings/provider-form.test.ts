@@ -211,6 +211,33 @@ describe('buildProviderPayload', () => {
     expect(methods['providers.upsert'].params.safeParse(payload).success).toBe(true);
   });
 
+  it('records only the env reference and never a value in env mode', () => {
+    expect(
+      validateProviderDraft(draft({ secret: '' }), { isNew: true, secretsFromEnv: true }),
+    ).toEqual({});
+
+    const payload = buildProviderPayload(draft({ secret: '' }), {
+      isNew: true,
+      secretsFromEnv: true,
+    });
+
+    expect(payload.secretFromEnv).toBe(true);
+    expect(payload).not.toHaveProperty('secret');
+    expect(methods['providers.upsert'].params.safeParse(payload).success).toBe(true);
+  });
+
+  it('does not mark a keyless local endpoint as env-keyed', () => {
+    const preset = presetById('lmstudio');
+    if (preset === undefined) throw new Error('the lmstudio preset is missing');
+
+    const payload = buildProviderPayload(providerDraftFromPreset(preset), {
+      isNew: true,
+      secretsFromEnv: true,
+    });
+
+    expect(payload).not.toHaveProperty('secretFromEnv');
+  });
+
   it('omits the secret when the write-only field is blank', () => {
     const payload = buildProviderPayload(draft({ secret: '   ' }), {
       id: 'prov-1',

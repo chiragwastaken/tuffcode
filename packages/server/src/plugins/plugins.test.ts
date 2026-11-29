@@ -518,7 +518,7 @@ describe('plugins service', () => {
     expect(local).toMatchObject({ command: 'npx', args: ['-y', '@example/files-mcp@2.0.0'], env: { ROOT: 'C:/work' } });
     // No secret bridge in this context, so a secret-shaped value is refused rather than stored.
     await expect(service.installConnector({ entry, env: { ROOT: 'C:/work', API_KEY: 'k' } })).rejects.toThrow(
-      /secret storage is unavailable/,
+      /cannot store keys/,
     );
     expect(JSON.stringify(ctx.repos.mcp.list())).not.toContain('"k"');
     expect(ctx.repos.mcp.list()).toHaveLength(2);

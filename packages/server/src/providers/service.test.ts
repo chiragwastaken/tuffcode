@@ -3,7 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { selectReviewer } from '../council/family.js';
 import { createEventBus, type EventBus } from '../events.js';
 import { RpcError } from '../errors.js';
-import { createSecretBridge, type Secrets } from '../secrets/bridge.js';
+import {
+  createEnvSecrets,
+  createSecretBridge,
+  secretsBridgeUnavailableMessage,
+  type Secrets,
+  type SecretsBackend,
+} from '../secrets/bridge.js';
 import { createTestContext, type TestContext } from '../test-support.js';
 import type { CommandResult, RunCommand } from './command.js';
 import type { RetrySeams } from './fetch-retry.js';
@@ -24,11 +30,12 @@ interface FakeSecrets extends Secrets {
   values: Map<string, string>;
 }
 
-function fakeSecrets(available = true): FakeSecrets {
+function fakeSecrets(available = true, backend: SecretsBackend = 'safeStorage'): FakeSecrets {
   const values = new Map<string, string>();
   const calls: { key: string; value: string }[] = [];
   return {
     available,
+    backend,
     calls,
     values,
     get: async (key) => values.get(key) ?? null,
@@ -140,7 +147,7 @@ describe('providers service', () => {
   });
 
   it('fails as internal and writes no row when no bridge can store a secret', async () => {
-    const unavailable = build({ secrets: createSecretBridge(undefined) });
+    const unavailable = build({ secrets: createSecretBridge(undefined, { env: {} }) });
     await expect(
       unavailable.upsert({
         id: 'prv_offline',
@@ -149,8 +156,108 @@ describe('providers service', () => {
         config: {},
         secret: 'sk-nope',
       }),
-    ).rejects.toMatchObject({ code: 'internal', message: 'secret storage unavailable' });
+    ).rejects.toMatchObject({ code: 'internal', message: secretsBridgeUnavailableMessage() });
     expect(ctx.repos.providers.get('prv_offline')).toBeUndefined();
+  });
+
+  it('refuses to store a pasted key in env mode and names the variable', async () => {
+    const envService = build({
+      secrets: createEnvSecrets({ TUFFCODE_SECRETS_BACKEND: 'env' }),
+    });
+
+    await expect(
+      envService.upsert({
+        id: 'prv_env',
+        kind: 'openai-compatible',
+        label: 'Env',
+        config: { baseUrl: 'https://api.example.com/v1' },
+        secret: 'sk-pasted',
+      }),
+    ).rejects.toMatchObject({
+      code: 'internal',
+      message: expect.stringContaining('TUFFCODE_SECRET_PROVIDER_PRV_ENV'),
+    });
+    expect(ctx.repos.providers.get('prv_env')).toBeUndefined();
+  });
+
+  it('records only the reference in env mode and reads the key from the environment', async () => {
+    const seen: (string | null)[] = [];
+    const envService = build({
+      secrets: createEnvSecrets({
+        TUFFCODE_SECRETS_BACKEND: 'env',
+        TUFFCODE_SECRET_PROVIDER_PRV_ENV: 'sk-from-environment',
+      }),
+      fetchFn: fakeFetch(async (_url, init) => {
+        const headers = (init?.headers ?? {}) as Record<string, string>;
+        seen.push(headers['x-api-key'] ?? null);
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }),
+    });
+
+    const view = await envService.upsert({
+      id: 'prv_env',
+      kind: 'anthropic',
+      label: 'Claude',
+      config: {},
+      secretFromEnv: true,
+    });
+
+    expect(view.hasSecret).toBe(true);
+    expect(ctx.repos.providers.get('prv_env')?.secretRef).toBe('provider:prv_env');
+    expect(JSON.stringify(ctx.repos.providers.list())).not.toContain('sk-from-environment');
+
+    const result = await envService.test('prv_env');
+    expect(result.ok).toBe(true);
+    // The save also refreshes models in the background, so more than one call is fine.
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((key) => key === 'sk-from-environment')).toBe(true);
+  });
+
+  it('names the variable when an env-mode provider has no key in the environment', async () => {
+    const envService = build({
+      secrets: createEnvSecrets({ TUFFCODE_SECRETS_BACKEND: 'env' }),
+    });
+    await envService.upsert({
+      id: 'prv_env',
+      kind: 'anthropic',
+      label: 'Claude',
+      config: {},
+      secretFromEnv: true,
+    });
+
+    const result = await envService.test('prv_env');
+    expect(result.ok).toBe(false);
+    expect(result.detail).toContain('TUFFCODE_SECRET_PROVIDER_PRV_ENV');
+  });
+
+  it('reports the missing variable from model discovery instead of a masked error', async () => {
+    const envService = build({
+      secrets: createEnvSecrets({ TUFFCODE_SECRETS_BACKEND: 'env' }),
+    });
+    await envService.upsert({
+      id: 'prv_env_models',
+      kind: 'anthropic',
+      label: 'Claude',
+      config: {},
+      secretFromEnv: true,
+    });
+
+    const result = await envService.models('prv_env_models');
+
+    expect(result.error).toContain('TUFFCODE_SECRET_PROVIDER_PRV_ENV_MODELS');
+  });
+
+  it('rejects secretFromEnv when the env backend is not selected', async () => {
+    await expect(
+      service.upsert({
+        id: 'prv_env',
+        kind: 'anthropic',
+        label: 'Claude',
+        config: {},
+        secretFromEnv: true,
+      }),
+    ).rejects.toMatchObject({ code: 'bad-request' });
+    expect(ctx.repos.providers.get('prv_env')).toBeUndefined();
   });
 
   it('replaces seeded models and lists them per provider', async () => {

@@ -10,38 +10,29 @@ import {
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { safeStorage } from 'electron';
+import { SECRETS_BACKEND_ENV_VAR, envSecretsSelected } from '@tuffcode/contracts';
 import { secretsPath } from '@tuffcode/shared';
 
 export type Secrets = Record<string, string>;
 
-const KEYRING_REMEDY =
-  process.platform === 'linux'
-    ? 'Start and unlock a keyring (gnome-keyring or KWallet), then restart Tuffcode.'
-    : 'Unlock the OS credential store, then restart Tuffcode.';
+/** How this process can obtain API keys; the renderer renders it verbatim. */
+export type SecretsMode = 'safeStorage' | 'env' | 'unavailable';
 
-function unavailableMessage(backend: string): string {
-  if (backend === 'basic_text') {
-    return `The secret backend is "${backend}", which does not protect secrets. ${KEYRING_REMEDY}`;
-  }
-  return `The secret backend "${backend}" cannot encrypt secrets. ${KEYRING_REMEDY}`;
-}
+/**
+ * What Electron reports about secret storage, resolved into the one shape the bridge
+ * and the Settings UI use. `detail` is the sentence shown instead of a bare failure;
+ * it is null only when keys can be stored.
+ */
+export type SecretsStatus =
+  | { mode: 'safeStorage'; backend: string; encryptionAvailable: true; detail: null }
+  | { mode: 'unavailable'; backend: string; encryptionAvailable: false; detail: string }
+  | { mode: 'env'; backend: string; encryptionAvailable: boolean; detail: string };
 
 export class SecretsUnavailableError extends Error {
-  readonly backend: string;
-
-  constructor(backend: string) {
-    super(unavailableMessage(backend));
+  constructor(message: string) {
+    super(message);
     this.name = 'SecretsUnavailableError';
-    this.backend = backend;
   }
-}
-
-/** What the renderer needs to explain a disabled secret store. Never contains a secret. */
-export interface SecretStatus {
-  available: boolean;
-  backend: string;
-  /** The user-facing remedy when unavailable, or null when secrets work. */
-  error: string | null;
 }
 
 export class SecretsCorruptError extends Error {
@@ -66,7 +57,7 @@ export interface SecretStoreOptions {
 }
 
 export interface SecretStore {
-  status(): SecretStatus;
+  status(): SecretsStatus;
   available(): boolean;
   read(): Secrets;
   write(secrets: Secrets): void;
@@ -92,6 +83,72 @@ const electronBackend: SecretBackend = {
   decryptStringAsync: (value) => safeStorage.decryptStringAsync(value),
 };
 
+/**
+ * Reads both facts Electron exposes about secret storage. `getSelectedStorageBackend`
+ * only answers meaningfully on Linux, so any failure degrades to `unknown` rather than
+ * hiding the encryption result. `TUFFCODE_SECRETS_BACKEND=env` wins: in that mode the
+ * server reads keys from the environment, so a locked keyring is not a problem.
+ */
+export function secretStorageStatus(
+  backend: SecretBackend = electronBackend,
+  env: Record<string, string | undefined> = process.env,
+): SecretsStatus {
+  let selected = 'unknown';
+  try {
+    selected = backend.getSelectedStorageBackend();
+  } catch {
+    selected = 'unknown';
+  }
+  let encryptionAvailable = false;
+  try {
+    encryptionAvailable = backend.isEncryptionAvailable();
+  } catch {
+    encryptionAvailable = false;
+  }
+  if (envSecretsSelected(env)) {
+    return {
+      mode: 'env',
+      backend: selected,
+      encryptionAvailable,
+      detail: `Tuffcode cannot store keys because it is running with ${SECRETS_BACKEND_ENV_VAR}=env. Set the key in the environment of the Tuffcode process instead; nothing is written to disk.`,
+    };
+  }
+  // `basic_text` means Electron found no keyring and is about to store the key in
+  // plaintext-equivalent form; encryption reports available there, so refuse it too.
+  if (!encryptionAvailable || selected === 'basic_text') {
+    return {
+      mode: 'unavailable',
+      backend: selected,
+      encryptionAvailable: false,
+      detail: secretStorageDiagnostic({ backend: selected, encryptionAvailable: false }),
+    };
+  }
+  return { mode: 'safeStorage', backend: selected, encryptionAvailable: true, detail: null };
+}
+
+/**
+ * The sentence the user sees instead of a bare failure. It names the cause for this
+ * platform and the fix, then offers the way to run without storing keys at all.
+ * Every variant contains `cannot store keys`, the marker the tool layer matches.
+ */
+export function secretStorageDiagnostic(
+  status: { backend: string; encryptionAvailable: boolean },
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const backend = status.backend === 'unknown' ? 'no keyring backend' : status.backend;
+  const envHint = `To run without storing keys, start Tuffcode with ${SECRETS_BACKEND_ENV_VAR}=env and set each key in its environment.`;
+  if (status.backend === 'basic_text') {
+    return `Tuffcode cannot store keys because the secret backend is "basic_text", which does not protect secrets. Unlock your login keyring in GNOME Keyring or KWallet, or set a keyring password, then try again. ${envHint}`;
+  }
+  if (platform === 'linux') {
+    return `Tuffcode cannot store keys because no unlocked login keyring is available (safeStorage backend: ${backend}). Unlock your login keyring in GNOME Keyring or KWallet, or set a keyring password, then try again. ${envHint}`;
+  }
+  if (platform === 'darwin') {
+    return `Tuffcode cannot store keys because the macOS Keychain is unavailable (safeStorage backend: ${backend}). Unlock the login keychain in Keychain Access, then try again. ${envHint}`;
+  }
+  return `Tuffcode cannot store keys because Windows credential encryption (DPAPI) is unavailable (safeStorage backend: ${backend}). Sign in to Windows with your own user profile, then try again. ${envHint}`;
+}
+
 function isSecrets(value: unknown): value is Secrets {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
   return Object.values(value).every((entry) => typeof entry === 'string');
@@ -105,20 +162,25 @@ function isSecrets(value: unknown): value is Secrets {
 export function createSecretStore(options: SecretStoreOptions = {}): SecretStore {
   const filePath = options.filePath ?? secretsPath();
   const backend = options.backend ?? electronBackend;
-  // Read once: safeStorage selects the backend for the life of the process.
-  const selectedBackend = backend.getSelectedStorageBackend();
-
-  const status = (): SecretStatus => {
-    const available = backend.isEncryptionAvailable() && selectedBackend !== 'basic_text';
-    return {
-      available,
-      backend: selectedBackend,
-      error: available ? null : unavailableMessage(selectedBackend),
-    };
+  // Read once: safeStorage selects the backend for the life of the process. A backend
+  // that cannot answer on this platform degrades to `unknown` instead of failing the store.
+  const selectedBackend = (() => {
+    try {
+      return backend.getSelectedStorageBackend();
+    } catch {
+      return 'unknown';
+    }
+  })();
+  const statusBackend: SecretBackend = {
+    ...backend,
+    getSelectedStorageBackend: () => selectedBackend,
   };
 
+  const status = (): SecretsStatus => secretStorageStatus(statusBackend);
+
   const ensureAvailable = (): void => {
-    if (!status().available) throw new SecretsUnavailableError(selectedBackend);
+    const current = status();
+    if (current.mode !== 'safeStorage') throw new SecretsUnavailableError(current.detail);
   };
 
   const read = (): Secrets => {
@@ -210,7 +272,7 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
 
   return {
     status,
-    available: () => status().available,
+    available: () => status().mode === 'safeStorage',
     read,
     write,
     get: (key) => read()[key],

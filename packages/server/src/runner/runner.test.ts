@@ -1990,6 +1990,7 @@ describe('thread runner', () => {
       logger: silentLogger(),
       secrets: {
         available: true,
+        backend: 'safeStorage',
         get: async (key) => (key === 'provider:prv_test' ? 'sk-resolved' : null),
         set: async () => undefined,
         dispose: () => undefined,

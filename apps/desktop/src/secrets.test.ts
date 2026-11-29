@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createSecretStore,
+  secretStorageDiagnostic,
   SecretsCorruptError,
   SecretsUnavailableError,
   type SecretStoreOptions,
@@ -80,10 +81,14 @@ describe('createSecretStore', () => {
     });
 
     expect(store.available()).toBe(false);
-    expect(store.status()).toMatchObject({ available: false, backend: 'gnome_libsecret' });
+    expect(store.status()).toMatchObject({
+      mode: 'unavailable',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: false,
+    });
     expect(() => store.write({ openai: 'sk-test' })).toThrow(SecretsUnavailableError);
     expect(() => store.write({ openai: 'sk-test' })).toThrow(/gnome_libsecret/);
-    expect(() => store.write({ openai: 'sk-test' })).toThrow(/cannot encrypt secrets/);
+    expect(() => store.write({ openai: 'sk-test' })).toThrow(/cannot store keys/);
     expect(() => store.write({ openai: 'sk-test' })).toThrow(/unlock/i);
     expect(existsSync(filePath)).toBe(false);
     expect(safeStorageMock.encryptString).not.toHaveBeenCalled();
@@ -94,10 +99,14 @@ describe('createSecretStore', () => {
     const store = createSecretStore({ filePath, backend: backendWith('basic_text') });
 
     expect(store.available()).toBe(false);
-    expect(store.status()).toMatchObject({ available: false, backend: 'basic_text' });
-    expect(store.status().error).toMatch(/basic_text/);
-    expect(store.status().error).toMatch(/does not protect secrets/);
-    expect(store.status().error).toMatch(/unlock/i);
+    expect(store.status()).toMatchObject({
+      mode: 'unavailable',
+      backend: 'basic_text',
+      encryptionAvailable: false,
+    });
+    expect(store.status().detail).toMatch(/basic_text/);
+    expect(store.status().detail).toMatch(/does not protect secrets/);
+    expect(store.status().detail).toMatch(/unlock/i);
     expect(() => store.write({ openai: 'sk-test' })).toThrow(/basic_text/);
     expect(existsSync(filePath)).toBe(false);
     expect(safeStorageMock.encryptString).not.toHaveBeenCalled();
@@ -120,7 +129,12 @@ describe('createSecretStore', () => {
         filePath: temporaryStorePath(),
         backend: backendWith(backend),
       });
-      expect(store.status()).toEqual({ available: true, backend, error: null });
+      expect(store.status()).toEqual({
+        mode: 'safeStorage',
+        backend,
+        encryptionAvailable: true,
+        detail: null,
+      });
     },
   );
 
@@ -130,7 +144,12 @@ describe('createSecretStore', () => {
         filePath: temporaryStorePath(),
         backend: backendWith(backend),
       });
-      expect(store.status()).toEqual({ available: true, backend, error: null });
+      expect(store.status()).toEqual({
+        mode: 'safeStorage',
+        backend,
+        encryptionAvailable: true,
+        detail: null,
+      });
       expect(store.available()).toBe(true);
     }
   });
@@ -144,7 +163,78 @@ describe('createSecretStore', () => {
     expect(getSelectedStorageBackend).toHaveBeenCalledTimes(1);
 
     getSelectedStorageBackend.mockReturnValue('basic_text');
-    expect(store.status()).toEqual({ available: true, backend: 'gnome_libsecret', error: null });
+    expect(store.status()).toEqual({
+      mode: 'safeStorage',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: true,
+      detail: null,
+    });
+  });
+
+  it('names the locked keyring, the fix, and the env way out', () => {
+    safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
+    safeStorageMock.getSelectedStorageBackend.mockReturnValue('gnome_libsecret');
+    const filePath = temporaryStorePath();
+    const store = createSecretStore({ filePath });
+
+    expect(store.status()).toMatchObject({
+      mode: 'unavailable',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: false,
+    });
+    expect(store.status().detail).toContain('no unlocked login keyring');
+    let message = '';
+    try {
+      store.write({ openai: 'sk-test' });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain('cannot store keys');
+    expect(message).toContain('no unlocked login keyring');
+    expect(message).toContain('gnome_libsecret');
+    expect(message).toContain('keyring password');
+    expect(message).toContain('TUFFCODE_SECRETS_BACKEND=env');
+    expect(message).not.toContain('sk-test');
+    expect(existsSync(filePath)).toBe(false);
+  });
+
+  it('keeps the encryption result when the backend cannot be read', () => {
+    safeStorageMock.getSelectedStorageBackend.mockImplementation(() => {
+      throw new Error('not supported here');
+    });
+    const store = createSecretStore({ filePath: temporaryStorePath() });
+
+    expect(store.status()).toMatchObject({
+      mode: 'safeStorage',
+      backend: 'unknown',
+      encryptionAvailable: true,
+    });
+  });
+
+  it('reports env mode even when the keyring is locked', () => {
+    safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
+    safeStorageMock.getSelectedStorageBackend.mockReturnValue('basic_text');
+    process.env['TUFFCODE_SECRETS_BACKEND'] = 'env';
+    try {
+      const store = createSecretStore({ filePath: temporaryStorePath() });
+
+      expect(store.status()).toMatchObject({
+        mode: 'env',
+        backend: 'basic_text',
+        encryptionAvailable: false,
+      });
+      expect(store.status().detail).toContain('TUFFCODE_SECRETS_BACKEND=env');
+    } finally {
+      delete process.env['TUFFCODE_SECRETS_BACKEND'];
+    }
+  });
+
+  it('names the platform store in the diagnostic', () => {
+    const status = { backend: 'unknown', encryptionAvailable: false };
+    expect(secretStorageDiagnostic(status, 'darwin')).toContain('macOS Keychain');
+    expect(secretStorageDiagnostic(status, 'win32')).toContain('DPAPI');
+    expect(secretStorageDiagnostic(status, 'linux')).toContain('GNOME Keyring');
+  });
   });
 
   it('encrypts the payload instead of writing plaintext', () => {
