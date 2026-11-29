@@ -31,6 +31,7 @@ import { createRepos, type Repos } from './db/repos/index.js';
 import { createWarningLog, type DiagnosticsInput } from './diagnostics.js';
 import { createEventBus, type EventBus } from './events.js';
 import { createHttpServer as createHttpSurface } from './http.js';
+import { createLspManager } from './lsp/manager.js';
 import { createMcpService, type McpService } from './mcp/service.js';
 import { createProvidersService, type ProvidersService } from './providers/service.js';
 import { createTerminalHandlers } from './pty/handlers.js';
@@ -168,6 +169,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const adapterLogger = createLogger({ dir: logsDir(), channel: 'adapter' });
   const secrets = createSecretBridge(options.parentPort);
   const resolveCommand = createResolveCommand();
+  // Servers stay lazy: nothing spawns until the diagnostics slice asks for a file.
+  const lsp = createLspManager({ resolveCommand, logger });
   const warnings = createWarningLog();
   bus.subscribe((event) => {
     if (event.type === 'server.warning') warnings.push(event.payload.message);
@@ -455,6 +458,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     mcp.dispose();
     secrets.dispose();
     await terminals.disposeAll();
+    await lsp.dispose();
     await closeRemoteListener();
     await ws.close();
     httpServer.closeIdleConnections();
