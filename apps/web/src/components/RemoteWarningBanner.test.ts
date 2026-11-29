@@ -88,7 +88,7 @@ describe('replayed warnings and clearing', () => {
 
     const replayed = reduceRemoteWarning(dismissed, {
       type: 'warning',
-      payload: { code: 'remote-bind-failed', message: BIND },
+      payload: { code: 'remote-bind-failed', message: BIND, replayed: true },
     });
 
     expect(replayed).toBe(dismissed);
@@ -105,11 +105,41 @@ describe('replayed warnings and clearing', () => {
       payload: {
         code: 'remote-bind-failed',
         message: 'Remote access could not listen on 0.0.0.0:4311 (EADDRNOTAVAIL).',
+        replayed: true,
       },
     });
 
     expect(again.dismissed).toBe(false);
     expect(again.warning?.message).toContain('4311');
+  });
+
+  it('re-arms a dismissed banner when the same warning happens live', () => {
+    const dismissed = reduceRemoteWarning(withWarning('remote-bind-failed', BIND), {
+      type: 'dismiss',
+    });
+
+    const live = reduceRemoteWarning(dismissed, {
+      type: 'warning',
+      payload: { code: 'remote-bind-failed', message: BIND },
+    });
+
+    expect(live.dismissed).toBe(false);
+    expect(live.warning?.message).toBe(BIND);
+    expect(live.warning?.id).not.toBe(dismissed.warning?.id);
+  });
+
+  it('shows the banner again when the same failure happens after a clean reconnect', () => {
+    // The sequence: publish X, dismiss it, the server restarts and binds cleanly so the
+    // reconnect sees an empty ring, then the next restart fails with the same X.
+    publishRemoteWarning({ code: 'remote-bind-failed', message: BIND });
+    dismissRemoteWarning();
+    clearRemoteWarningOnOpen();
+    expect(getRemoteWarningState().dismissed).toBe(true);
+
+    publishRemoteWarning({ code: 'remote-bind-failed', message: BIND });
+
+    expect(getRemoteWarningState().warning).not.toBeNull();
+    expect(getRemoteWarningState().dismissed).toBe(false);
   });
 
   it('clears on a clear action and stays a no-op when already clear', () => {

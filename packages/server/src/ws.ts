@@ -277,7 +277,12 @@ export function attachWebSocket(server: Server, deps: WebSocketDeps): AttachedWe
               continue;
             }
           }
-          client.send(JSON.stringify(warning));
+          // Mark history: the renderer suppresses a duplicate only when it is a replay.
+          const frame =
+            warning.type === 'server.warning'
+              ? { ...warning, payload: { ...warning.payload, replayed: true } }
+              : warning;
+          client.send(JSON.stringify(frame));
         }
         client.on('close', () => {
           auth.delete(client);

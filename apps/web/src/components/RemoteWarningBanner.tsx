@@ -52,11 +52,17 @@ export function reduceRemoteWarning(
   if (action.type === 'dismiss') {
     return state.warning === null || state.dismissed ? state : { ...state, dismissed: true };
   }
-  const { code, message } = action.payload;
+  const { code, message, replayed } = action.payload;
   if (code === undefined || REMOTE_WARNING_CODES[code] !== true) return state;
-  // A reconnect replays the ring, so the identical frame arrives again. It must not
-  // re-arm a banner the user dismissed; only a genuinely different warning does that.
-  if (state.warning !== null && state.warning.code === code && state.warning.message === message) {
+  // A reconnect replays the ring, so the identical frame arrives again; that must not
+  // re-arm a banner the user dismissed. A live frame is never suppressed: it means the
+  // failure is happening now, even when the text is identical to the dismissed one.
+  if (
+    replayed === true &&
+    state.warning !== null &&
+    state.warning.code === code &&
+    state.warning.message === message
+  ) {
     return state;
   }
   return {
