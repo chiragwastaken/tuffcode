@@ -1,4 +1,10 @@
-import type { ExecutionMode, PermissionMode, Thread, ThreadStatus } from '@tuffcode/contracts';
+import type {
+  ExecutionMode,
+  Message,
+  PermissionMode,
+  Thread,
+  ThreadStatus,
+} from '@tuffcode/contracts';
 import { isLiveThreadStatus } from '@tuffcode/contracts';
 import { newId, worktreesRoot } from '@tuffcode/shared';
 import { removeStoredAttachments } from './attachments/store.js';
@@ -255,8 +261,17 @@ export async function deleteThread(
 /** Messages kept verbatim when a thread is compacted; the rest fold into a digest. */
 export const COMPACT_KEEP_MESSAGES = 8;
 
-/** The digest is stored as one system row, so it stays bounded. */
-const COMPACT_DIGEST_LIMIT = 2000;
+/**
+ * The digest is stored as one system row, so it stays bounded. It must also hold a
+ * previous digest whole (itself up to this bound) plus the lines a second compact
+ * folds: that compact removes at least `COMPACT_KEEP_MESSAGES + 1` rows, about 900
+ * characters of lines, so 2000 truncated two realistic digests. 4096 covers a full
+ * previous digest plus a fresh section, and anything larger is cut with a visible note.
+ */
+export const COMPACT_DIGEST_LIMIT = 4096;
+
+/** Marks a digest whose carried history did not fit under the limit. */
+const COMPACT_PARTIAL_NOTE = '\n[Summary truncated: the earlier digest did not fit.]';
 
 export interface ClearThreadResult {
   messages: number;
@@ -303,6 +318,39 @@ function digestLine(role: string, content: string): string {
 }
 
 /**
+ * Builds one digest from the folded rows. Ordinary rows become one collapsed line
+ * each; a previous digest is the only record of the oldest folded rows, so it is
+ * carried whole under the new lines instead of being collapsed to one 100-character
+ * line. When the carried text cannot fit the limit, the digest says it is partial.
+ */
+function compactDigest(removed: readonly Message[], instructions: string): string {
+  let digest = `Compacted ${removed.length} earlier messages.`;
+  if (instructions.length > 0) digest += ` Instructions: ${instructions}`;
+  const lines: string[] = [];
+  for (const message of removed) {
+    if (message.role === 'system') continue;
+    const line = digestLine(message.role, message.content);
+    if (digest.length + line.length + 1 > COMPACT_DIGEST_LIMIT) break;
+    lines.push(line);
+  }
+  if (lines.length > 0) digest += `\n${lines.join('\n')}`;
+
+  const carried = removed
+    .filter((message) => message.role === 'system')
+    .map((message) => message.content.trim())
+    .filter((text) => text.length > 0)
+    .join('\n\n');
+  if (carried.length === 0) return digest;
+  const room = COMPACT_DIGEST_LIMIT - digest.length - 1;
+  if (carried.length <= room) return `${digest}\n${carried}`;
+  if (room <= COMPACT_PARTIAL_NOTE.length) {
+    const head = digest.slice(0, Math.max(0, COMPACT_DIGEST_LIMIT - COMPACT_PARTIAL_NOTE.length));
+    return `${head}${COMPACT_PARTIAL_NOTE}`;
+  }
+  return `${digest}\n${carried.slice(0, room - COMPACT_PARTIAL_NOTE.length)}${COMPACT_PARTIAL_NOTE}`;
+}
+
+/**
  * Folds all but the newest `COMPACT_KEEP_MESSAGES` rows into one system digest.
  * The transcript the UI renders keeps only the recent rows; the digest preserves a
  * short record of what was removed.
@@ -326,16 +374,7 @@ export async function compactThread(
   let cut = messages.length - COMPACT_KEEP_MESSAGES;
   while (cut < messages.length && messages[cut]?.role === 'assistant') cut += 1;
   const removed = messages.slice(0, cut);
-  const note = instructions.trim();
-  let digest = `Compacted ${removed.length} earlier messages.`;
-  if (note.length > 0) digest += ` Instructions: ${note}`;
-  const lines: string[] = [];
-  for (const message of removed) {
-    const line = digestLine(message.role, message.content);
-    if (digest.length + line.length + 1 > COMPACT_DIGEST_LIMIT) break;
-    lines.push(line);
-  }
-  if (lines.length > 0) digest += `\n${lines.join('\n')}`;
+  const digest = compactDigest(removed, instructions.trim());
   const createdAt = new Date().toISOString();
   const candidates: string[] = [];
   for (const message of removed) {

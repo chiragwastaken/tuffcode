@@ -5,6 +5,7 @@ import { isInside } from '@tuffcode/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readStoredAttachment, storeAttachmentBytes } from './attachments/store.js';
 import { addProject } from './projects.js';
+import { buildHandoffDigest } from './runner/turn-options.js';
 import {
   addTestProvider,
   createTestContext,
@@ -13,6 +14,7 @@ import {
   type TestContext,
 } from './test-support.js';
 import {
+  COMPACT_DIGEST_LIMIT,
   COMPACT_KEEP_MESSAGES,
   clearThread,
   compactThread,
@@ -351,8 +353,10 @@ describe('threads service', () => {
     // A reload calls messages.list again, so the digest has to be a stored row.
     expect(rows).toHaveLength(COMPACT_KEEP_MESSAGES + 1);
     const digest = rows.find((message) => message.role === 'system');
-    expect(digest?.content).toContain('Compacted 14 earlier messages.');
+    expect(digest?.content.startsWith('Compacted 14 earlier messages.')).toBe(true);
     expect(digest?.content).toContain('- user: prompt 0');
+    expect(digest?.content).not.toContain('- system:');
+    expect(digest?.content).not.toContain('Summary truncated');
     expect(rows.filter((message) => message.role === 'user').map((message) => message.content)).toEqual([
       'prompt 7',
       'prompt 8',
@@ -407,6 +411,97 @@ describe('threads service', () => {
       'assistant 4',
       'user 5',
     ]);
+  });
+
+  it('carries a previous digest whole into the next compact', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    let index = 0;
+    const addRow = (role: 'user' | 'assistant', content: string, createdAt: number): void => {
+      ctx.repos.messages.add({
+        id: `msg_row${index}_${role}`,
+        threadId: thread.id,
+        role,
+        content,
+        createdAt: new Date(createdAt).toISOString(),
+      });
+      index += 1;
+    };
+    // The marker ends the last folded row, so it can only survive a second compact
+    // if the previous digest is carried whole instead of collapsed to 100 characters.
+    for (let row = 0; row < 20; row += 1) {
+      const tail = row === 11 ? ' TAIL_MARKER' : '';
+      addRow(
+        row % 2 === 0 ? 'user' : 'assistant',
+        `row ${row} ${'z'.repeat(40)}${tail}`,
+        base + row * 1000,
+      );
+    }
+
+    const first = await compactThread(ctx.repos, thread.id);
+    expect(first).toEqual({ removed: 12, kept: 8 });
+    const firstDigest = ctx.repos.messages
+      .list(thread.id)
+      .find((message) => message.role === 'system');
+    if (firstDigest === undefined) throw new Error('first digest missing');
+    expect(firstDigest.content.endsWith('TAIL_MARKER')).toBe(true);
+
+    // Later messages sort after the digest, as real messages written after a compact do.
+    const after = Date.parse(firstDigest.createdAt);
+    for (let row = 0; row < 9; row += 1) {
+      addRow(
+        row % 2 === 0 ? 'user' : 'assistant',
+        `later ${row} ${'w'.repeat(40)}`,
+        after + (row + 1) * 1000,
+      );
+    }
+
+    await compactThread(ctx.repos, thread.id);
+
+    const rows = ctx.repos.messages.list(thread.id);
+    const digests = rows.filter((message) => message.role === 'system');
+    expect(digests).toHaveLength(1);
+    const digest = digests[0]?.content ?? '';
+    expect(digest).toContain('TAIL_MARKER');
+    expect(digest).toContain('Compacted 12 earlier messages.');
+    expect(digest).not.toContain('- system:');
+    expect(digest).not.toContain('Summary truncated');
+    expect(digest.length).toBeLessThanOrEqual(COMPACT_DIGEST_LIMIT);
+
+    // The next fresh session reads the same stored row through the handoff summary.
+    const handoff = buildHandoffDigest(rows) ?? '';
+    expect(handoff).toContain('TAIL_MARKER');
+    expect(handoff).toContain('Compacted 12 earlier messages.');
+  });
+
+  it('marks a digest partial when the carried digest cannot fit', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    const carried = `Compacted 99 earlier messages.\n${'q'.repeat(COMPACT_DIGEST_LIMIT - 40)}`;
+    ctx.repos.messages.add({
+      id: 'msg_old_digest',
+      threadId: thread.id,
+      role: 'system',
+      content: carried,
+      createdAt: new Date(base).toISOString(),
+    });
+    for (let row = 0; row < 10; row += 1) {
+      ctx.repos.messages.add({
+        id: `msg_row${row}_${row % 2 === 0 ? 'user' : 'assistant'}`,
+        threadId: thread.id,
+        role: row % 2 === 0 ? 'user' : 'assistant',
+        content: `row ${row} ${'z'.repeat(40)}`,
+        createdAt: new Date(base + (row + 1) * 1000).toISOString(),
+      });
+    }
+
+    await compactThread(ctx.repos, thread.id);
+
+    const digest = ctx.repos.messages
+      .list(thread.id)
+      .find((message) => message.role === 'system');
+    expect(digest?.content).toContain('Summary truncated');
+    expect(digest?.content.length).toBeLessThanOrEqual(COMPACT_DIGEST_LIMIT);
   });
 
   it('treats an empty or short thread as a no-op', async () => {
