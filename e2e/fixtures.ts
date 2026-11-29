@@ -6,7 +6,7 @@ import {
   type Page,
 } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,7 +45,10 @@ function stringEnv(source: NodeJS.ProcessEnv): Record<string, string> {
  * untouched because Electron aborts when they move.
  */
 export function createWorkspace(): E2EWorkspace {
-  const root = mkdtempSync(join(tmpdir(), 'tuffcode-e2e-'));
+  // A Windows runner reports TEMP in its 8.3 short form (`C:\Users\RUNNER~1\...`)
+  // while the app stores the realpath, so the fixture hands out the canonical path
+  // and every comparison against a stored path agrees on both platforms.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'tuffcode-e2e-')));
   const home = join(root, 'home');
   const localAppData = join(root, 'localappdata');
   const appData = join(root, 'appdata');
