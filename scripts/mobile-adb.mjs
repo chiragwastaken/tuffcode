@@ -1,11 +1,19 @@
 #!/usr/bin/env node
 // Drives a real Android phone against the mobile test server. `devices` lists what adb
-// sees, `--serve` tunnels the served build over USB with `adb reverse`, and `--lan`
-// serves the same build on a network interface for a phone on the same network.
+// sees with each device's Android, Chrome and WebView versions, `--serve` tunnels the
+// served build over USB with `adb reverse`, and `--lan` serves the same build on a
+// network interface for a phone on the same network.
+//
+// The module is importable on purpose: e2e/android.spec.ts uses the same detection and
+// the same reverse command, so the no-device refusal the CLI prints is the skip reason
+// the Playwright project records. Nothing here needs a secret, installs an APK, or
+// changes a desktop setting; the only credentials it touches are the temporary test
+// server's own bearer token, read from the state file that server just wrote.
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { accessSync, constants, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { networkInterfaces, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const SERVER_SCRIPT = join(ROOT, 'scripts', 'mobile-test-server.mjs');
@@ -16,12 +24,14 @@ const PROBE_TIMEOUT_MS = 5_000;
 /** Interfaces a phone can normally reach, in the order the LAN pick prefers them. */
 const WIRED_PREFIXES = ['en', 'eth', 'wlan', 'wl'];
 const VIRTUAL_PREFIXES = ['lo', 'docker', 'veth', 'br-', 'virbr', 'vnet', 'tun', 'tap', 'zt'];
+/** Playwright's Android driver needs Chrome 105 or newer. */
+export const MIN_CHROME_MAJOR = 105;
 
-const NO_ADB =
+export const NO_ADB =
   'adb is not installed. Install the Android platform tools and put adb on PATH.';
-const NO_DEVICE =
+export const NO_DEVICE =
   'No Android device is in the "device" state. Connect a phone over USB with USB debugging on, or put it on the same network and use --lan.';
-const MANY_DEVICES =
+export const MANY_DEVICES =
   'More than one Android device is in the "device" state. Pass --serial <serial> to pick one.';
 
 const HELP = `mobile-adb: drive a real Android phone against the Tuffcode mobile test server
@@ -33,8 +43,10 @@ Usage:
   node scripts/mobile-adb.mjs --help
 
 Commands:
-  devices        List every device adb sees with its state and model. Exits non-zero
-                 when adb is missing or no device is in the "device" state.
+  devices        List every device adb sees with its state, model, Android version and,
+                 for the usable device, whether Chrome and WebView are installed and
+                 their versions. Exits non-zero when adb is missing or no device is in
+                 the "device" state.
   --serve        Start scripts/mobile-test-server.mjs, tunnel it over USB with
                  "adb reverse tcp:PORT tcp:PORT", open the pairing URL on the phone,
                  and print the reverse URL and the LAN URL. The reverse is removed on
@@ -45,7 +57,9 @@ Commands:
 
 Options:
   --port N       Port for the served build. Default 4310, or TUFFCODE_MOBILE_PORT.
-  --serial S     Pick one device when adb reports several in the "device" state.
+  --serial S     Pick one device when adb reports several in the "device" state. The
+                 Playwright android project reads the same choice from
+                 TUFFCODE_ANDROID_SERIAL.
   --interface I  Network interface for the LAN URL. Default: the first wired or
                  wireless interface with an IPv4 address.
   --json         Machine readable output: one JSON document for devices, one JSON
@@ -108,7 +122,11 @@ function parseArgs(argv) {
     }
   }
   if (positional.length > 1) {
-    throw new CliError('usage', 'Run one command at a time, not ' + positional.join(' and ') + '.', 2);
+    throw new CliError(
+      'usage',
+      'Run one command at a time, not ' + positional.join(' and ') + '.',
+      2,
+    );
   }
   if (positional.length === 1) {
     const command = positional[0];
@@ -135,81 +153,423 @@ function createReporter(json) {
   };
 }
 
-function adbVersion() {
-  const result = spawnSync('adb', ['version'], { encoding: 'utf8' });
-  if (result.error !== undefined) {
-    if (result.error.code === 'ENOENT') return undefined;
-    throw new CliError('adb-failed', 'adb version failed: ' + result.error.message);
-  }
-  if (result.status !== 0) {
-    throw new CliError('adb-failed', 'adb version failed: ' + (result.stderr ?? '').trim());
-  }
-  const match = /Android Debug Bridge version (\S+)/.exec(result.stdout ?? '');
-  return match?.[1] ?? (result.stdout ?? '').split('\n')[0].trim();
+// ---------------------------------------------------------------------------
+// adb resolution and execution
+// ---------------------------------------------------------------------------
+
+/** The executable names adb uses on a platform, in the order a PATH scan tries them. */
+export function adbCandidates(platform = process.platform) {
+  return platform === 'win32' ? ['adb.exe', 'adb.cmd', 'adb.bat', 'adb'] : ['adb'];
 }
 
-function requireAdb() {
-  const version = adbVersion();
-  if (version === undefined) throw new CliError('adb-missing', NO_ADB);
-  return version;
-}
-
-/** Every row adb lists, including unauthorized and offline ones. */
-function adbDevices() {
-  const result = spawnSync('adb', ['devices', '-l'], { encoding: 'utf8' });
-  if (result.error !== undefined) {
-    if (result.error.code === 'ENOENT') throw new CliError('adb-missing', NO_ADB);
-    throw new CliError('adb-failed', 'adb devices failed: ' + result.error.message);
-  }
-  if (result.status !== 0) {
-    throw new CliError('adb-failed', 'adb devices failed: ' + (result.stderr ?? '').trim());
-  }
-  const devices = [];
-  for (const line of (result.stdout ?? '').split(/\r?\n/)) {
-    const text = line.trim();
-    if (text.length === 0 || text.startsWith('List of devices') || text.startsWith('*')) continue;
-    const [serial, state] = text.split(/\s+/);
-    if (serial === undefined || state === undefined) continue;
-    const model = /(?:^|\s)model:(\S+)/.exec(text)?.[1];
-    devices.push({ serial, state, model: model ?? null });
-  }
-  return devices;
-}
-
-function readModel(serial) {
-  const result = spawnSync('adb', ['-s', serial, 'shell', 'getprop', 'ro.product.model'], {
-    encoding: 'utf8',
-  });
-  if (result.status !== 0) return null;
-  const model = (result.stdout ?? '').trim();
-  return model.length === 0 ? null : model;
-}
-
-function fillModels(devices) {
-  for (const device of devices) {
-    if (device.state === 'device' && device.model === null) device.model = readModel(device.serial);
-  }
-  return devices;
-}
-
-function selectDevice(serial) {
-  requireAdb();
-  const devices = fillModels(adbDevices());
-  const usable = devices.filter((device) => device.state === 'device');
-  if (serial !== undefined) {
-    const chosen = usable.find((device) => device.serial === serial);
-    if (chosen === undefined) {
-      throw new CliError('no-device', 'Device ' + serial + ' is not in the "device" state. ' + NO_DEVICE);
+/**
+ * Finds the first executable among `names` in the PATH of `env`. A PATH entry may be
+ * quoted on Windows, so the surrounding quotes are stripped before joining.
+ */
+export function findOnPath(names, env = process.env) {
+  const raw = env.PATH ?? env.Path ?? env.path ?? '';
+  for (const entry of raw.split(delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, '$1');
+    if (dir.length === 0) continue;
+    for (const name of names) {
+      const candidate = join(dir, name);
+      try {
+        accessSync(candidate, constants.X_OK);
+        return candidate;
+      } catch {
+        // Not here; keep scanning.
+      }
     }
-    return chosen;
   }
-  if (usable.length === 0) throw new CliError('no-device', NO_DEVICE);
-  if (usable.length > 1) {
-    const serials = usable.map((device) => device.serial).join(', ');
-    throw new CliError('many-devices', MANY_DEVICES + ' Found: ' + serials);
-  }
-  return usable[0];
+  return undefined;
 }
+
+/** The absolute path of the adb this process would run, or undefined when missing. */
+export function resolveAdb(options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  return findOnPath(adbCandidates(platform), env);
+}
+
+function quoteForCmd(value) {
+  return /[\s"&|<>^]/.test(value) ? '"' + value.replace(/"/g, '""') + '"' : value;
+}
+
+/**
+ * The process to spawn for an adb path. A Windows `.cmd` shim cannot be executed
+ * directly by spawn, so it goes through cmd.exe with the whole command as one string.
+ */
+export function adbInvocation(adbPath, args, platform = process.platform) {
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(adbPath)) {
+    const command = [adbPath, ...args].map(quoteForCmd).join(' ');
+    return {
+      file: process.env.ComSpec ?? 'cmd.exe',
+      // cmd /s strips the outer pair of quotes, so a quoted program path needs one more.
+      args: ['/d', '/s', '/c', command.startsWith('"') ? '"' + command + '"' : command],
+    };
+  }
+  return { file: adbPath, args };
+}
+
+/** Runs adb synchronously and returns its status and streams without throwing. */
+export function runAdb(adbPath, args, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const invocation = adbInvocation(adbPath, args, platform);
+  const result = spawnSync(invocation.file, invocation.args, {
+    encoding: 'utf8',
+    env: options.env ?? process.env,
+  });
+  return {
+    status: result.status,
+    stdout: result.stdout ?? '',
+    stderr: result.stderr ?? '',
+    error: result.error,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Pure parsers and command builders (covered by scripts/mobile-adb.test.mjs)
+// ---------------------------------------------------------------------------
+
+/**
+ * @typedef {object} AdbDevice
+ * @property {string} serial
+ * @property {string} state
+ * @property {string | null} model
+ * @property {string | null} product
+ * @property {string | null} device
+ * @property {string | null} transportId
+ * @property {string | null} android
+ * @property {string | null} sdk
+ */
+
+/**
+ * Parses `adb devices` and `adb devices -l`. Daemon startup lines go to stderr in a
+ * normal run, but a merged stream still contains them, so they are dropped here.
+ * @param {string} text
+ * @returns {AdbDevice[]}
+ */
+export function parseAdbDevices(text) {
+  const devices = [];
+  for (const line of String(text).split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.startsWith('List of devices') ||
+      trimmed.startsWith('*') ||
+      trimmed.startsWith('adb server')
+    ) {
+      continue;
+    }
+    const [serial, state] = trimmed.split(/\s+/);
+    if (serial === undefined || state === undefined) continue;
+    const field = (name) => {
+      const match = new RegExp('(?:^|\\s)' + name + ':(\\S+)').exec(trimmed);
+      return match?.[1] ?? null;
+    };
+    devices.push({
+      serial,
+      state,
+      model: field('model'),
+      product: field('product'),
+      device: field('device'),
+      transportId: field('transport_id'),
+      android: null,
+      sdk: null,
+    });
+  }
+  return devices;
+}
+
+/** The Android release from `getprop ro.build.version.release`, or null. */
+export function parseAndroidRelease(text) {
+  const value = String(text).trim();
+  return value.length === 0 ? null : value;
+}
+
+/** The first versionName in `dumpsys package`, which is the package's own. */
+export function parseChromeVersion(text) {
+  return /versionName=(\S+)/.exec(String(text))?.[1] ?? null;
+}
+
+/**
+ * The active WebView provider from `dumpsys webviewupdate`, for example
+ * `Current WebView package (name, version): (com.google.android.webview, 140.0...)`.
+ * @returns {{ package: string, version: string } | null}
+ */
+export function parseWebView(text) {
+  const match = /Current WebView package \(name, version\):\s*\(([^,]+),\s*([^)]+)\)/.exec(
+    String(text),
+  );
+  if (match?.[1] === undefined || match[2] === undefined) return null;
+  return { package: match[1].trim(), version: match[2].trim() };
+}
+
+export function reverseArgs(serial, port) {
+  return ['-s', serial, 'reverse', 'tcp:' + port, 'tcp:' + port];
+}
+
+export function reverseRemoveArgs(serial, port) {
+  return ['-s', serial, 'reverse', '--remove', 'tcp:' + port];
+}
+
+export function openUrlArgs(serial, url) {
+  return ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', url];
+}
+
+// ---------------------------------------------------------------------------
+// Device detection
+// ---------------------------------------------------------------------------
+
+function shell(adbPath, serial, args, options) {
+  return runAdb(adbPath, ['-s', serial, 'shell', ...args], options);
+}
+
+function readProp(adbPath, serial, name, options) {
+  const result = shell(adbPath, serial, ['getprop', name], options);
+  if (result.status !== 0) return null;
+  return parseAndroidRelease(result.stdout);
+}
+
+function readModel(adbPath, serial, options) {
+  const result = shell(adbPath, serial, ['getprop', 'ro.product.model'], options);
+  if (result.status !== 0) return null;
+  return parseAndroidRelease(result.stdout);
+}
+
+function probeChrome(adbPath, serial, options) {
+  const listed = shell(adbPath, serial, ['pm', 'list', 'packages', 'com.android.chrome'], options);
+  const present = listed.status === 0 && listed.stdout.includes('package:com.android.chrome');
+  if (!present) return { present: false, version: null };
+  const dump = shell(adbPath, serial, ['dumpsys', 'package', 'com.android.chrome'], options);
+  return { present: true, version: dump.status === 0 ? parseChromeVersion(dump.stdout) : null };
+}
+
+function probeWebView(adbPath, serial, options) {
+  const dump = shell(adbPath, serial, ['dumpsys', 'webviewupdate'], options);
+  const active = dump.status === 0 ? parseWebView(dump.stdout) : null;
+  if (active !== null) {
+    return { present: true, package: active.package, version: active.version };
+  }
+  // Devices without the webviewupdate service still list a provider package.
+  for (const pkg of ['com.google.android.webview', 'com.android.webview']) {
+    const listed = shell(adbPath, serial, ['pm', 'list', 'packages', pkg], options);
+    if (listed.status !== 0 || !listed.stdout.includes('package:' + pkg)) continue;
+    const detail = shell(adbPath, serial, ['dumpsys', 'package', pkg], options);
+    return {
+      present: true,
+      package: pkg,
+      version: detail.status === 0 ? parseChromeVersion(detail.stdout) : null,
+    };
+  }
+  return { present: false, package: null, version: null };
+}
+
+/**
+ * @typedef {object} Detection
+ * @property {boolean} ok
+ * @property {'ok' | 'adb-missing' | 'adb-failed' | 'no-device' | 'serial-missing' | 'many-devices'} code
+ * @property {string | null} adbPath
+ * @property {string | null} adb
+ * @property {AdbDevice[]} devices
+ * @property {AdbDevice | null} device
+ * @property {{ present: boolean, version: string | null } | null} chrome
+ * @property {{ present: boolean, package: string | null, version: string | null } | null} webview
+ * @property {string} message
+ */
+
+/**
+ * Finds the one usable device and probes it. `ok` means the harness can drive exactly
+ * one device: no adb, no device in the `device` state, or several without a serial all
+ * produce `ok: false` with a message that names what is missing.
+ * @param {{ serial?: string, env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform }} [options]
+ * @returns {Detection}
+ */
+export function detectDevice(options = {}) {
+  const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
+  const adbPath = resolveAdb({ env, platform });
+  const empty = {
+    ok: false,
+    code: 'adb-missing',
+    adbPath: null,
+    adb: null,
+    devices: [],
+    device: null,
+    chrome: null,
+    webview: null,
+    message: NO_ADB,
+  };
+  if (adbPath === undefined) return empty;
+
+  const versionResult = runAdb(adbPath, ['version'], { env, platform });
+  const versionText = versionResult.stdout.trim();
+  const adbVersion =
+    /Android Debug Bridge version (\S+)/.exec(versionText)?.[1] ??
+    versionText.split(/\r?\n/)[0] ??
+    '';
+  if (versionResult.error !== undefined || versionResult.status !== 0) {
+    const detail =
+      versionResult.error !== undefined
+        ? versionResult.error.message
+        : versionResult.stderr.trim() || 'exit ' + String(versionResult.status);
+    return {
+      ...empty,
+      code: 'adb-failed',
+      adbPath,
+      message: 'adb at ' + adbPath + ' could not report its version: ' + detail,
+    };
+  }
+
+  const listResult = runAdb(adbPath, ['devices', '-l'], { env, platform });
+  if (listResult.status !== 0) {
+    return {
+      ...empty,
+      code: 'adb-failed',
+      adbPath,
+      adb: adbVersion,
+      message:
+        'adb at ' +
+        adbPath +
+        ' could not list devices: ' +
+        (listResult.stderr.trim() || 'exit ' + String(listResult.status)),
+    };
+  }
+
+  const devices = parseAdbDevices(listResult.stdout);
+  const usable = devices.filter((device) => device.state === 'device');
+  for (const device of usable) {
+    if (device.model === null) device.model = readModel(adbPath, device.serial, { env, platform });
+    device.android = readProp(adbPath, device.serial, 'ro.build.version.release', {
+      env,
+      platform,
+    });
+    device.sdk = readProp(adbPath, device.serial, 'ro.build.version.sdk', { env, platform });
+  }
+
+  let chosen = null;
+  if (options.serial !== undefined) {
+    chosen = usable.find((device) => device.serial === options.serial) ?? null;
+  } else if (usable.length === 1) {
+    chosen = usable[0] ?? null;
+  }
+
+  if (chosen === null) {
+    const code =
+      options.serial !== undefined
+        ? 'serial-missing'
+        : usable.length === 0
+          ? 'no-device'
+          : 'many-devices';
+    let message =
+      options.serial !== undefined
+        ? 'Device ' + options.serial + ' is not in the "device" state. ' + NO_DEVICE
+        : usable.length === 0
+          ? NO_DEVICE
+          : MANY_DEVICES + ' Found: ' + usable.map((device) => device.serial).join(', ');
+    if (usable.length === 0 && devices.length > 0) {
+      message +=
+        ' adb sees: ' +
+        devices.map((device) => device.serial + ' (' + device.state + ')').join(', ') +
+        '.';
+    }
+    return {
+      ok: false,
+      code,
+      adbPath,
+      adb: adbVersion,
+      devices,
+      device: null,
+      chrome: null,
+      webview: null,
+      message,
+    };
+  }
+
+  return {
+    ok: true,
+    code: 'ok',
+    adbPath,
+    adb: adbVersion,
+    devices,
+    device: chosen,
+    chrome: probeChrome(adbPath, chosen.serial, { env, platform }),
+    webview: probeWebView(adbPath, chosen.serial, { env, platform }),
+    message: '',
+  };
+}
+
+/**
+ * The Playwright project's selection rule. A host with no adb, or with adb but no
+ * usable device, is a skip carrying the CLI's message. A device that is attached but
+ * ambiguous, a named serial that is not attached, or a broken adb is a failure, not a
+ * skip, because the operator can fix it.
+ * @param {Detection} detection
+ * @returns {{ skip: boolean, reason: string }}
+ */
+export function androidProjectDecision(detection) {
+  if (detection.ok) return { skip: false, reason: '' };
+  if (detection.code === 'adb-missing' || detection.code === 'no-device') {
+    return { skip: true, reason: detection.message };
+  }
+  return { skip: false, reason: detection.message };
+}
+
+function requireAdbPath(options = {}) {
+  const adbPath = resolveAdb(options);
+  if (adbPath === undefined) throw new CliError('adb-missing', NO_ADB);
+  return adbPath;
+}
+
+/** `adb reverse tcp:PORT tcp:PORT`, the tunnel the phone's loopback reaches. */
+export function addReverse(serial, port, options = {}) {
+  const adbPath = requireAdbPath(options);
+  const result = runAdb(adbPath, reverseArgs(serial, port), options);
+  if (result.error !== undefined) {
+    throw new CliError('reverse-failed', 'adb reverse could not run: ' + result.error.message);
+  }
+  if (result.status !== 0) {
+    throw new CliError(
+      'reverse-failed',
+      'adb reverse tcp:' +
+        port +
+        ' tcp:' +
+        port +
+        ' failed on ' +
+        serial +
+        ': ' +
+        result.stderr.trim(),
+    );
+  }
+}
+
+/** Removes the reverse mapping. Best effort: a dead adb must not mask the real error. */
+export function removeReverse(serial, port, options = {}) {
+  const adbPath = resolveAdb(options);
+  if (adbPath === undefined) return;
+  runAdb(adbPath, reverseRemoveArgs(serial, port), options);
+}
+
+export function openOnDevice(serial, url, options = {}) {
+  const adbPath = requireAdbPath(options);
+  const result = runAdb(adbPath, openUrlArgs(serial, url), options);
+  const output = (result.stdout + result.stderr).trim();
+  if (result.error !== undefined || result.status !== 0 || /^Error/m.test(output)) {
+    throw new CliError(
+      'open-failed',
+      'adb could not open ' +
+        url +
+        ' on ' +
+        serial +
+        ': ' +
+        (output.length > 0 ? output : messageOf(result.error)),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// LAN interface selection
+// ---------------------------------------------------------------------------
 
 function rankInterface(candidate) {
   if (WIRED_PREFIXES.some((prefix) => candidate.name.startsWith(prefix))) return 0;
@@ -217,9 +577,9 @@ function rankInterface(candidate) {
   return 1;
 }
 
-function pickLanInterface(preferred) {
+export function pickLanInterface(preferred, interfaces = networkInterfaces()) {
   const candidates = [];
-  for (const [name, addresses] of Object.entries(networkInterfaces())) {
+  for (const [name, addresses] of Object.entries(interfaces)) {
     for (const address of addresses ?? []) {
       if (address.family !== 'IPv4' || address.internal) continue;
       candidates.push({ name, address: address.address });
@@ -231,7 +591,10 @@ function pickLanInterface(preferred) {
       const known = candidates.map((candidate) => candidate.name).join(', ');
       throw new CliError(
         'no-interface',
-        'Interface ' + preferred + ' has no IPv4 address. Interfaces with one: ' + (known.length > 0 ? known : 'none'),
+        'Interface ' +
+          preferred +
+          ' has no IPv4 address. Interfaces with one: ' +
+          (known.length > 0 ? known : 'none'),
       );
     }
     return match;
@@ -243,6 +606,29 @@ function pickLanInterface(preferred) {
   }
   return best;
 }
+
+/**
+ * The USB reverse path does not need a LAN address. A host with no non-internal IPv4
+ * interface (a container, or networking off) still serves over the reverse tunnel, so
+ * this returns null instead of failing. Only --lan requires an interface.
+ * @returns {{ name: string, address: string } | null}
+ */
+export function optionalLanInterface(preferred, interfaces) {
+  try {
+    return pickLanInterface(preferred, interfaces);
+  } catch (error) {
+    // Only "this host has no LAN address" is optional. A named interface that does not
+    // resolve is a typo the operator must see, not a silent reverse-only fallback.
+    if (preferred === undefined && error instanceof CliError && error.code === 'no-interface') {
+      return null;
+    }
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mobile test server lifecycle
+// ---------------------------------------------------------------------------
 
 function onLines(stream, onLine) {
   let buffer = '';
@@ -305,14 +691,19 @@ function startTestServer({ port, bindHost, publicUrl, insecure }) {
     });
     child.once('error', (error) => {
       clearTimeout(timer);
-      rejectReady(new CliError('server-failed', 'Could not start the mobile test server: ' + error.message));
+      rejectReady(
+        new CliError('server-failed', 'Could not start the mobile test server: ' + error.message),
+      );
     });
     child.once('exit', (code) => {
       clearTimeout(timer);
       rejectReady(
         new CliError(
           'server-exited',
-          'The mobile test server exited with code ' + String(code) + ' before it was ready.\n' + tail.join('\n'),
+          'The mobile test server exited with code ' +
+            String(code) +
+            ' before it was ready.\n' +
+            tail.join('\n'),
         ),
       );
     });
@@ -325,13 +716,19 @@ function readState(statePath) {
   try {
     raw = readFileSync(statePath, 'utf8');
   } catch (error) {
-    throw new CliError('state-missing', 'The mobile test server did not write ' + statePath + ': ' + messageOf(error));
+    throw new CliError(
+      'state-missing',
+      'The mobile test server did not write ' + statePath + ': ' + messageOf(error),
+    );
   }
   let parsed;
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
-    throw new CliError('state-invalid', 'The state file ' + statePath + ' is not JSON: ' + messageOf(error));
+    throw new CliError(
+      'state-invalid',
+      'The state file ' + statePath + ' is not JSON: ' + messageOf(error),
+    );
   }
   if (typeof parsed !== 'object' || parsed === null || typeof parsed.token !== 'string') {
     throw new CliError('state-invalid', 'The state file ' + statePath + ' has no bearer token.');
@@ -347,7 +744,10 @@ async function createPairingCode(port, token) {
       headers: { authorization: 'Bearer ' + token },
     });
   } catch (error) {
-    throw new CliError('pairing-failed', 'pair/create did not answer on port ' + port + ': ' + messageOf(error));
+    throw new CliError(
+      'pairing-failed',
+      'pair/create did not answer on port ' + port + ': ' + messageOf(error),
+    );
   }
   const body = await response.json().catch(() => undefined);
   if (
@@ -367,103 +767,108 @@ async function createPairingCode(port, token) {
 
 async function probeHealth(url) {
   try {
-    const response = await fetch(url + '/health', { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
-    return { ok: response.ok, status: response.status, reason: response.ok ? '' : 'HTTP ' + response.status };
+    const response = await fetch(url + '/health', {
+      signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+    });
+    return {
+      ok: response.ok,
+      status: response.status,
+      reason: response.ok ? '' : 'HTTP ' + response.status,
+    };
   } catch (error) {
     return { ok: false, status: 0, reason: messageOf(error) };
   }
 }
 
-function addReverse(serial, port) {
-  const result = spawnSync('adb', ['-s', serial, 'reverse', 'tcp:' + port, 'tcp:' + port], {
-    encoding: 'utf8',
-  });
-  if (result.status !== 0) {
-    throw new CliError(
-      'reverse-failed',
-      'adb reverse tcp:' + port + ' tcp:' + port + ' failed on ' + serial + ': ' + (result.stderr ?? '').trim(),
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+function describeDevice(device, detection) {
+  const parts = [
+    device.model ?? 'unknown model',
+    device.android === null ? 'Android unknown' : 'Android ' + device.android,
+  ];
+  if (device.sdk !== null) parts.push('SDK ' + device.sdk);
+  if (detection.chrome !== null) {
+    parts.push(
+      detection.chrome.present
+        ? 'Chrome ' + (detection.chrome.version ?? 'unknown')
+        : 'Chrome absent',
     );
   }
+  return device.serial + ' (' + parts.join(', ') + ')';
 }
 
-function removeReverse(serial, port) {
-  spawnSync('adb', ['-s', serial, 'reverse', '--remove', 'tcp:' + port], { stdio: 'ignore' });
-}
-
-function openOnDevice(serial, url) {
-  const result = spawnSync(
-    'adb',
-    ['-s', serial, 'shell', 'am', 'start', '-a', 'android.intent.action.VIEW', '-d', url],
-    { encoding: 'utf8' },
-  );
-  const output = ((result.stdout ?? '') + (result.stderr ?? '')).trim();
-  if (result.status !== 0 || /^Error/m.test(output)) {
-    throw new CliError(
-      'open-failed',
-      'adb could not open ' + url + ' on ' + serial + ': ' + (output.length > 0 ? output : 'exit ' + String(result.status)),
-    );
-  }
+function describeWebView(webview) {
+  if (webview === null) return 'unknown';
+  if (!webview.present) return 'absent';
+  return (webview.package ?? 'unknown package') + ' ' + (webview.version ?? 'unknown version');
 }
 
 function cmdDevices(options) {
-  const version = adbVersion();
-  if (version === undefined) {
-    if (options.json) {
-      process.stdout.write(
-        JSON.stringify({ ok: false, adb: null, devices: [], error: { code: 'adb-missing', message: NO_ADB } }) + '\n',
-      );
-      return 1;
-    }
+  const detection = detectDevice(options.serial === undefined ? {} : { serial: options.serial });
+  const usable = detection.devices.filter((device) => device.state === 'device');
+  const namedMissing = options.serial !== undefined && detection.device === null;
+  const ok = usable.length > 0 && !namedMissing;
+
+  if (options.json) {
+    const body = {
+      ok,
+      adb: detection.adb,
+      adbPath: detection.adbPath,
+      devices: detection.devices,
+      device: detection.device,
+      chrome: detection.chrome,
+      webview: detection.webview,
+    };
+    if (!ok) body.error = { code: detection.code, message: detection.message };
+    process.stdout.write(JSON.stringify(body) + '\n');
+    return ok ? 0 : 1;
+  }
+
+  if (detection.adbPath === null) {
     process.stderr.write(NO_ADB + '\n');
     return 1;
   }
-  let devices;
-  try {
-    devices = fillModels(adbDevices());
-  } catch (error) {
-    if (options.json) {
-      process.stdout.write(
-        JSON.stringify({
-          ok: false,
-          adb: version,
-          devices: [],
-          error: { code: error instanceof CliError ? error.code : 'adb-failed', message: messageOf(error) },
-        }) + '\n',
-      );
-      return 1;
+  for (const device of detection.devices) {
+    const columns = [device.serial, device.state, device.model ?? 'unknown model'];
+    if (device.state === 'device') {
+      columns.push(device.android === null ? 'Android unknown' : 'Android ' + device.android);
+      if (device.sdk !== null) columns.push('SDK ' + device.sdk);
+      if (detection.device !== null && detection.device.serial === device.serial) {
+        columns.push(
+          detection.chrome?.present
+            ? 'chrome ' + (detection.chrome.version ?? 'unknown')
+            : 'chrome absent',
+        );
+        columns.push('webview ' + describeWebView(detection.webview));
+      }
     }
-    throw error;
+    process.stdout.write(columns.join('\t') + '\n');
   }
-  const usable = devices.filter((device) => device.state === 'device');
-  if (options.json) {
-    const body = { ok: usable.length > 0, adb: version, devices };
-    if (usable.length === 0) body.error = { code: 'no-device', message: NO_DEVICE };
-    process.stdout.write(JSON.stringify(body) + '\n');
-    return usable.length > 0 ? 0 : 1;
-  }
-  if (devices.length === 0) {
-    process.stderr.write(NO_DEVICE + '\n');
+  if (namedMissing) {
+    process.stderr.write(detection.message + '\n');
     return 1;
   }
-  for (const device of devices) {
-    process.stdout.write([device.serial, device.state, device.model ?? 'unknown model'].join('\t') + '\n');
-  }
   if (usable.length === 0) {
-    process.stderr.write(NO_DEVICE + '\n');
+    process.stderr.write(detection.message + '\n');
     return 1;
   }
   return 0;
 }
 
 /** Shared server lifecycle: cleanup runs once, from a signal, a failure, or child exit. */
-function createSession(server, reporter) {
+function createSession(server, reporter, deps = {}) {
   let stopping = false;
   let reverse = undefined;
+  const remove = deps.removeReverse ?? removeReverse;
   const cleanup = () => {
     if (stopping) return;
     stopping = true;
-    if (reverse !== undefined) removeReverse(reverse.serial, reverse.port);
-    if (server.child.exitCode === null && server.child.signalCode === null) server.child.kill('SIGTERM');
+    if (reverse !== undefined) remove(reverse.serial, reverse.port);
+    if (server.child.exitCode === null && server.child.signalCode === null)
+      server.child.kill('SIGTERM');
     rmSync(server.runDir, { recursive: true, force: true });
   };
   const stop = (signal) => {
@@ -488,48 +893,98 @@ function createSession(server, reporter) {
   };
 }
 
-async function cmdServe(options, reporter) {
-  const lan = pickLanInterface(options.iface);
+function requireDevice(serial) {
+  const detection = detectDevice(serial === undefined ? {} : { serial });
+  if (!detection.ok || detection.device === null) {
+    throw new CliError(detection.code, detection.message);
+  }
+  return detection;
+}
+
+/**
+ * The --serve path. It refuses before starting anything when no device is usable, then
+ * reports the reverse URL, an optional LAN URL, and runs the tunnel. `deps` exists so
+ * the no-LAN and reverse paths are testable without a phone or a server child; the CLI
+ * passes nothing and gets the real implementations.
+ */
+export async function serveOverReverse(options, reporter, deps = {}) {
+  // Refuse before starting anything: a phone that is not there is not a skip.
+  const detection = deps.detection ?? requireDevice(options.serial);
+  const device = detection.device;
+  if (device === null) throw new CliError(detection.code, detection.message);
+  // A USB reverse run does not need a LAN address. Containers and offline laptops have
+  // no non-internal IPv4 interface, and that must not stop the reverse tunnel.
+  const lan = optionalLanInterface(options.iface, deps.interfaces);
   const reverseUrl = 'http://127.0.0.1:' + options.port;
-  const lanUrl = 'http://' + lan.address + ':' + options.port;
+  const urls = { reverseUrl };
+  reporter.line('Device: ' + describeDevice(device, detection));
+  reporter.line('WebView: ' + describeWebView(detection.webview));
   reporter.line('Reverse URL: ' + reverseUrl);
-  reporter.line('LAN URL: ' + lanUrl + ' (' + lan.name + ')');
-  reporter.event('urls', { reverseUrl, lanUrl, interface: lan.name, address: lan.address });
+  if (lan !== null) {
+    urls.lanUrl = 'http://' + lan.address + ':' + options.port;
+    urls.interface = lan.name;
+    urls.address = lan.address;
+    reporter.line('LAN URL: ' + urls.lanUrl + ' (' + lan.name + ')');
+  }
+  reporter.event('device', {
+    serial: device.serial,
+    model: device.model,
+    android: device.android,
+    sdk: device.sdk,
+    chrome: detection.chrome,
+    webview: detection.webview,
+  });
+  reporter.event('urls', urls);
 
-  const device = selectDevice(options.serial);
-  reporter.line('Device: ' + device.serial + (device.model === null ? '' : ' (' + device.model + ')'));
-  reporter.event('device', { serial: device.serial, model: device.model });
-
-  const server = startTestServer({
+  const server = (deps.startServer ?? startTestServer)({
     port: options.port,
     bindHost: '0.0.0.0',
     publicUrl: reverseUrl,
     insecure: true,
   });
-  const session = createSession(server, reporter);
+  const session = createSession(server, reporter, { removeReverse: deps.removeReverse });
   try {
     await server.ready;
-    const state = readState(server.statePath);
-    const pairing = await createPairingCode(options.port, state.token);
-    addReverse(device.serial, options.port);
+    const state = (deps.readState ?? readState)(server.statePath);
+    const pairing = await (deps.createCode ?? createPairingCode)(options.port, state.token);
+    (deps.reverse ?? addReverse)(device.serial, options.port);
     session.markReverse(device.serial, options.port);
-    openOnDevice(device.serial, pairing.url);
+    (deps.open ?? openOnDevice)(device.serial, pairing.url);
     reporter.line('Pairing URL: ' + pairing.url);
     reporter.event('pairing', { url: pairing.url, expiresAt: pairing.expiresAt });
     reporter.line('The server is running. Press Ctrl+C to stop.');
     reporter.event('ready', { port: options.port, serial: device.serial });
-    await new Promise(() => {});
+    await (deps.keepAlive ?? (() => new Promise(() => {})))();
+    return session;
   } catch (error) {
     session.cleanup();
     throw error;
   }
 }
 
-async function cmdLan(options, reporter) {
-  const lan = pickLanInterface(options.iface);
+/**
+ * The --lan path. It requires a non-internal IPv4 interface because the mode is
+ * meaningless without one; `deps` exists so that refusal is testable on a host that has
+ * an interface.
+ */
+export async function serveOverLan(options, reporter, deps = {}) {
+  const detection = deps.detection ?? requireDevice(options.serial);
+  const device = detection.device;
+  if (device === null) throw new CliError(detection.code, detection.message);
+  const lan = pickLanInterface(options.iface, deps.interfaces);
   const lanUrl = 'http://' + lan.address + ':' + options.port;
+  reporter.line('Device: ' + describeDevice(device, detection));
+  reporter.line('WebView: ' + describeWebView(detection.webview));
   reporter.line('LAN interface: ' + lan.name + ' (' + lan.address + ')');
   reporter.line('LAN URL: ' + lanUrl);
+  reporter.event('device', {
+    serial: device.serial,
+    model: device.model,
+    android: device.android,
+    sdk: device.sdk,
+    chrome: detection.chrome,
+    webview: detection.webview,
+  });
   reporter.event('lan', { interface: lan.name, address: lan.address, url: lanUrl });
 
   const server = startTestServer({
@@ -543,18 +998,23 @@ async function cmdLan(options, reporter) {
     await server.ready;
     const probe = await probeHealth(lanUrl);
     reporter.line(
-      'LAN URL answered from the host: ' + (probe.ok ? 'yes (HTTP ' + probe.status + ')' : 'no (' + probe.reason + ')'),
+      'LAN URL answered from the host: ' +
+        (probe.ok ? 'yes (HTTP ' + probe.status + ')' : 'no (' + probe.reason + ')'),
     );
-    reporter.event('lan-probe', { url: lanUrl, answered: probe.ok, status: probe.status, reason: probe.reason });
+    reporter.event('lan-probe', {
+      url: lanUrl,
+      answered: probe.ok,
+      status: probe.status,
+      reason: probe.reason,
+    });
     if (!probe.ok) {
       throw new CliError(
         'lan-unreachable',
-        'The LAN URL did not answer from this host: ' + probe.reason + '. Check the bind address and the firewall.',
+        'The LAN URL did not answer from this host: ' +
+          probe.reason +
+          '. Check the bind address and the firewall.',
       );
     }
-    const device = selectDevice(options.serial);
-    reporter.line('Device: ' + device.serial + (device.model === null ? '' : ' (' + device.model + ')'));
-    reporter.event('device', { serial: device.serial, model: device.model });
     const state = readState(server.statePath);
     const pairing = await createPairingCode(options.port, state.token);
     openOnDevice(device.serial, pairing.url);
@@ -577,22 +1037,33 @@ async function main() {
   }
   const reporter = createReporter(options.json);
   if (options.command === 'devices') return cmdDevices(options);
-  if (options.command === 'serve') return cmdServe(options, reporter);
-  return cmdLan(options, reporter);
+  if (options.command === 'serve') return serveOverReverse(options, reporter);
+  return serveOverLan(options, reporter);
 }
 
-main().then(
-  (code) => {
-    process.exitCode = code;
-  },
-  (error) => {
-    const known = error instanceof CliError;
-    const code = known ? error.code : 'failed';
-    if (process.argv.includes('--json')) {
-      process.stdout.write(JSON.stringify({ event: 'error', code, message: messageOf(error) }) + '\n');
-    } else {
-      process.stderr.write(messageOf(error) + '\n');
-    }
-    process.exitCode = known ? error.exitCode : 1;
-  },
-);
+/** True when this file is the process entry point, false when a test imports it. */
+function invokedDirectly() {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  return pathToFileURL(resolve(entry)).href === pathToFileURL(fileURLToPath(import.meta.url)).href;
+}
+
+if (invokedDirectly()) {
+  main().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      const known = error instanceof CliError;
+      const code = known ? error.code : 'failed';
+      if (process.argv.includes('--json')) {
+        process.stdout.write(
+          JSON.stringify({ event: 'error', code, message: messageOf(error) }) + '\n',
+        );
+      } else {
+        process.stderr.write(messageOf(error) + '\n');
+      }
+      process.exitCode = known ? error.exitCode : 1;
+    },
+  );
+}

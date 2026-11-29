@@ -17,6 +17,7 @@
     "fmt:check": "oxfmt --check .",
     "test": "vitest run --passWithNoTests",
     "test:e2e": "playwright test",
+    "test:android": "playwright test --project=android",
     "check": "pnpm typecheck && pnpm lint && pnpm check:emdash",
     "check:emdash": "node scripts/check-emdash.mjs"
   },
