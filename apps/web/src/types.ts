@@ -71,6 +71,8 @@ export interface TuffcodeBridge {
   pickFolder(): Promise<string | null>;
   onMenuAction(callback: (action: string) => void): () => void;
   setTheme(kind: 'dark' | 'light'): void;
+  /** Fires when the OS theme flips while the preference is `system`. */
+  onSystemThemeChange?(callback: (theme: 'dark' | 'light') => void): () => void;
   /** Absent when the preload predates the updater, so callers must guard. */
   checkForUpdates?(): Promise<UpdateCheckOutcome>;
   /** Round 4 additions; absent in a browser test harness, so callers must guard. */
