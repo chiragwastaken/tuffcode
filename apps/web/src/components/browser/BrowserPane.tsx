@@ -60,6 +60,21 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
     [rpc, threadId],
   );
 
+  // The lease is server state: after a renderer reload the event is gone, so read it.
+  useEffect(() => {
+    if (threadId === null) return;
+    let disposed = false;
+    void rpc.request('browser.get', { threadId }).then(
+      (state) => {
+        if (!disposed) useAppStore.getState().setBrowserTakeover(state.takeover);
+      },
+      () => undefined,
+    );
+    return () => {
+      disposed = true;
+    };
+  }, [rpc, threadId]);
+
   // Closing the pane gives the page back, so a later agent call is not refused forever.
   useEffect(
     () => () => {

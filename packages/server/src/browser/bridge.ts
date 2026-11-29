@@ -206,6 +206,10 @@ function parseResult(method: BrowserCall['method'], value: unknown): BrowserCall
           : ReadResultSchema.safeParse(value);
   if (!parsed.success) return null;
   const result = parsed.data as BrowserCallResult;
+  if (result.method === 'navigate') {
+    // The page changed: refs from the previous page must not grade the new one.
+    browserRefRegistry.reset();
+  }
   if (result.method === 'read' && result.data.action === 'snapshot') {
     // The classifier reads this synchronously, so the last snapshot is the page truth.
     browserRefRegistry.remember(
@@ -336,6 +340,7 @@ export function createBrowserBridge(
       if (disposed) return;
       disposed = true;
       takeover = false;
+      browserRefRegistry.reset();
       rejectAll('browser bridge disposed');
       stateListeners.clear();
       takeoverListeners.clear();

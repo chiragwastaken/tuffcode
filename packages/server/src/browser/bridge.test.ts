@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { browserRefRegistry } from '@tuffcode/contracts';
 import {
   TAKEOVER_MESSAGE,
   createBrowserBridge,
@@ -171,5 +172,48 @@ describe('takeover lease', () => {
     expect(browser.isTakenOver()).toBe(true);
     browser.dispose();
     expect(browser.isTakenOver()).toBe(false);
+  });
+});
+
+describe('ref map lifetime', () => {
+  it('forgets refs when the page navigates and on dispose', async () => {
+    const fake = fakePort();
+    const browser = createBrowserBridge(fake.port);
+
+    const snapshot = browser.call({ method: 'read', action: 'snapshot' });
+    const snapshotId = fake.sent.at(-1)?.['id'];
+    fake.deliver({
+      id: snapshotId,
+      ok: true,
+      value: {
+        method: 'read',
+        action: 'snapshot',
+        data: {
+          action: 'snapshot',
+          url: 'https://example.com/',
+          title: 'Example',
+          nodes: [{ role: 'button', name: 'Send', submit: true }],
+          truncated: false,
+        },
+      },
+    });
+    await snapshot;
+    expect(browserRefRegistry.risk(1)).toBe('risky');
+
+    const navigate = browser.call({ method: 'navigate', url: 'https://example.com/next' });
+    const navigateId = fake.sent.at(-1)?.['id'];
+    fake.deliver({
+      id: navigateId,
+      ok: true,
+      value: { method: 'navigate', url: 'https://example.com/next', title: 'Next' },
+    });
+    await navigate;
+    expect(browserRefRegistry.risk(1)).toBe('unknown');
+
+    browserRefRegistry.remember([
+      { ref: 1, role: 'button', name: 'Send', submit: false, password: false, form: false },
+    ]);
+    browser.dispose();
+    expect(browserRefRegistry.risk(1)).toBe('unknown');
   });
 });
