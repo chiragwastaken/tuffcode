@@ -59,7 +59,7 @@ interface Harness {
   repos: Repos;
   pairing: PairingStore;
   sessions: SessionAuth;
-  remote: RemoteSettings;
+  setRemote(next: Partial<RemoteSettings>): void;
   sockets: RemoteSockets;
   db: DatabaseSync;
   env: TempEnv;
@@ -99,7 +99,7 @@ async function startHarness(
   let nowMs = START;
   const pairing = createPairingStore({ now: () => nowMs });
   const sessions = createSessionAuth(repos.remoteSessions);
-  const remote: RemoteSettings = { ...DEFAULT_REMOTE_SETTINGS, ...options.remote };
+  let remote: RemoteSettings = { ...DEFAULT_REMOTE_SETTINGS, ...options.remote };
   const webRoot = options.withWebRoot === false ? undefined : writeWebRoot();
   const sockets = createRemoteSockets();
   const server = createHttpServer({
@@ -127,7 +127,9 @@ async function startHarness(
     repos,
     pairing,
     sessions,
-    remote,
+    setRemote: (next) => {
+      remote = { ...remote, ...next };
+    },
     sockets,
     db,
     env,
@@ -465,6 +467,66 @@ describe('http surface', () => {
         allowedOrigins: ['http://app.example/'],
       }),
     ).toBe(true);
+  });
+
+  it('accepts exactly the host it publishes for pairing', () => {
+    const remote: RemoteSettings = {
+      ...DEFAULT_REMOTE_SETTINGS,
+      enabled: true,
+      bindHost: '127.0.0.1',
+      publicUrl: 'https://phone.example.ts.net',
+      allowedOrigins: [],
+    };
+    expect(isAllowedHost('phone.example.ts.net', remote)).toBe(true);
+    expect(isAllowedHost('PHONE.Example.TS.net', remote)).toBe(true);
+    expect(isAllowedHost('phone.example.ts.net:443', remote)).toBe(true);
+    expect(isAllowedHost('other.example.ts.net', remote)).toBe(false);
+    expect(isAllowedHost('evil-phone.example.ts.net', remote)).toBe(false);
+
+    expect(isAllowedOrigin('https://phone.example.ts.net', 'phone.example.ts.net', remote)).toBe(
+      true,
+    );
+    expect(isAllowedOrigin('https://PHONE.example.ts.net', 'phone.example.ts.net', remote)).toBe(
+      true,
+    );
+    expect(isAllowedOrigin('https://other.example.ts.net', 'phone.example.ts.net', remote)).toBe(
+      false,
+    );
+    expect(
+      isAllowedOrigin('https://evil-phone.example.ts.net', 'phone.example.ts.net', remote),
+    ).toBe(false);
+
+    const ported: RemoteSettings = { ...remote, publicUrl: 'https://phone.example.ts.net:8443' };
+    expect(isAllowedHost('phone.example.ts.net:8443', ported)).toBe(true);
+    expect(isAllowedHost('phone.example.ts.net', ported)).toBe(false);
+
+    const bound: RemoteSettings = { ...remote, publicUrl: '', bindHost: '192.168.1.20' };
+    expect(isAllowedHost('192.168.1.20:4310', bound)).toBe(true);
+    expect(isAllowedHost('192.168.1.21:4310', bound)).toBe(false);
+  });
+
+  it('serves the page on the published pairing host and follows a settings change', async () => {
+    harness = await startHarness({
+      remote: { enabled: true, bindHost: '127.0.0.1', publicUrl: '', allowedOrigins: [] },
+    });
+    expect(await requestWithHost(harness.port, '/', 'phone.example.ts.net')).toBe(403);
+
+    harness.setRemote({ publicUrl: 'https://phone.example.ts.net' });
+    expect(await requestWithHost(harness.port, '/', 'phone.example.ts.net')).toBe(200);
+    expect(await requestWithHost(harness.port, '/', 'evil-phone.example.ts.net')).toBe(403);
+
+    const claimed = await claim(harness, await createCode(harness), 'Phone', {
+      origin: 'https://phone.example.ts.net',
+    });
+    expect(claimed.status).toBe(201);
+    const foreign = await claim(harness, await createCode(harness), 'Phone', {
+      origin: 'https://evil-phone.example.ts.net',
+    });
+    expect(foreign.status).toBe(403);
+
+    harness.setRemote({ publicUrl: 'https://other.example.ts.net' });
+    expect(await requestWithHost(harness.port, '/', 'phone.example.ts.net')).toBe(403);
+    expect(await requestWithHost(harness.port, '/', 'other.example.ts.net')).toBe(200);
   });
 
   it('builds a CSP that names the websocket origin', () => {
