@@ -126,22 +126,40 @@ beforeEach(() => {
 });
 
 describe('updaterEnabled', () => {
-  it('is on for a packaged build with no opt-out flag', () => {
+  const appImageEnv = { APPIMAGE: '/tmp/Tuffcode.AppImage' };
+
+  it('is on for a packaged Windows build with no opt-out flag', () => {
     expect(updaterEnabled({ env: {}, packaged: true, platform: 'win32' })).toBe(true);
   });
 
-  it('is off for a packaged Linux build that is neither an AppImage nor a deb', () => {
-    expect(updaterEnabled({ env: {}, packaged: true, platform: 'linux' })).toBe(false);
+  it('is off for an unpackaged Windows build', () => {
+    expect(updaterEnabled({ env: {}, packaged: false, platform: 'win32' })).toBe(false);
+  });
+
+  it('is off for a packaged Windows build with the opt-out flag', () => {
+    expect(
+      updaterEnabled({ env: { TUFFCODE_DISABLE_UPDATES: '1' }, packaged: true, platform: 'win32' }),
+    ).toBe(false);
+  });
+
+  it('ignores any other value of the opt-out flag', () => {
+    expect(
+      updaterEnabled({ env: { TUFFCODE_DISABLE_UPDATES: '0' }, packaged: true, platform: 'win32' }),
+    ).toBe(true);
   });
 
   it('is on for a packaged Linux AppImage', () => {
+    expect(updaterEnabled({ env: appImageEnv, packaged: true, platform: 'linux' })).toBe(true);
+  });
+
+  it('is off for a packaged Linux AppImage with the opt-out flag', () => {
     expect(
       updaterEnabled({
-        env: { APPIMAGE: '/tmp/Tuffcode.AppImage' },
+        env: { ...appImageEnv, TUFFCODE_DISABLE_UPDATES: '1' },
         packaged: true,
         platform: 'linux',
       }),
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it('is on for a packaged Linux deb', () => {
@@ -155,7 +173,43 @@ describe('updaterEnabled', () => {
     ).toBe(true);
   });
 
-  it('is off for a packaged Linux rpm', () => {
+  it('trims the package type written by the fpm target', () => {
+    expect(
+      updaterEnabled({
+        env: {},
+        packaged: true,
+        platform: 'linux',
+        resourcesPath: resourcesWithPackageType('deb\n'),
+      }),
+    ).toBe(true);
+  });
+
+  it('is off for a packaged Linux deb with the opt-out flag', () => {
+    expect(
+      updaterEnabled({
+        env: { TUFFCODE_DISABLE_UPDATES: '1' },
+        packaged: true,
+        platform: 'linux',
+        resourcesPath: resourcesWithPackageType('deb'),
+      }),
+    ).toBe(false);
+  });
+
+  it('is off for a packaged Linux build that is neither an AppImage nor a deb', () => {
+    expect(updaterEnabled({ env: {}, packaged: true, platform: 'linux' })).toBe(false);
+  });
+
+  it('is off for a packaged Linux build with neither marker and the opt-out flag', () => {
+    expect(
+      updaterEnabled({
+        env: { TUFFCODE_DISABLE_UPDATES: '1' },
+        packaged: true,
+        platform: 'linux',
+      }),
+    ).toBe(false);
+  });
+
+  it('is off for a packaged Linux build whose package type is not deb', () => {
     expect(
       updaterEnabled({
         env: {},
@@ -166,18 +220,12 @@ describe('updaterEnabled', () => {
     ).toBe(false);
   });
 
-  it('is off when TUFFCODE_DISABLE_UPDATES is 1', () => {
-    expect(updaterEnabled({ env: { TUFFCODE_DISABLE_UPDATES: '1' }, packaged: true })).toBe(false);
+  it('is off for an empty APPIMAGE value', () => {
+    expect(updaterEnabled({ env: { APPIMAGE: '' }, packaged: true, platform: 'linux' })).toBe(false);
   });
 
   it('is off outside a packaged build even without the opt-out flag', () => {
     expect(updaterEnabled({ env: {}, packaged: false })).toBe(false);
-  });
-
-  it('ignores any other value of the opt-out flag', () => {
-    expect(
-      updaterEnabled({ env: { TUFFCODE_DISABLE_UPDATES: '0' }, packaged: true, platform: 'win32' }),
-    ).toBe(true);
   });
 });
 
@@ -331,14 +379,42 @@ describe('checkNow', () => {
     expect(outcome.detail).toBe('An update check is already in progress.');
   });
 
-  it('reports unavailable for a Linux package that cannot install updates', async () => {
+  it('reports unavailable and never touches the feed for a Linux build with no installer', async () => {
     const outcome = await checkNow({ env: {}, packaged: true, platform: 'linux' });
 
     expect(outcome.status).toBe('unavailable');
     expect(outcome.version).toBeNull();
     expect(outcome.detail).toBe(
-      'This Linux package cannot install updates. Use the AppImage or the deb package.',
+      'This Linux build cannot install updates. Tuffcode publishes updates only for the AppImage and the deb. Install one of those to update.',
     );
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+  });
+
+  it('names the package type in the unavailable detail', async () => {
+    const outcome = await checkNow({
+      env: {},
+      packaged: true,
+      platform: 'linux',
+      resourcesPath: resourcesWithPackageType('rpm'),
+    });
+
+    expect(outcome.status).toBe('unavailable');
+    expect(outcome.detail).toBe(
+      'This rpm package cannot install updates. Tuffcode publishes updates only for the AppImage and the deb. Install one of those to update.',
+    );
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it('reports the disabled detail and skips the feed for a Linux AppImage with the opt-out', async () => {
+    const outcome = await checkNow({
+      env: { APPIMAGE: '/tmp/Tuffcode.AppImage', TUFFCODE_DISABLE_UPDATES: '1' },
+      packaged: true,
+      platform: 'linux',
+    });
+
+    expect(outcome.status).toBe('unavailable');
+    expect(outcome.detail).toBe('Updates are disabled in this build.');
     expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
     expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
   });
@@ -400,20 +476,30 @@ describe('setupUpdater', () => {
     expect(updaterMock.autoUpdater.autoInstallOnAppQuit).toBe(true);
   });
 
-  it('does nothing when updates are disabled', () => {
-    const { logger } = createLogger();
+  it('does nothing when updates are disabled', async () => {
+    const { logger, calls } = createLogger();
     setupUpdater(logger, { env: { TUFFCODE_DISABLE_UPDATES: '1' }, packaged: true });
 
+    await vi.advanceTimersByTimeAsync(5000);
+
     expect(updaterMock.autoUpdater.autoDownload).toBe(false);
     expect(updaterMock.handlers.size).toBe(0);
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
   });
 
-  it('does nothing for a Linux package that cannot install updates', () => {
-    const { logger } = createLogger();
+  it('starts no feed check for a Linux build that cannot install updates', async () => {
+    const { logger, calls } = createLogger();
     setupUpdater(logger, { env: {}, packaged: true, platform: 'linux' });
 
+    await vi.advanceTimersByTimeAsync(5000);
+
     expect(updaterMock.autoUpdater.autoDownload).toBe(false);
+    expect(updaterMock.autoUpdater.autoInstallOnAppQuit).toBe(false);
     expect(updaterMock.handlers.size).toBe(0);
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
   });
 
   it('offers a restart once the download lands and installs on Restart now', async () => {

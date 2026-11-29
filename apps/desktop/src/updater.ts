@@ -23,8 +23,6 @@ const LAUNCH_CHECK_DELAY_MS = 3000;
 
 const DISABLED_DETAIL = 'Updates are disabled in this build.';
 const BUSY_DETAIL = 'An update check is already in progress.';
-const UNSUPPORTED_LINUX_DETAIL =
-  'This Linux package cannot install updates. Use the AppImage or the deb package.';
 
 export interface UpdaterOptions {
   env?: Record<string, string | undefined>;
@@ -52,10 +50,21 @@ function installedPackageType(options: UpdaterOptions): string | null {
   const resourcesPath = options.resourcesPath ?? process.resourcesPath;
   if (!resourcesPath) return null;
   try {
-    return readFileSync(join(resourcesPath, 'package-type'), 'utf8').trim();
+    return readFileSync(join(resourcesPath, 'package-type'), 'utf8').trim() || null;
   } catch {
     return null;
   }
+}
+
+/**
+ * The detail for a Linux build with no installer that can apply an update. It names the
+ * build and the two formats Tuffcode publishes updates for, so the row says what to use
+ * instead of reporting a feed failure.
+ */
+function unsupportedLinuxDetail(options: UpdaterOptions): string {
+  const packageType = installedPackageType(options);
+  const build = packageType === null ? 'This Linux build' : `This ${packageType} package`;
+  return `${build} cannot install updates. Tuffcode publishes updates only for the AppImage and the deb. Install one of those to update.`;
 }
 
 /**
@@ -69,9 +78,9 @@ function updaterDisabledDetail(options: UpdaterOptions): string | null {
   if (!packaged || env[DISABLE_UPDATES_ENV] === '1') return DISABLED_DETAIL;
   const platform = options.platform ?? process.platform;
   if (platform !== 'linux') return null;
-  if (env['APPIMAGE'] !== undefined) return null;
+  if (env['APPIMAGE']) return null;
   if (installedPackageType(options) === 'deb') return null;
-  return UNSUPPORTED_LINUX_DETAIL;
+  return unsupportedLinuxDetail(options);
 }
 
 /** Updates run in packaged builds unless TUFFCODE_DISABLE_UPDATES=1 opts out. */
