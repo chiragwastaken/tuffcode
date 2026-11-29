@@ -80,6 +80,13 @@ export function parseMentionTokens(text: string): MentionToken[] {
       }
     }
 
+    // A sentence period is not part of a path: `@src/app.ts.` names `src/app.ts`.
+    // Interior dots stay, so `@src/app.v2.ts` is unchanged. Without a range the token
+    // end moves back too, leaving the punctuation outside the mention span.
+    const trimmed = pathPart.replace(/\.+$/, '');
+    if (range === undefined) end -= pathPart.length - trimmed.length;
+    pathPart = trimmed;
+
     let folder = false;
     let path = normalizeMentionPath(pathPart);
     if (path.endsWith('/')) {

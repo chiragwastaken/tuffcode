@@ -65,6 +65,18 @@ describe('parseMentionTokens', () => {
     ]);
   });
 
+  it('leaves a sentence period outside the mention and keeps interior dots', () => {
+    expect(parseMentionTokens('see @src/app.ts.')).toEqual([
+      { start: 4, end: 15, path: 'src/app.ts', folder: false },
+    ]);
+    expect(parseMentionTokens('@src/app.v2.ts')).toEqual([
+      { start: 0, end: 14, path: 'src/app.v2.ts', folder: false },
+    ]);
+    expect(parseMentionTokens('@src/app.ts...')).toEqual([
+      { start: 0, end: 11, path: 'src/app.ts', folder: false },
+    ]);
+  });
+
   it('keeps a hash that is part of the path', () => {
     expect(parseMentionTokens('@src/my-file#2.ts')).toEqual([
       { start: 0, end: 17, path: 'src/my-file#2.ts', folder: false },
