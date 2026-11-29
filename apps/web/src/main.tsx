@@ -15,7 +15,7 @@ import {
   resolveBootstrap,
   type ResolvedBootstrap,
 } from './bootstrap';
-import { RemoteWarningBanner } from './components/RemoteWarningBanner';
+import { clearRemoteWarningOnOpen, RemoteWarningBanner } from './components/RemoteWarningBanner';
 import { applyAppearance, applyTheme } from './components/settings/appearance';
 import { createRpcClient, type RpcClient } from './rpc/client';
 import { applyGlobalEvent } from './global-events';
@@ -40,6 +40,9 @@ function ThemedToaster() {
 function wireClient(client: RpcClient): void {
   client.onStatus((status) => {
     useAppStore.getState().setConnection(status);
+    // The replay frames follow the open, so clearing here lets them decide the outcome
+    // instead of leaving a warning from a previous server on screen.
+    if (status === 'open') clearRemoteWarningOnOpen();
   });
 
   // The socket client probes /bootstrap after a close. A 401 is terminal, so this

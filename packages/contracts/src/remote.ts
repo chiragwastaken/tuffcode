@@ -27,6 +27,34 @@ export const RemoteSettingsSchema = z.object({
   allowInsecureLan: z.boolean().default(false),
 });
 export type RemoteSettings = z.infer<typeof RemoteSettingsSchema>;
+/**
+ * True when the server must rebind the remote listener. The server's reconfigure path and
+ * the renderer's banner clearing both use this, so the two cannot drift on what a rebind
+ * is; a change to `publicUrl`, `allowedOrigins` or `allowInsecureLan` does not rebind.
+ */
+export function remoteListenerChanged(
+  previous: RemoteSettings | undefined,
+  next: RemoteSettings,
+): boolean {
+  if (previous === undefined) return true;
+  return (
+    previous.enabled !== next.enabled ||
+    previous.bindHost !== next.bindHost ||
+    previous.port !== next.port
+  );
+}
+
+/**
+ * `remote-firewall-hint` is about the address a phone opens, so only `publicUrl` can make
+ * it stale. It is separate from the rebind condition because it never rebinds.
+ */
+export function remoteHintChanged(
+  previous: RemoteSettings | undefined,
+  next: RemoteSettings,
+): boolean {
+  return previous?.publicUrl !== next.publicUrl;
+}
+
 
 export const DEFAULT_REMOTE_SETTINGS: RemoteSettings = {
   enabled: false,

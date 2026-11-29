@@ -5,6 +5,7 @@ import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_REMOTE_SETTINGS,
+  remoteListenerChanged,
   type RemoteSettings,
   type ServerEvent,
   type Settings,
@@ -575,11 +576,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const reconfigureRemote = async (next: RemoteSettings): Promise<void> => {
     const previous = remote;
     remote = next;
-    const listenerChanged =
-      previous.enabled !== next.enabled ||
-      previous.bindHost !== next.bindHost ||
-      previous.port !== next.port;
-    if (!listenerChanged) return;
+    // The same predicate the renderer uses to clear a stale banner, so the two agree on
+    // what a rebind is.
+    if (!remoteListenerChanged(previous, next)) return;
     await closeRemoteListener();
     await openRemoteListener();
   };

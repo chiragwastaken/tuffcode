@@ -182,9 +182,17 @@ export function attachWebSocket(server: Server, deps: WebSocketDeps): AttachedWe
   const unsubscribe = deps.bus.subscribe((event) => {
     const frame = JSON.stringify(event);
     const remoteAllowed = isRemoteEventAllowed(event.type);
+    // The same desktop-only filter the replay applies: a live bind or firewall warning
+    // names the desktop's own address and layout, which a phone cannot act on.
+    const desktopOnlyWarning =
+      event.type === 'server.warning' &&
+      DESKTOP_ONLY_WARNING_CODES[event.payload.code ?? ''] === true;
     for (const [client, who] of auth) {
       if (client.readyState !== WebSocket.OPEN) continue;
-      if (who.principal === 'remote' && !remoteAllowed) continue;
+      if (who.principal === 'remote') {
+        if (!remoteAllowed) continue;
+        if (desktopOnlyWarning) continue;
+      }
       client.send(frame);
     }
   });
