@@ -232,6 +232,22 @@ export function resolvePairingBase(
 }
 
 /**
+ * The origin the server publishes for pairing, from the settings alone: the configured
+ * public address first, then a concrete bound address. The request origin is deliberately
+ * not consulted, so the host policy cannot be steered by the client's Host header, and it
+ * goes through `resolvePairingBase` so the link and the accepted host cannot drift.
+ */
+export function resolvePairingOrigin(remote: RemoteSettings): URL | undefined {
+  const base = resolvePairingBase(remote, undefined);
+  if (base.url === undefined) return undefined;
+  try {
+    return new URL(base.url);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Rate limiter key for a source address. A single client usually owns a whole IPv6 /64,
  * so keying on the full address would hand it a fresh bucket per attempt. IPv4 and IPv6
  * are reduced to their network prefix.

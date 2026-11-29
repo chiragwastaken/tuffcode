@@ -24,6 +24,7 @@ import {
   remoteAddressKey,
   remoteTransportAllowsCookie,
   resolvePairingBase,
+  resolvePairingOrigin,
 } from './remote-policy.js';
 import type { RemoteSockets } from './remote-sockets.js';
 import type {
@@ -140,6 +141,19 @@ function normalizeOrigin(origin: string): string {
   return origin.trim().replace(/\/+$/, '').toLowerCase();
 }
 
+/**
+ * Host header equality against a published origin: case-insensitive, and a port equal to
+ * the scheme default is the same authority as no port at all.
+ */
+function sameAuthority(host: string, origin: URL): boolean {
+  const normalized = host.toLowerCase();
+  if (normalized === origin.host) return true;
+  const defaultPort = origin.protocol === 'https:' ? ':443' : ':80';
+  return (
+    normalized.endsWith(defaultPort) && normalized.slice(0, -defaultPort.length) === origin.host
+  );
+}
+
 /** Origin header value as a URL, or undefined when it is missing, `null` or malformed. */
 function parseOrigin(origin: string | undefined): URL | undefined {
   if (origin === undefined || origin.length === 0 || origin === 'null') return undefined;
@@ -153,7 +167,9 @@ function parseOrigin(origin: string | undefined): URL | undefined {
 /**
  * Host header policy. Loopback is always accepted. When remote access is on, the
  * configured bind host and the allowed origins are accepted, and a wildcard bind also
- * accepts IP literals so DNS rebinding names are still refused.
+ * accepts IP literals so DNS rebinding names are still refused. The one extra host is the
+ * pairing origin the server publishes, derived from the same resolver that builds the
+ * link, so a scanned pairing URL works without a hand-written allowed origin.
  */
 export function isAllowedHost(
   host: string | undefined,
@@ -165,15 +181,18 @@ export function isAllowedHost(
   const hostname = hostnameOf(host).toLowerCase();
   if (hostname === remote.bindHost.toLowerCase()) return true;
   if (isWildcardBind(remote.bindHost) && isIpLiteral(hostname)) return true;
+  const pairing = resolvePairingOrigin(remote);
+  if (pairing !== undefined && sameAuthority(host, pairing)) return true;
   const origin = `http://${host.toLowerCase()}`;
   return remote.allowedOrigins.some((allowed) => normalizeOrigin(allowed) === origin);
 }
 
 /**
  * WebSocket and state changing HTTP requests carry an Origin header from a browser.
- * Loopback origins are always trusted. Otherwise the request must be same-origin or
- * listed in `remote.allowedOrigins`; a missing Origin (non-browser client) passes,
- * because the bearer token or session cookie still has to be valid.
+ * Loopback origins are always trusted. Otherwise the request must be same-origin, the
+ * published pairing origin, or listed in `remote.allowedOrigins`; a missing Origin
+ * (non-browser client) passes, because the bearer token or session cookie still has to be
+ * valid.
  */
 export function isAllowedOrigin(
   origin: string | undefined,
@@ -191,6 +210,8 @@ export function isAllowedOrigin(
     const sameOrigin = `http://${host.toLowerCase()}`;
     if (normalizeOrigin(origin) === sameOrigin) return true;
   }
+  const pairing = resolvePairingOrigin(remote);
+  if (pairing !== undefined && parsed.origin === pairing.origin) return true;
   const requested = normalizeOrigin(origin);
   return remote.allowedOrigins.some((allowed) => normalizeOrigin(allowed) === requested);
 }
