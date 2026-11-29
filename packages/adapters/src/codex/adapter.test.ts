@@ -888,16 +888,18 @@ describe('dynamic tools', () => {
     await session.dispose();
   });
 
-  it('retries a retryable dynamic tool failure twice, then answers the success', async () => {
+  it('retries a transient subagent spawn twice, then answers the success', async () => {
     let attempts = 0;
-    const extraTool = vi.fn(async () => {
+    const spawnSubagent = vi.fn(async () => {
       attempts += 1;
-      return attempts <= 2
-        ? { output: 'MCP server exited with code 1', isError: true, retryable: true }
-        : { output: 'todo: 1 pending', isError: false };
+      if (attempts <= 2) throw new Error('worktree creation failed');
+      return { childId: 'sub_1', status: 'running' as const };
     });
-    const { fake, session } = await openSession(makeToolDeps({ extraTool }));
-    const ctx = makeContext('turn-1', { toolOptions: ALL_TOOL_OPTIONS });
+    const { fake, session } = await openSession(makeToolDeps({ spawnSubagent }));
+    const ctx = makeContext('turn-1', {
+      permissionMode: 'full-auto',
+      toolOptions: ALL_TOOL_OPTIONS,
+    });
     const { turn, threadFrame } = await startTurn(fake, session, ctx);
     await answerThreadAndTurn(fake, threadFrame);
 
@@ -909,31 +911,35 @@ describe('dynamic tools', () => {
           threadId: 'th_1',
           turnId: 'codex-turn-1',
           callId: 'call_12',
-          tool: 'todo',
-          arguments: { op: 'view' },
+          tool: 'subagent',
+          arguments: { action: 'spawn', type: 'explorer', task: 'map the repo' },
         },
       }),
     );
     const response = await waitForTimer(() => fake.writes.find((entry) => entry.id === 903));
 
-    expect(response.result).toEqual({
-      contentItems: [{ type: 'inputText', text: 'todo: 1 pending' }],
+    expect(response.result).toMatchObject({
+      contentItems: [{ type: 'inputText', text: expect.stringContaining('subagent sub_1') }],
       success: true,
     });
-    expect(extraTool).toHaveBeenCalledTimes(3);
+    expect(spawnSubagent).toHaveBeenCalledTimes(3);
     expect(attempts).toBe(3);
 
     await finishTurn(fake, turn);
     await session.dispose();
   });
 
-  it('answers a non-retryable tool failure after one attempt', async () => {
-    const extraTool = vi.fn(async () => ({
-      output: 'tool "todo" is refused in read-only mode',
-      isError: true,
-    }));
-    const { fake, session } = await openSession(makeToolDeps({ extraTool }));
-    const ctx = makeContext('turn-1', { toolOptions: ALL_TOOL_OPTIONS });
+  it('answers a refused subagent spawn after one attempt', async () => {
+    const spawnSubagent = vi.fn(async () => {
+      const error = new Error('subagents cannot spawn their own subagents');
+      Object.assign(error, { code: 'permission-denied' });
+      throw error;
+    });
+    const { fake, session } = await openSession(makeToolDeps({ spawnSubagent }));
+    const ctx = makeContext('turn-1', {
+      permissionMode: 'full-auto',
+      toolOptions: ALL_TOOL_OPTIONS,
+    });
     const { turn, threadFrame } = await startTurn(fake, session, ctx);
     await answerThreadAndTurn(fake, threadFrame);
 
@@ -945,18 +951,61 @@ describe('dynamic tools', () => {
           threadId: 'th_1',
           turnId: 'codex-turn-1',
           callId: 'call_13',
-          tool: 'todo',
-          arguments: { op: 'view' },
+          tool: 'subagent',
+          arguments: { action: 'spawn', type: 'explorer', task: 'map the repo' },
         },
       }),
     );
     const response = await waitFor(() => fake.writes.find((entry) => entry.id === 904));
 
     expect(response.result).toEqual({
-      errorMessage: 'tool "todo" is refused in read-only mode',
+      errorMessage: 'subagents cannot spawn their own subagents',
       success: false,
     });
-    expect(extraTool).toHaveBeenCalledTimes(1);
+    expect(spawnSubagent).toHaveBeenCalledTimes(1);
+
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('stops retrying a dynamic tool when the turn is aborted', async () => {
+    const controller = new AbortController();
+    let attempts = 0;
+    const spawnSubagent = vi.fn(async () => {
+      attempts += 1;
+      controller.abort();
+      throw new Error('worktree creation failed');
+    });
+    const { fake, session } = await openSession(makeToolDeps({ spawnSubagent }));
+    const ctx = makeContext('turn-1', {
+      permissionMode: 'full-auto',
+      toolOptions: ALL_TOOL_OPTIONS,
+      signal: controller.signal,
+    });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    await answerThreadAndTurn(fake, threadFrame);
+
+    fake.stdout.write(
+      frame({
+        id: 905,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          callId: 'call_14',
+          tool: 'subagent',
+          arguments: { action: 'spawn', type: 'explorer', task: 'map the repo' },
+        },
+      }),
+    );
+    const response = await waitFor(() => fake.writes.find((entry) => entry.id === 905));
+
+    expect(response.result).toEqual({
+      errorMessage: 'worktree creation failed',
+      success: false,
+    });
+    expect(spawnSubagent).toHaveBeenCalledTimes(1);
+    expect(attempts).toBe(1);
 
     await finishTurn(fake, turn);
     await session.dispose();
