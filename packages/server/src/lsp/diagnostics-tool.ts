@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isInside, resolveWithin } from '@tuffcode/shared';
 import {
   MAX_DIAGNOSTIC_BYTES,
   MAX_DIAGNOSTICS_PER_FILE,
@@ -59,9 +60,16 @@ export function createDiagnosticsTool(options: DiagnosticsToolOptions): Diagnost
 
   async function fileDiagnostics(cwd: string, requested: string): Promise<string> {
     const root = resolve(cwd);
-    const target = resolve(root, requested);
+    let target: string;
+    try {
+      // resolveWithin rejects an absolute or drive-relative escape, which `relative`
+      // does not across Windows drives.
+      target = resolveWithin(root, requested);
+    } catch {
+      return `diagnostics: ${requested}: path escapes the worktree`;
+    }
     const rel = relative(root, target);
-    if (rel.startsWith('..') || rel.length === 0) {
+    if (rel.length === 0) {
       return `diagnostics: ${requested}: path escapes the worktree`;
     }
     const display = rel.split('\\').join('/');
@@ -95,16 +103,19 @@ export function createDiagnosticsTool(options: DiagnosticsToolOptions): Diagnost
   }
 
   function projectSummary(cwd: string): string {
+    const root = resolve(cwd);
+    // The store is process wide; another worktree's publishes must not leak in.
     const files = options.manager
       .cached()
-      .map((entry) => {
-        let path: string;
+      .flatMap((entry) => {
+        let absolute: string;
         try {
-          path = displayPath(resolve(cwd), fileURLToPath(entry.uri));
+          absolute = fileURLToPath(entry.uri);
         } catch {
-          path = entry.uri;
+          return [];
         }
-        return { path, diagnostics: entry.diagnostics.filter(isRelevant) };
+        if (!isInside(root, absolute)) return [];
+        return [{ path: displayPath(root, absolute), diagnostics: entry.diagnostics.filter(isRelevant) }];
       })
       .filter((file) => file.diagnostics.length > 0)
       .sort(
