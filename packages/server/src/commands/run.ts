@@ -4,8 +4,9 @@ import type {
   Project,
   SubagentType,
   Thread,
+  ThreadStatus,
 } from '@tuffcode/contracts';
-import { SubagentTypeSchema, councilAutonomy } from '@tuffcode/contracts';
+import { isLiveThreadStatus, SubagentTypeSchema, councilAutonomy } from '@tuffcode/contracts';
 import type { Council } from '../council/types.js';
 import type { Repos } from '../db/repos/index.js';
 import { notFound } from '../errors.js';
@@ -84,6 +85,19 @@ function lastUserMessage(deps: CommandRunDeps, threadId: string): string {
     if (message?.role === 'user') return message.content;
   }
   return '';
+}
+
+/**
+ * A live turn owns the adapter stream, so clearing or compacting under it would let the
+ * turn settle into rows that were just deleted. The refusal names the status, so the
+ * user knows whether to wait, approve, or stop. Idle and settled statuses proceed.
+ */
+function liveTurnRefusal(
+  status: ThreadStatus,
+  action: 'clearing' | 'compacting',
+): CommandRunResult | null {
+  if (!isLiveThreadStatus(status)) return null;
+  return { kind: 'error', message: `Stop the ${status} turn before ${action}.` };
 }
 
 function helpText(
@@ -234,9 +248,8 @@ export async function runCommand(
     case 'agents':
       return { kind: 'text', text: agentsText(deps) };
     case 'clear': {
-      if (thread.status === 'running') {
-        return { kind: 'error', message: 'Stop the running turn before clearing.' };
-      }
+      const refused = liveTurnRefusal(thread.status, 'clearing');
+      if (refused !== null) return refused;
       await deps.runner?.disposeThread(thread.id);
       const result = await clearThread(deps.repos, thread.id);
       return {
@@ -248,9 +261,8 @@ export async function runCommand(
       };
     }
     case 'compact': {
-      if (thread.status === 'running') {
-        return { kind: 'error', message: 'Stop the running turn before compacting.' };
-      }
+      const refused = liveTurnRefusal(thread.status, 'compacting');
+      if (refused !== null) return refused;
       await deps.runner?.disposeThread(thread.id);
       const result = await compactThread(deps.repos, thread.id, parsed.args);
       if (result.removed === 0) {

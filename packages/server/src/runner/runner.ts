@@ -2,6 +2,7 @@ import {
   AdapterUnavailableError,
   MAX_ATTACHMENT_BASE64_CHARS,
   MAX_SEND_BASE64_CHARS,
+  isLiveThreadStatus,
   type AdapterEvent,
   type AdapterSession,
   type ApprovalChoice,
@@ -613,12 +614,17 @@ export function createRunner(deps: RunnerDeps): Runner {
   function failBeforeRun(thread: Thread, turnId: string, kind: string, error: unknown): never {
     const hint = error instanceof AdapterUnavailableError ? ` ${error.hint}` : '';
     const detail = `${errorMessage(error)}${hint}`;
-    appendEvent(thread.id, {
-      type: 'error',
-      message: `${kind}: ${detail}`,
-      retryable: false,
-    });
-    settleTurn(thread, turnId, 'error', undefined);
+    // A clear or compact settles and deletes the turn while the adapter was being built,
+    // so a missing row is the fence: the caller still gets the failure, the emptied
+    // thread gets no error event and no turn row.
+    if (repos.turns.get(turnId) !== undefined) {
+      appendEvent(thread.id, {
+        type: 'error',
+        message: `${kind}: ${detail}`,
+        retryable: false,
+      });
+      settleTurn(thread, turnId, 'error', undefined);
+    }
     if (error instanceof AdapterUnavailableError) {
       throw new RpcError('provider-unavailable', detail);
     }
@@ -848,13 +854,17 @@ export function createRunner(deps: RunnerDeps): Runner {
       };
       // The adapter creation awaited, so the slot may have been taken away in the
       // meantime. The turn row exists now, so this one settles instead of vanishing,
-      // and the session it built must not outlive a disposed thread.
+      // and the session it built must not outlive a disposed thread. A clear or compact
+      // settles and then deletes that row, so a missing row is the fence: nothing is
+      // written into the emptied thread.
       if (!ownsSlot(thread.id, turnId) || controller.signal.aborted) {
         if (sessions.get(thread.id)?.session === session) {
           sessions.delete(thread.id);
           await session.dispose().catch(() => undefined);
         }
-        settleTurn(thread, turnId, 'interrupted', undefined);
+        if (repos.turns.get(turnId) !== undefined) {
+          settleTurn(thread, turnId, 'interrupted', undefined);
+        }
         return { turnId };
       }
       active.set(thread.id, { session, turnId, controller, adapterKey });
@@ -1036,7 +1046,7 @@ export function createRunner(deps: RunnerDeps): Runner {
       dropQueue(threadId);
       const run = active.get(threadId);
       if (run === undefined) {
-        if (thread.status === 'running' || thread.status === 'needs-approval') {
+        if (isLiveThreadStatus(thread.status)) {
           throw conflict('no active run to interrupt');
         }
         return;
@@ -1096,6 +1106,17 @@ export function createRunner(deps: RunnerDeps): Runner {
       dropQueue(threadId);
       const run = active.get(threadId);
       if (run !== undefined) {
+        // Fence the run before anything awaits, and settle it before the caller deletes
+        // rows. The cancelled flag keeps the aborted stream from settling again, and the
+        // boundary written here is removed with the rest of the transcript, so a clear or
+        // compact can never be followed by a turn row, an assistant row, or a
+        // turn.finished event landing in the emptied thread.
+        const state = turnState.get(run.turnId);
+        if (state !== undefined) state.cancelled = true;
+        const thread = repos.threads.get(threadId);
+        if (run.session !== null && thread !== undefined) {
+          settleTurn(thread, run.turnId, 'interrupted', state);
+        }
         if (run.session !== null) await run.session.interrupt().catch(() => undefined);
         run.controller.abort();
         active.delete(threadId);

@@ -11,6 +11,7 @@ import type {
 import { BASE_SYSTEM_PROMPT } from '@tuffcode/prompt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { storeAttachmentBytes } from '../attachments/store.js';
+import { runCommand } from '../commands/run.js';
 import type { ProviderRecord } from '../db/repos/index.js';
 import { createEventBus, type EventBus } from '../events.js';
 import { planPrompt } from '../prompt/service.js';
@@ -43,6 +44,11 @@ interface FakeAdapterOptions {
   holdDispose?: boolean;
   /** Server tools this session can execute; defaults to every tool. */
   serverTools?: TurnToolOptions;
+  /**
+   * Leave the live stream open after dispose, so a test can deliver the boundary a real
+   * adapter may still emit once its teardown finished.
+   */
+  keepStreamOnDispose?: boolean;
 }
 
 /**
@@ -66,6 +72,7 @@ class FakeAdapter implements AdapterSession {
   private readonly interruptMode: 'boundary' | 'failure' | 'silent';
   private readonly disposeGate: { promise: Promise<void>; resolve: () => void } | null;
   private readonly disposeStarted: { promise: Promise<void>; resolve: () => void } | null;
+  private readonly keepStreamOnDispose: boolean;
   private lastTurnId = 'turn_unknown';
 
   constructor(options: FakeAdapterOptions = {}) {
@@ -80,6 +87,7 @@ class FakeAdapter implements AdapterSession {
     };
     this.disposeGate = options.holdDispose === true ? Promise.withResolvers<void>() : null;
     this.disposeStarted = options.holdDispose === true ? Promise.withResolvers<void>() : null;
+    this.keepStreamOnDispose = options.keepStreamOnDispose === true;
   }
 
   /** Resolves once dispose was entered and captured its stream. */
@@ -175,6 +183,7 @@ class FakeAdapter implements AdapterSession {
     const stream = this.streams.at(-1);
     this.disposeStarted?.resolve();
     if (this.disposeGate !== null) await this.disposeGate.promise;
+    if (this.keepStreamOnDispose) return;
     if (stream === undefined) return;
     stream.closed = true;
     FakeAdapter.wake(stream);
@@ -1319,6 +1328,55 @@ describe('thread runner', () => {
     expect(f.turnStatus(turnId)).toBe('interrupted');
     expect(f.threadStatus()).toBe('ready-to-review');
     expect(f.ctx.repos.messages.list('thr_a')[1]?.content).toBe(`half${INTERRUPTED_MARKER}`);
+  });
+
+  it('leaves a cleared thread empty when a late turn boundary arrives after the delete', async () => {
+    // The window the command guard cannot see: a live run whose thread row is not yet
+    // running. The adapter keeps its stream open past dispose, like a teardown that still
+    // emits one boundary after the session was dropped.
+    const adapter = new FakeAdapter({ interrupt: 'silent', keepStreamOnDispose: true });
+    const f = setup({ adapter });
+    const { turnId } = await f.runner.send('thr_a', 'long job');
+    f.ctx.repos.threads.update('thr_a', { status: 'idle', updatedAt: ISO });
+
+    // Exactly what /clear does: dispose the run, then delete the transcript.
+    const cleared = await runCommand(
+      { repos: f.ctx.repos, runner: f.runner },
+      { threadId: 'thr_a', input: '/clear' },
+    );
+    expect(cleared.kind).toBe('ui');
+
+    adapter.push({ type: 'turn.finished', turnId, reason: 'interrupted' });
+    adapter.end();
+    // The run's finally emits its context update once the late boundary is consumed.
+    await vi.waitFor(() => expect(contextEvents(f.events)).toHaveLength(2));
+
+    expect(f.ctx.repos.messages.list('thr_a')).toEqual([]);
+    expect(finishPayloads(f)).toEqual([]);
+    expect(f.ctx.repos.events.count('thr_a')).toBe(0);
+    expect(f.ctx.repos.turns.get(turnId)).toBeUndefined();
+  });
+
+  it('writes nothing into a cleared thread when the adapter never arrives', async () => {
+    const gate = Promise.withResolvers<void>();
+    const f = setup({ adapterGate: (call) => (call === 1 ? gate.promise : undefined) });
+    const pending = f.runner.send('thr_a', 'long job');
+    await vi.waitFor(() => expect(f.adapterCalls).toHaveLength(1));
+
+    // The turn row exists while the thread row still reads idle: the clear window.
+    const cleared = await runCommand(
+      { repos: f.ctx.repos, runner: f.runner },
+      { threadId: 'thr_a', input: '/clear' },
+    );
+    expect(cleared.kind).toBe('ui');
+
+    // A provider that fails after the clear must not settle into the emptied thread.
+    gate.reject(new Error('provider went away'));
+    await expect(pending).rejects.toThrow('adapter creation failed');
+
+    expect(f.ctx.repos.events.count('thr_a')).toBe(0);
+    expect(f.ctx.repos.messages.list('thr_a')).toEqual([]);
+    expect(f.ctx.repos.turns.listActive()).toEqual([]);
   });
 
   it('lets an immediate send start a fresh turn after an interrupt', async () => {

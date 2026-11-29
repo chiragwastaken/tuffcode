@@ -36,6 +36,32 @@ export const ThreadStatusSchema = z.enum([
 ]);
 export type ThreadStatus = z.infer<typeof ThreadStatusSchema>;
 
+/**
+ * Statuses where no turn is in flight, so a command may rewrite or delete the
+ * transcript. A status that is not listed here counts as live.
+ */
+const SETTLED_THREAD_STATUSES: readonly ThreadStatus[] = [
+  'idle',
+  'ready-to-review',
+  'failed',
+  'merged',
+  'closed',
+];
+
+/**
+ * Statuses a thread reports while a turn still owns its adapter stream. Derived from
+ * the schema, so a status added later refuses a destructive command until it is
+ * classified as settled above.
+ */
+export const LIVE_THREAD_STATUSES: readonly ThreadStatus[] = ThreadStatusSchema.options.filter(
+  (status) => !SETTLED_THREAD_STATUSES.includes(status),
+);
+
+/** Whether a live turn owns the thread, whatever phase of the turn it is in. */
+export function isLiveThreadStatus(status: ThreadStatus): boolean {
+  return LIVE_THREAD_STATUSES.includes(status);
+}
+
 export const ProviderKindSchema = z.enum([
   'claude',
   'codex',
