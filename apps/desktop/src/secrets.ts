@@ -180,7 +180,7 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
     return parsed;
   };
 
-  const writeAsync = async (secrets: Secrets): Promise<void> => {
+  const writeSecrets = async (secrets: Secrets): Promise<void> => {
     ensureAvailable();
 
     const encrypted = await backend.encryptStringAsync(JSON.stringify(secrets));
@@ -195,6 +195,18 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
       throw error;
     }
   };
+
+  // Two overlapping set/delete calls would otherwise both read the same file and the
+  // later rename would drop the other key. Every async mutation runs through this queue.
+  let writeQueue: Promise<void> = Promise.resolve();
+  function enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const run = writeQueue.then(work, work);
+    writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
 
   return {
     status,
@@ -214,18 +226,20 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
       write(secrets);
     },
     readAsync,
-    writeAsync,
+    writeAsync: (secrets) => enqueue(() => writeSecrets(secrets)),
     getAsync: async (key) => (await readAsync())[key],
-    setAsync: async (key, value) => {
-      const secrets = await readAsync();
-      secrets[key] = value;
-      await writeAsync(secrets);
-    },
-    deleteAsync: async (key) => {
-      const secrets = await readAsync();
-      if (!(key in secrets)) return;
-      delete secrets[key];
-      await writeAsync(secrets);
-    },
+    setAsync: (key, value) =>
+      enqueue(async () => {
+        const secrets = await readAsync();
+        secrets[key] = value;
+        await writeSecrets(secrets);
+      }),
+    deleteAsync: (key) =>
+      enqueue(async () => {
+        const secrets = await readAsync();
+        if (!(key in secrets)) return;
+        delete secrets[key];
+        await writeSecrets(secrets);
+      }),
   };
 }

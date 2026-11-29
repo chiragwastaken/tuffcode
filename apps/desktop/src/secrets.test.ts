@@ -170,6 +170,29 @@ describe('createSecretStore', () => {
     expect(safeStorageMock.decryptStringAsync).toHaveBeenCalledTimes(1);
   });
 
+  it('serializes overlapping async sets so both keys persist', async () => {
+    const filePath = temporaryStorePath();
+    const store = createSecretStore({ filePath });
+    const gate = Promise.withResolvers<void>();
+    let writes = 0;
+    safeStorageMock.encryptStringAsync.mockImplementation(async (value: string) => {
+      writes += 1;
+      if (writes === 1) await gate.promise;
+      return safeStorageMock.encryptString(value);
+    });
+
+    const first = store.setAsync('openai', 'sk-a');
+    const second = store.setAsync('anthropic', 'sk-b');
+    await Promise.resolve();
+    gate.resolve();
+    await Promise.all([first, second]);
+
+    await expect(store.readAsync()).resolves.toEqual({
+      openai: 'sk-a',
+      anthropic: 'sk-b',
+    });
+  });
+
   it('refuses an async write on basic_text without encrypting', async () => {
     const filePath = temporaryStorePath();
     const store = createSecretStore({ filePath, backend: backendWith('basic_text') });
