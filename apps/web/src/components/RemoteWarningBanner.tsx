@@ -21,6 +21,8 @@ export interface RemoteWarning {
   readonly id: number;
   readonly code: string;
   readonly message: string;
+  /** The server process that emitted it; a new process failing is a new failure. */
+  readonly instance?: string;
 }
 
 export interface RemoteWarningState {
@@ -52,21 +54,30 @@ export function reduceRemoteWarning(
   if (action.type === 'dismiss') {
     return state.warning === null || state.dismissed ? state : { ...state, dismissed: true };
   }
-  const { code, message, replayed } = action.payload;
+  const { code, message, replayed, instance } = action.payload;
   if (code === undefined || REMOTE_WARNING_CODES[code] !== true) return state;
   // A reconnect replays the ring, so the identical frame arrives again; that must not
   // re-arm a banner the user dismissed. A live frame is never suppressed: it means the
-  // failure is happening now, even when the text is identical to the dismissed one.
+  // failure is happening now. A frame from a different server process is also never
+  // suppressed, because a new process failing is a new failure even with identical text.
+  // A frame without an instance (an older server) keeps the pre-instance rule.
+  const sameInstance = instance === undefined || state.warning?.instance === instance;
   if (
     replayed === true &&
     state.warning !== null &&
     state.warning.code === code &&
-    state.warning.message === message
+    state.warning.message === message &&
+    sameInstance
   ) {
     return state;
   }
   return {
-    warning: { id: (state.warning?.id ?? 0) + 1, code, message },
+    warning: {
+      id: (state.warning?.id ?? 0) + 1,
+      code,
+      message,
+      ...(instance === undefined ? {} : { instance }),
+    },
     dismissed: false,
   };
 }

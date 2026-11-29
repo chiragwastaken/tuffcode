@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -236,6 +237,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   // made the provider Vision toggle unreachable for those rows. Null them once per boot.
   repos.providers.repairDefaultCapabilities();
   const bus = createEventBus();
+  /** One id per server process: a new process failing is a new failure to the renderer. */
+  const warningInstance = randomUUID();
+
+  function emitWarning(payload: { message: string; code?: string }): void {
+    bus.emit({
+      kind: 'event',
+      type: 'server.warning',
+      payload: { ...payload, instance: warningInstance },
+    });
+  }
   const token = ensureToken();
   const startedAt = Date.now();
   const storedRemote = repos.settings.get().remote ?? DEFAULT_REMOTE_SETTINGS;
@@ -482,13 +493,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       await attached.close();
       server.closeAllConnections();
       const detail = error instanceof Error ? error.message : String(error);
-      bus.emit({
-        kind: 'event',
-        type: 'server.warning',
-        payload: {
-          message: `Remote access could not listen on ${remote.bindHost}:${remote.port} (${errorCode(error)}). ${detail}. The desktop stays on loopback.`,
-          code: 'remote-bind-failed',
-        },
+      emitWarning({
+        message: `Remote access could not listen on ${remote.bindHost}:${remote.port} (${errorCode(error)}). ${detail}. The desktop stays on loopback.`,
+        code: 'remote-bind-failed',
       });
       return;
     }
@@ -501,13 +508,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const boundPort = remotePort ?? remote.port;
     const publicHost = publicHostname(remote.publicUrl);
     if (process.platform === 'linux' && publicHost !== undefined && !publicHostIsLocal(publicHost)) {
-      bus.emit({
-        kind: 'event',
-        type: 'server.warning',
-        payload: {
-          code: 'remote-firewall-hint',
-          message: `Remote access is listening on ${remote.bindHost}:${boundPort}, but ${publicHost} is not an address of this machine. If a phone cannot connect, ${firewallAllowHint(boundPort)}.`,
-        },
+      emitWarning({
+        code: 'remote-firewall-hint',
+        message: `Remote access is listening on ${remote.bindHost}:${boundPort}, but ${publicHost} is not an address of this machine. If a phone cannot connect, ${firewallAllowHint(boundPort)}.`,
       });
     }
   };
@@ -546,13 +549,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (JSON.stringify(next) === JSON.stringify(remote)) return;
     void reconfigureRemote(next).catch((error: unknown) => {
       const detail = error instanceof Error ? error.message : String(error);
-      bus.emit({
-        kind: 'event',
-        type: 'server.warning',
-        payload: {
-          message: `Remote access could not be reconfigured for ${next.bindHost}:${next.port} (${errorCode(error)}). ${detail}`,
-          code: 'remote-reconfigure-failed',
-        },
+      emitWarning({
+        message: `Remote access could not be reconfigured for ${next.bindHost}:${next.port} (${errorCode(error)}). ${detail}`,
+        code: 'remote-reconfigure-failed',
       });
     });
   });
