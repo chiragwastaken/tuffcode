@@ -1,6 +1,12 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import {
   BOOTSTRAP_CHANNEL,
+  BROWSER_VIEW_BOUNDS_CHANNEL,
+  BROWSER_VIEW_DENIED_CHANNEL,
+  BROWSER_VIEW_DEVTOOLS_CHANNEL,
+  BROWSER_VIEW_NAVIGATE_CHANNEL,
+  BROWSER_VIEW_OBSCURED_CHANNEL,
+  BROWSER_VIEW_STATE_CHANNEL,
   CHECK_UPDATES_CHANNEL,
   KEEP_AWAKE_CHANNEL,
   MENU_ACTION_CHANNEL,
@@ -14,6 +20,7 @@ import {
   type NotifyTestResult,
   type PickFileRequest,
   type BootstrapInfo,
+  type BrowserViewState,
   type TuffcodeBridge,
   type UpdateCheckOutcome,
 } from './bridge';
@@ -46,6 +53,24 @@ const bridge: TuffcodeBridge = {
   setTheme: (kind: 'dark' | 'light'): void => {
     // The renderer owns `dataset.theme`; the main process only needs the base scheme.
     ipcRenderer.send(SET_THEME_CHANNEL, kind);
+  },
+  browserView: {
+    navigate: (url: string): void => ipcRenderer.send(BROWSER_VIEW_NAVIGATE_CHANNEL, url),
+    setBounds: (bounds): void => ipcRenderer.send(BROWSER_VIEW_BOUNDS_CHANNEL, bounds),
+    setObscured: (obscured: boolean): void =>
+      ipcRenderer.send(BROWSER_VIEW_OBSCURED_CHANNEL, obscured === true),
+    openDevTools: (): void => ipcRenderer.send(BROWSER_VIEW_DEVTOOLS_CHANNEL),
+    getState: (): Promise<BrowserViewState | null> =>
+      ipcRenderer.invoke(BROWSER_VIEW_STATE_CHANNEL),
+    onDenied: (callback: (denial: string) => void): (() => void) => {
+      const listener = (_event: IpcRendererEvent, denial: unknown): void => {
+        if (typeof denial === 'string') callback(denial);
+      };
+      ipcRenderer.on(BROWSER_VIEW_DENIED_CHANNEL, listener);
+      return () => {
+        ipcRenderer.removeListener(BROWSER_VIEW_DENIED_CHANNEL, listener);
+      };
+    },
   },
 };
 
