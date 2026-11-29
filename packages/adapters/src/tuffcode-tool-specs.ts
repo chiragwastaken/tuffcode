@@ -253,6 +253,27 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
     });
   }
 
+  if (options.webSearch && runner !== undefined && wanted('web_search')) {
+    specs.push({
+      name: 'web_search',
+      description:
+        'Search the web and return numbered hits with title, URL and one-line snippet, then use web_fetch to read a page.',
+      schema: {
+        query: z.string(),
+        limit: z.number().int().min(1).max(10).optional(),
+        freshness: z.enum(['day', 'week', 'month', 'year']).optional(),
+        site: z.string().optional(),
+      },
+      run: async (args) => {
+        try {
+          return text(await runner('web_search', defined(args), scope));
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    });
+  }
+
   return specs;
 }
 

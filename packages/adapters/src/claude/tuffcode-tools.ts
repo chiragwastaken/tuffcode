@@ -25,6 +25,7 @@ const PROFILE_TOOL_NAMES = new Set<string>([
   'todo',
   'skill',
   'web_fetch',
+  'web_search',
 ]);
 
 /** The built-in Claude tools whose harness counterpart the profile governs. */
@@ -70,6 +71,7 @@ export function classifyTuffcodeTool(
     name === 'todo' ||
     name === 'skill' ||
     name === 'web_fetch' ||
+    name === 'web_search' ||
     name === 'memory' ||
     name === 'config' ||
     name === 'mcp'

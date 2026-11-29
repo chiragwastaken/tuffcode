@@ -79,6 +79,8 @@ export const CapabilitiesSchema = z.object({
   todo: z.boolean(),
   worktrees: z.boolean(),
   webFetch: z.boolean(),
+  /** The web_search tool; it is still absent when no provider and key are configured. */
+  webSearch: z.boolean(),
   browser: z.boolean(),
 });
 export type Capabilities = z.infer<typeof CapabilitiesSchema>;
@@ -90,6 +92,7 @@ export const DEFAULT_CAPABILITIES: Capabilities = {
   todo: true,
   worktrees: true,
   webFetch: true,
+  webSearch: true,
   browser: true,
 };
 

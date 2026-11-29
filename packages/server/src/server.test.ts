@@ -301,7 +301,11 @@ describe('server bootstrap', () => {
     expect(running.providers.list()).toEqual([]);
 
     const pending = running.secrets.get('provider:prv_a');
-    const request = port.sent[0] as Record<string, unknown>;
+    // Boot also reads the search key, so the provider request is not necessarily first.
+    const request = port.sent
+      .map((entry) => entry as Record<string, unknown>)
+      .find((entry) => entry['key'] === 'provider:prv_a');
+    if (request === undefined) throw new Error('the provider key was never requested');
     expect(request).toMatchObject({ type: 'secret.get', key: 'provider:prv_a' });
     port.reply({ id: request['id'], type: 'secret.result', ok: true, value: 'sk-from-main' });
     await expect(pending).resolves.toBe('sk-from-main');

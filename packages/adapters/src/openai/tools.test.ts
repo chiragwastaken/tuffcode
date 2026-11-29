@@ -6,6 +6,7 @@ import { promisify } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { AdapterDeps, AdapterLogger, ExtraToolRunner, TurnContext } from '@tuffcode/contracts';
 import {
+  approvalInputFor,
   classifyExtraTool,
   classifyTool,
   createToolSessionState,
@@ -1106,7 +1107,24 @@ describe('classifyExtraTool', () => {
       'approve',
       'allow',
     ]);
+    expect(decisions('web_search', { query: 'tuffcode' })).toEqual([
+      'deny',
+      'approve',
+      'approve',
+      'allow',
+    ]);
     expect(classifyExtraTool('config', { action: 'settings.set' }, 'full-auto')).toBe('approve');
+  });
+
+  it('names the provider and the exact query on a search approval', () => {
+    expect(
+      approvalInputFor('web_search', { query: 'brave api quota' }, { webSearchProvider: 'brave' }),
+    ).toEqual({ provider: 'brave', query: 'brave api quota' });
+    expect(approvalInputFor('web_search', { query: 'q' }, {})).toEqual({ query: 'q' });
+    expect(approvalInputFor('bash', { command: 'ls' }, { webSearchProvider: 'brave' })).toEqual({
+      command: 'ls',
+    });
+    expect(approvalInputFor('web_search', null, { webSearchProvider: 'brave' })).toBeNull();
   });
 
   it('asks before a config change in accept-edits mode', () => {

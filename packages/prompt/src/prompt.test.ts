@@ -228,8 +228,8 @@ describe('tool schemas', () => {
 });
 
 describe('extra tool schemas', () => {
-  it('declares mcp, memory, config, todo, skill, web_fetch and diagnostics in order', () => {
-    expect(EXTRA_TOOL_SCHEMAS).toHaveLength(7);
+  it('declares mcp, memory, config, todo, skill, web_fetch, diagnostics and web_search in order', () => {
+    expect(EXTRA_TOOL_SCHEMAS).toHaveLength(8);
     expect(EXTRA_TOOL_SCHEMAS.map((tool) => tool.name)).toEqual([...EXTRA_TOOL_NAMES]);
     expect(EXTRA_TOOL_NAMES).toEqual([
       'mcp',
@@ -239,6 +239,7 @@ describe('extra tool schemas', () => {
       'skill',
       'web_fetch',
       'diagnostics',
+      'web_search',
     ]);
     expect(EXTRA_TOOL_SCHEMAS[0]).toBe(MCP_TOOL);
     expect(EXTRA_TOOL_SCHEMAS[1]).toBe(MEMORY_TOOL);
@@ -252,8 +253,8 @@ describe('extra tool schemas', () => {
     const serialized = JSON.stringify(EXTRA_TOOL_SCHEMAS);
     const tokens = estimateTokens(serialized);
     console.log(`extra tool schemas: ${tokens} tokens (${serialized.length} chars)`);
-    // Seven schemas since the diagnostics tool joined; the turn sends only the ones
-    // its capabilities enable.
+    // Eight schemas since the diagnostics and web_search tools joined; the turn sends
+    // only the ones its capabilities enable.
     expect(tokens).toBeLessThan(1700);
   });
 
@@ -266,7 +267,9 @@ describe('extra tool schemas', () => {
       const required =
         tool.name === 'diagnostics'
           ? null
-          : ({ todo: 'op', skill: 'name', web_fetch: 'url' }[tool.name as string] ?? 'action');
+          : ({ todo: 'op', skill: 'name', web_fetch: 'url', web_search: 'query' }[
+              tool.name as string
+            ] ?? 'action');
       if (required !== null) expect(tool.parameters.required).toContain(required);
       for (const key of tool.parameters.required) {
         expect(tool.parameters.properties).toHaveProperty(key);
@@ -362,9 +365,7 @@ describe('council prompts', () => {
   });
 
   it('gives the planner one method and one JSON contract', () => {
-    expect(COUNCIL_PLANNER_PROMPT).toContain(
-      'ROLE: Turn one goal into the smallest set of tasks',
-    );
+    expect(COUNCIL_PLANNER_PROMPT).toContain('ROLE: Turn one goal into the smallest set of tasks');
     expect(COUNCIL_PLANNER_PROMPT).toContain('Confirm every path exists.');
     expect(COUNCIL_PLANNER_PROMPT).toContain('No two tasks own the same file.');
     expect(COUNCIL_PLANNER_PROMPT).toContain('"check":"<command>"');

@@ -442,7 +442,13 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   'threads.search': {
     params: { query: 'login', limit: 10 },
     result: [
-      { threadId: 't1', projectId: 'p1', title: 'Contracts', snippet: 'fix login', matchedIn: 'message' },
+      {
+        threadId: 't1',
+        projectId: 'p1',
+        title: 'Contracts',
+        snippet: 'fix login',
+        matchedIn: 'message',
+      },
     ],
   },
   'todos.get': {
@@ -852,7 +858,10 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   'plugins.upload': { params: { path: 'C:/Downloads/deploy.skill' }, result: installedPlugin },
   'plugins.setEnabled': { params: { id: 'plg-1', enabled: false }, result: installedPlugin },
   'plugins.remove': { params: { id: 'plg-1' }, result: {} },
-  'connectors.search': { params: { query: 'weather' }, result: { entries: [connectorEntry], error: null } },
+  'connectors.search': {
+    params: { query: 'weather' },
+    result: { entries: [connectorEntry], error: null },
+  },
   'connectors.install': {
     params: { entry: connectorEntry },
     result: { ...mcpServer, transport: 'http', command: '', url: 'https://mcp.example.com/mcp' },
@@ -1132,7 +1141,8 @@ describe('rpc methods', () => {
       methods['mcp.upsert'].params.safeParse({ id: 'mcp-1', label: 'fs', command: 'npx' }).success,
     ).toBe(true);
     expect(
-      methods['mcp.test'].result.safeParse({ ok: false, detail: 'spawn failed', tools: [] }).success,
+      methods['mcp.test'].result.safeParse({ ok: false, detail: 'spawn failed', tools: [] })
+        .success,
     ).toBe(true);
     expect(methods['subagents.listAll'].result.safeParse([]).success).toBe(true);
     expect(
@@ -1256,11 +1266,7 @@ describe('rpc methods', () => {
       ],
       ['comments.resolve', 'params', { id: 'rc1' }],
       ['checkpoints.revert', 'params', { threadId: 't1', checkpointId: 'c1' }],
-      [
-        'checkpoints.revert',
-        'params',
-        { threadId: 't1', checkpointId: 'c1', confirm: false },
-      ],
+      ['checkpoints.revert', 'params', { threadId: 't1', checkpointId: 'c1', confirm: false }],
       ['comments.list', 'result', [{ ...reviewComment, line: -1 }]],
       ['providers.test', 'result', { ok: true, detail: 'x', signedIn: 'yes' }],
       ['providers.test', 'result', { ok: true, detail: 'x', models: 'claude-opus-4-5' }],
@@ -1328,11 +1334,7 @@ describe('rpc methods', () => {
       ],
       ['prompt.preview', 'result', { sections: [], total: 1.5 }],
       ['prompt.preview', 'result', { sections: [], total: 0, injectedIds: [''] }],
-      [
-        'prompt.preview',
-        'result',
-        { sections: [], total: 0, injectionReasons: { b1: 2 } },
-      ],
+      ['prompt.preview', 'result', { sections: [], total: 0, injectionReasons: { b1: 2 } }],
       ['subagents.spawn', 'params', { threadId: 't1', spec: { type: 'janitor', task: 'x' } }],
       ['subagents.spawn', 'params', { threadId: 't1', spec: { type: 'worker', task: '' } }],
       [
@@ -1737,6 +1739,7 @@ describe('settings', () => {
         todo: true,
         worktrees: true,
         webFetch: true,
+        webSearch: true,
         browser: true,
       },
       notifications: {
@@ -1872,9 +1875,7 @@ describe('settings', () => {
     ).toHaveLength(16000);
     expect(SettingsSchema.parse({ subagentConcurrency: 1 }).subagentConcurrency).toBe(1);
     expect(SettingsSchema.parse({ subagentConcurrency: 8 }).subagentConcurrency).toBe(8);
-    expect(SettingsSchema.safeParse({ customInstructions: 'x'.repeat(16001) }).success).toBe(
-      false,
-    );
+    expect(SettingsSchema.safeParse({ customInstructions: 'x'.repeat(16001) }).success).toBe(false);
     expect(SettingsSchema.safeParse({ customInstructions: 12 }).success).toBe(false);
     expect(SettingsSchema.safeParse({ subagentConcurrency: 0 }).success).toBe(false);
     expect(SettingsSchema.safeParse({ subagentConcurrency: 9 }).success).toBe(false);
@@ -1990,7 +1991,12 @@ describe('entity schemas', () => {
   });
 
   it('accepts an http MCP server only with a url', () => {
-    const http = { ...mcpServer, transport: 'http', command: '', url: 'https://mcp.example.com/mcp' };
+    const http = {
+      ...mcpServer,
+      transport: 'http',
+      command: '',
+      url: 'https://mcp.example.com/mcp',
+    };
     expect(McpServerSchema.parse(http)).toEqual(http);
     expect(McpServerSchema.safeParse({ ...http, url: null }).success).toBe(false);
     expect(McpServerSchema.safeParse({ ...http, transport: 'ws' }).success).toBe(false);

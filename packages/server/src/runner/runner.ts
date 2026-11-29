@@ -43,6 +43,8 @@ export interface RunnerDeps {
   createAdapter: (provider: ProviderRecord, secret: string | null) => Promise<AdapterSession>;
   secrets: Secrets;
   settings: () => Settings;
+  /** The configured search provider, if any; absent keeps web_search out of every turn. */
+  search?: { available(): boolean; provider(): string | null };
 }
 
 export interface ActiveRunInfo {
@@ -689,7 +691,14 @@ export function createRunner(deps: RunnerDeps): Runner {
       const now = new Date(createdAt);
       const settings = deps.settings();
       const limits = threadLimits(repos, thread, settings);
-      const policy = turnToolPolicyFor(repos, thread, settings);
+      const policy = turnToolPolicyFor(
+        repos,
+        thread,
+        settings,
+        deps.search === undefined
+          ? undefined
+          : { available: deps.search.available(), provider: deps.search.provider() },
+      );
       // Brain selection is independent of the adapter, and the turn row records it, so
       // it runs before the session is built. The assembled prompt waits for the session
       // because only the adapter knows which server tools it can actually run.

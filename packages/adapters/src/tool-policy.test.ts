@@ -21,10 +21,7 @@ describe('allowedToolSchemas', () => {
   });
 
   it('filters the core tools by the allowlist', () => {
-    expect(allowedToolSchemas(['read', 'grep']).map((tool) => tool.name)).toEqual([
-      'read',
-      'grep',
-    ]);
+    expect(allowedToolSchemas(['read', 'grep']).map((tool) => tool.name)).toEqual(['read', 'grep']);
   });
 
   it('adds the subagent tool outside the allowlist', () => {
@@ -44,6 +41,15 @@ describe('allowedToolSchemas', () => {
     ]);
   });
 
+  it('offers web_search only when the turn enabled it', () => {
+    expect(
+      allowedToolSchemas(['read'], { extra: true, webSearch: false }).map((tool) => tool.name),
+    ).not.toContain('web_search');
+    expect(
+      allowedToolSchemas(['read'], { extra: true, webSearch: true }).map((tool) => tool.name),
+    ).toContain('web_search');
+  });
+
   it('keeps the subagent and extra tools outside a narrowed allowlist', () => {
     expect(
       allowedToolSchemas(['read'], { subagent: true, extra: true }).map((tool) => tool.name),
@@ -59,6 +65,7 @@ describe('tool profile', () => {
     todo: true,
     skill: true,
     webFetch: true,
+    webSearch: true,
     mcp: true,
   };
 
@@ -76,6 +83,7 @@ describe('tool profile', () => {
       'memory',
       'todo',
       'web_fetch',
+      'web_search',
     ]);
     expect(tools.map((tool) => tool.name)).not.toContain('config');
     expect(tools.map((tool) => tool.name)).not.toContain('skill');
@@ -218,8 +226,11 @@ describe('isParallelSafeTool', () => {
     // mcp list looks like a read but spawns the configured binaries.
     expect(isParallelSafeTool('mcp', { action: 'list' })).toBe(false);
     expect(isParallelSafeTool('subagent', { action: 'status' })).toBe(false);
-    expect(isParallelSafeTool('config', { action: 'settings.set', key: 'a', value: 1 })).toBe(false);
+    expect(isParallelSafeTool('config', { action: 'settings.set', key: 'a', value: 1 })).toBe(
+      false,
+    );
     expect(isParallelSafeTool('web_fetch', { url: 'https://example.com' })).toBe(false);
+    expect(isParallelSafeTool('web_search', { query: 'tuffcode' })).toBe(false);
     expect(isParallelSafeTool('skill', { name: 'debug' })).toBe(false);
   });
 

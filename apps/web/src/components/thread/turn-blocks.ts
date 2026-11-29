@@ -169,6 +169,8 @@ const VERBS: Record<string, string> = {
   fetch: 'Fetched',
   web_fetch: 'Fetched',
   webfetch: 'Fetched',
+  web_search: 'Searched the web',
+  websearch: 'Searched the web',
 };
 
 /** The leading word of a tool row: "Read", "Ran", "Searched". */
@@ -180,7 +182,15 @@ export function toolVerb(name: string): string {
 }
 
 const COMMAND_KEYS = ['command', 'cmd', 'script', 'shell'] as const;
-const PATH_KEYS = ['path', 'file_path', 'filePath', 'filename', 'file', 'dir', 'directory'] as const;
+const PATH_KEYS = [
+  'path',
+  'file_path',
+  'filePath',
+  'filename',
+  'file',
+  'dir',
+  'directory',
+] as const;
 const PATTERN_KEYS = ['pattern', 'query', 'regex'] as const;
 
 function firstLine(value: string): string {
@@ -188,10 +198,7 @@ function firstLine(value: string): string {
   return line.trim();
 }
 
-function firstString(
-  record: Record<string, unknown>,
-  keys: readonly string[],
-): string | null {
+function firstString(record: Record<string, unknown>, keys: readonly string[]): string | null {
   for (const key of keys) {
     const value = record[key];
     if (typeof value === 'string' && value.trim().length > 0) return value;

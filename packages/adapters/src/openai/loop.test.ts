@@ -403,7 +403,12 @@ describe('runTurn', () => {
     expect(maxInFlight).toBe(1);
     expect(order).toEqual(['first', 'approval', 'settings.set']);
     const types = events
-      .filter((event) => event.type === 'tool.started' || event.type === 'tool.finished' || event.type === 'approval.requested')
+      .filter(
+        (event) =>
+          event.type === 'tool.started' ||
+          event.type === 'tool.finished' ||
+          event.type === 'approval.requested',
+      )
       .map((event) => event.type);
     expect(types).toEqual([
       'tool.started',
@@ -598,6 +603,73 @@ describe('runTurn', () => {
       output: 'Providers:' + LF + '  prv_a: Local [openai-compatible] models: m1 (default)',
       isError: false,
     });
+  });
+
+  it('names the search provider and the exact query on the approval card', async () => {
+    const calls: { name: string; args: Record<string, unknown>; cwd: string }[] = [];
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async (name, args, ctx) => {
+        calls.push({ name, args, cwd: ctx.cwd });
+        return 'No results.';
+      },
+    };
+    const client = new FakeClient([
+      streamOf([
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_search',
+                    function: {
+                      name: 'web_search',
+                      arguments: '{"query":"brave quota 429"}',
+                    },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        },
+      ]),
+      streamOf([{ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }]),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'ask',
+          toolOptions: {
+            subagent: false,
+            extra: true,
+            todo: false,
+            skill: false,
+            webFetch: false,
+            webSearch: true,
+            webSearchProvider: 'brave',
+            mcp: false,
+          },
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(events.find((event) => event.type === 'approval.requested')).toMatchObject({
+      type: 'approval.requested',
+      toolCallId: 'call_search',
+      name: 'web_search',
+      input: { provider: 'brave', query: 'brave quota 429' },
+    });
+    // The provider is display metadata: the runner still receives the model's arguments.
+    expect(calls).toEqual([{ name: 'web_search', args: { query: 'brave quota 429' }, cwd: root }]);
   });
 
   it('runs a long productive turn without a call cap', async () => {
@@ -862,6 +934,7 @@ describe('tool profile', () => {
             todo: true,
             skill: true,
             webFetch: true,
+            webSearch: true,
             mcp: true,
           },
           toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
@@ -1255,9 +1328,12 @@ describe('createOpenAIChatAdapter', () => {
     const bodies: unknown[] = [];
     const fetchFn = async (_input: string, init: RequestInit): Promise<Response> => {
       bodies.push(JSON.parse(String(init.body)));
-      return new Response(streamOf([{ choices: [{ delta: { content: 'seen' }, finish_reason: 'stop' }] }]), {
-        status: 200,
-      });
+      return new Response(
+        streamOf([{ choices: [{ delta: { content: 'seen' }, finish_reason: 'stop' }] }]),
+        {
+          status: 200,
+        },
+      );
     };
     const adapter = await createOpenAIChatAdapter(
       {
@@ -1276,9 +1352,7 @@ describe('createOpenAIChatAdapter', () => {
         'what is in this image?',
         context({
           vision: true,
-          attachments: [
-            { kind: 'image', name: 'shot.png', mimeType: 'image/png', data: TINY_PNG },
-          ],
+          attachments: [{ kind: 'image', name: 'shot.png', mimeType: 'image/png', data: TINY_PNG }],
         }),
       ),
     );
@@ -1298,9 +1372,12 @@ describe('createOpenAIChatAdapter', () => {
     const bodies: unknown[] = [];
     const fetchFn = async (_input: string, init: RequestInit): Promise<Response> => {
       bodies.push(JSON.parse(String(init.body)));
-      return new Response(streamOf([{ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }]), {
-        status: 200,
-      });
+      return new Response(
+        streamOf([{ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }]),
+        {
+          status: 200,
+        },
+      );
     };
     const adapter = await createOpenAIChatAdapter(
       {

@@ -46,6 +46,7 @@ function options(overrides: Partial<TurnToolOptions> = {}): TurnToolOptions {
     todo: false,
     skill: false,
     webFetch: false,
+    webSearch: false,
     mcp: true,
     ...overrides,
   };
