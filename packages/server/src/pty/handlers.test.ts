@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createWarningLog } from '../diagnostics.js';
 import { RpcError } from '../errors.js';
-import { createEventBus } from '../events.js';
 import { dispatch, type RpcHandlers } from '../rpc.js';
 import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
 import { createTerminalHandlers, TERMINAL_METHODS } from './handlers.js';
@@ -17,7 +17,7 @@ describe('terminal handlers', () => {
       repos: ctx.repos,
       onData: () => undefined,
       logger: silentLogger(),
-      bus: createEventBus(),
+      warnings: createWarningLog(),
     });
     handlers = createTerminalHandlers(service);
   });

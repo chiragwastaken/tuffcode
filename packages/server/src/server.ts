@@ -344,7 +344,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       bus.emit({ kind: 'event', type: 'server.warning', payload: { message, code: 'pty' } });
     },
     logger,
-    bus,
+    warnings,
   });
 
   const sockets = createRemoteSockets();
