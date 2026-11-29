@@ -171,4 +171,78 @@ describe('buildRepoMap', () => {
     const second = await buildRepoMap({ cwd: root, query: 'one two' });
     expect(second.text).toBe(first.text);
   });
+
+  it('does not treat a comment marker inside a string as a comment', async () => {
+    const root = repo({
+      'src/glob.ts': [
+        "export const GLOB_HELP = 'Restrict files by glob, such as **/*.ts.';",
+        'export function afterGlob() {}',
+        'export class Later {',
+        '  run(): void {}',
+        '}',
+      ].join('\n'),
+      'src/url.ts': [
+        'export class Service {',
+        '  enabled = true;',
+        '  run(): void {',
+        '    if (this.enabled) { console.log("http://example.com"); }',
+        '  }',
+        '  later(): void {}',
+        '}',
+      ].join('\n'),
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('const GLOB_HELP');
+    expect(map.text).toContain('function afterGlob');
+    expect(map.text).toContain('class Later');
+    expect(map.text).toContain('later(');
+    expect(map.skipped).toBe(0);
+  });
+
+  it('skips a file whose block comment never closes', async () => {
+    const root = repo({
+      'src/open.ts': 'export function fine() {}\n/* never closed\n',
+      'src/ok.ts': 'export function ok() {}\n',
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('function ok');
+    expect(map.text).not.toContain('open.ts');
+    expect(map.skipped).toBe(1);
+  });
+
+  it('does not read a type-only import as a type alias', async () => {
+    const root = repo({
+      'src/imports.ts': [
+        'import {',
+        '  type ToolName,',
+        "} from './tools';",
+        'export type Real = string;',
+      ].join('\n'),
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('type Real');
+    expect(map.text).not.toContain('type ToolName');
+  });
+
+  it('prints one header per file even when ranking interleaves definitions', async () => {
+    const root = repo({
+      'src/mixed.ts': [
+        'export function target() {}',
+        'export function tail() {}',
+      ].join('\n'),
+      'src/other.ts': 'export function middle() {}\n',
+    });
+
+    const map = await buildRepoMap({ cwd: root, query: 'middle tail' });
+
+    const headers = map.text.split('\n').filter((line) => line.endsWith(':'));
+    expect(new Set(headers).size).toBe(headers.length);
+    expect(map.text.match(/^src\/mixed\.ts:$/gm)).toHaveLength(1);
+  });
 });

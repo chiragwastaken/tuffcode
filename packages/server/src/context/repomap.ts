@@ -84,14 +84,115 @@ function loadGrammar(extension: string): Grammar | null {
   return grammar;
 }
 
-/** Strips quoted strings so braces and keywords inside them are not counted. */
-function stripQuoted(line: string): string {
-  return line.replace(/'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g, '""');
+interface SourceLine {
+  /** The line with strings blanked and comments removed, for matching and brace counting. */
+  readonly code: string;
+  /** The line with strings intact and comments removed, for the printed signature. */
+  readonly raw: string;
 }
 
-function braceDelta(line: string): number {
+/**
+ * Splits source into lines with comments removed and string contents blanked. The state
+ * machine keeps a `/*` or `//` inside a string from starting a comment; an unterminated
+ * block comment or string throws so the file is skipped rather than silently truncated.
+ */
+function stripComments(text: string): SourceLine[] {
+  const lines: SourceLine[] = [];
+  let code = '';
+  let raw = '';
+  let state: 'code' | 'single' | 'double' | 'template' | 'line' | 'block' = 'code';
+
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index] ?? '';
+    const next = text[index + 1];
+
+    if (state === 'code') {
+      if (character === '/' && next === '/') {
+        state = 'line';
+        index += 1;
+        continue;
+      }
+      if (character === '/' && next === '*') {
+        state = 'block';
+        index += 1;
+        continue;
+      }
+      if (character === "'" || character === '"' || character === '`') {
+        state = character === "'" ? 'single' : character === '"' ? 'double' : 'template';
+        code += ' ';
+        raw += character;
+        continue;
+      }
+      if (character === '\n') {
+        lines.push({ code, raw });
+        code = '';
+        raw = '';
+        continue;
+      }
+      code += character;
+      raw += character;
+      continue;
+    }
+
+    if (state === 'line') {
+      if (character === '\n') {
+        state = 'code';
+        lines.push({ code, raw });
+        code = '';
+        raw = '';
+      }
+      continue;
+    }
+
+    if (state === 'block') {
+      if (character === '*' && next === '/') {
+        state = 'code';
+        index += 1;
+        continue;
+      }
+      if (character === '\n') {
+        lines.push({ code, raw });
+        code = '';
+        raw = '';
+      }
+      continue;
+    }
+
+    // Inside a string: keep the text for the signature, blank it for the matcher.
+    raw += character;
+    if (character === '\\') {
+      const escaped = text[index + 1];
+      if (escaped !== undefined) {
+        raw += escaped;
+        index += 1;
+      }
+      continue;
+    }
+    if (
+      (state === 'single' && character === "'") ||
+      (state === 'double' && character === '"') ||
+      (state === 'template' && character === '`')
+    ) {
+      state = 'code';
+      continue;
+    }
+    if (character === '\n') {
+      if (state !== 'template') state = 'code';
+      lines.push({ code, raw });
+      code = '';
+      raw = '';
+    }
+  }
+
+  if (state === 'block') throw new Error('unterminated block comment');
+  if (state !== 'code' && state !== 'line') throw new Error('unterminated string');
+  lines.push({ code, raw });
+  return lines;
+}
+
+function braceDelta(code: string): number {
   let delta = 0;
-  for (const character of stripQuoted(line)) {
+  for (const character of code) {
     if (character === '{') delta += 1;
     else if (character === '}') delta -= 1;
   }
@@ -131,7 +232,8 @@ function matchScript(line: string, depth: number, classDepth: number | null): Sc
   if (classMatch?.[1] !== undefined) return { name: classMatch[1], kind: 'class' };
   const interfaceMatch = /^(?:export\s+)?interface\s+([A-Za-z_$][\w$]*)/.exec(line);
   if (interfaceMatch?.[1] !== undefined) return { name: interfaceMatch[1], kind: 'interface' };
-  const typeMatch = /^(?:export\s+)?type\s+([A-Za-z_$][\w$]*)/.exec(line);
+  const typeMatch =
+    /^(?:export\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^=]*>)?\s*=/.exec(line);
   if (typeMatch?.[1] !== undefined) return { name: typeMatch[1], kind: 'type' };
   const functionMatch =
     /^(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/.exec(line);
@@ -158,26 +260,11 @@ function matchScript(line: string, depth: number, classDepth: number | null): Sc
  */
 function scanScript(text: string): ParsedDefinition[] {
   const definitions: ParsedDefinition[] = [];
-  const lines = text.split('\n');
   const classes: number[] = [];
   let depth = 0;
-  let blockComment = false;
 
-  for (const [index, raw] of lines.entries()) {
-    let line = raw;
-    if (blockComment) {
-      const end = line.indexOf('*/');
-      if (end === -1) continue;
-      blockComment = false;
-      line = line.slice(end + 2);
-    }
-    const open = line.indexOf('/*');
-    if (open !== -1 && line.indexOf('*/', open + 2) === -1) {
-      blockComment = true;
-      line = line.slice(0, open);
-    }
-    line = line.replace(/\/\/.*$/, '').trim();
-
+  for (const [index, entry] of stripComments(text).entries()) {
+    const line = entry.code.trim();
     if (line.length > 0 && !line.startsWith('@')) {
       const classDepth = classes.at(-1) ?? null;
       const match = matchScript(line, depth, classDepth);
@@ -185,7 +272,7 @@ function scanScript(text: string): ParsedDefinition[] {
         definitions.push({
           name: match.name,
           kind: match.kind,
-          signature: signatureOf(line),
+          signature: signatureOf(entry.raw),
           depth: match.kind === 'method' ? (classDepth ?? 0) + 1 : depth,
           line: index + 1,
         });
@@ -193,7 +280,7 @@ function scanScript(text: string): ParsedDefinition[] {
       }
     }
 
-    depth += braceDelta(line);
+    depth += braceDelta(entry.code);
     if (depth < 0) throw new Error('unbalanced braces');
     while (classes.length > 0 && depth <= (classes.at(-1) ?? 0)) classes.pop();
   }
@@ -286,14 +373,20 @@ function compareDefinitions(
 }
 
 function renderDefinitions(definitions: readonly RepoMapDefinition[]): string {
-  const lines: string[] = [];
-  let currentPath: string | null = null;
+  // Group by file after the ranked prefix is chosen, so a file keeps one header even
+  // when its definitions are interleaved with another file's in the ranking.
+  const byFile = new Map<string, RepoMapDefinition[]>();
   for (const definition of definitions) {
-    if (definition.path !== currentPath) {
-      currentPath = definition.path;
-      lines.push(`${definition.path}:`);
+    const list = byFile.get(definition.path);
+    if (list === undefined) byFile.set(definition.path, [definition]);
+    else list.push(definition);
+  }
+  const lines: string[] = [];
+  for (const [path, list] of byFile) {
+    lines.push(`${path}:`);
+    for (const definition of list) {
+      lines.push(`${INDENT.repeat(definition.depth + 1)}${definition.signature}`);
     }
-    lines.push(`${INDENT.repeat(definition.depth + 1)}${definition.signature}`);
   }
   return lines.join('\n');
 }
