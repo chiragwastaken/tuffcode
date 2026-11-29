@@ -116,6 +116,32 @@ export const DEFAULT_NOTIFICATIONS: NotificationSettings = {
 /** Custom instructions are stored up to this length; the prompt budget is in the prompt package. */
 export const CUSTOM_INSTRUCTIONS_MAX_CHARS = 16000;
 
+/** One remembered browser-origin approval; expiry keeps a one-off click from lingering. */
+export const BrowserApprovalSchema = z.object({
+  origin: z.string().min(1),
+  approvedAt: z.string(),
+  expiresAt: z.string(),
+});
+export type BrowserApproval = z.infer<typeof BrowserApprovalSchema>;
+
+/**
+ * Browser origin policy. `allowedOrigins` skip the private-host approval, `deniedOrigins`
+ * are always refused, and `approvals` are the remembered private-origin decisions the
+ * user granted, each with an expiry. Origins are `scheme://host[:port]`.
+ */
+export const BrowserSettingsSchema = z.object({
+  allowedOrigins: z.string().array().default(() => []),
+  deniedOrigins: z.string().array().default(() => []),
+  approvals: BrowserApprovalSchema.array().default(() => []),
+});
+export type BrowserSettings = z.infer<typeof BrowserSettingsSchema>;
+
+export const DEFAULT_BROWSER_SETTINGS: BrowserSettings = {
+  allowedOrigins: [],
+  deniedOrigins: [],
+  approvals: [],
+};
+
 const SettingsFields = {
   theme: ThemeSchema,
   shell: z.string().nullable(),
@@ -153,6 +179,7 @@ const SettingsFields = {
   showContextMeter: z.boolean(),
   paneLayout: z.unknown().optional(),
   remote: RemoteSettingsSchema,
+  browser: BrowserSettingsSchema,
 };
 
 export const SettingsSchema = z.object({
@@ -197,6 +224,7 @@ export const SettingsSchema = z.object({
   showContextMeter: SettingsFields.showContextMeter.default(true),
   paneLayout: SettingsFields.paneLayout,
   remote: SettingsFields.remote.default(() => ({ ...DEFAULT_REMOTE_SETTINGS })),
+  browser: SettingsFields.browser.default(() => ({ ...DEFAULT_BROWSER_SETTINGS })),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

@@ -1,0 +1,108 @@
+import { lookup } from 'node:dns/promises';
+import type { BrowserSettings, PermissionMode } from '@tuffcode/contracts';
+import {
+  BROWSER_APPROVAL_TTL_MS,
+  activeApprovals,
+  approvalActive,
+  isPrivateDestination,
+  originOf,
+  type BrowserApproval,
+  type BrowserHostLookup,
+} from '@tuffcode/shared';
+
+const systemLookup: BrowserHostLookup = async (hostname) =>
+  (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address);
+
+export type BrowserOriginDecision = 'allow' | 'deny' | 'approve';
+
+export interface BrowserOriginRequest {
+  url: string;
+  mode: PermissionMode;
+  /** True when the user typed this origin in the pane rather than the agent. */
+  userInitiated: boolean;
+  settings: BrowserSettings;
+  now?: number;
+  /** DNS resolver; tests inject one instead of using the system resolver. */
+  resolve?: BrowserHostLookup;
+}
+
+/**
+ * The browser's origin boundary. `web_fetch` refuses private hosts; the browser must
+ * reach them (dev servers are the point), so the same classification requires an
+ * explicit approval instead: even in full-auto, unless the user typed that exact origin
+ * in the pane or a remembered approval is still live. A public name that resolves into
+ * the LAN is private too. The deny list wins over everything, the allow list skips the
+ * private check, and read-only denies agent navigation into the private network outright.
+ */
+export async function decideBrowserOrigin(
+  request: BrowserOriginRequest,
+): Promise<BrowserOriginDecision> {
+  const origin = originOf(request.url);
+  if (origin === null) return 'deny';
+  if (request.settings.deniedOrigins.includes(origin)) return 'deny';
+  if (request.settings.allowedOrigins.includes(origin)) return 'allow';
+  if (request.userInitiated) return 'allow';
+  const host = new URL(request.url).hostname;
+  const isPrivate = await isPrivateDestination(host, request.resolve ?? systemLookup);
+  if (!isPrivate) return 'allow';
+  const now = request.now ?? Date.now();
+  if (hasActiveApproval(request.settings, origin, now)) return 'allow';
+  return request.mode === 'read-only' ? 'deny' : 'approve';
+}
+
+/** True while a remembered approval for this exact origin has not expired. */
+export function hasActiveApproval(
+  settings: BrowserSettings,
+  origin: string,
+  now: number,
+): boolean {
+  return settings.approvals.some(
+    (approval) => approval.origin === origin && approvalActive(approval, now),
+  );
+}
+
+/** Approvals the Settings screen should show: live ones, soonest expiry first. */
+export function activeBrowserApprovals(
+  settings: BrowserSettings,
+  now: number = Date.now(),
+): BrowserApproval[] {
+  return activeApprovals(settings.approvals, now);
+}
+
+/** Adds or refreshes the approval for one origin and drops every expired entry. */
+export function rememberApproval(
+  settings: BrowserSettings,
+  origin: string,
+  now: number = Date.now(),
+  ttlMs: number = BROWSER_APPROVAL_TTL_MS,
+): BrowserSettings {
+  const kept = activeApprovals(settings.approvals, now).filter(
+    (approval) => approval.origin !== origin,
+  );
+  return {
+    ...settings,
+    approvals: [
+      ...kept,
+      {
+        origin,
+        approvedAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + ttlMs).toISOString(),
+      },
+    ],
+  };
+}
+
+/** Removes the remembered approval for one origin. */
+export function revokeApproval(settings: BrowserSettings, origin: string): BrowserSettings {
+  const approvals = settings.approvals.filter((approval) => approval.origin !== origin);
+  return approvals.length === settings.approvals.length ? settings : { ...settings, approvals };
+}
+
+/** Drops expired approvals; returns the same object when nothing changed. */
+export function pruneApprovals(
+  settings: BrowserSettings,
+  now: number = Date.now(),
+): BrowserSettings {
+  const approvals = activeApprovals(settings.approvals, now);
+  return approvals.length === settings.approvals.length ? settings : { ...settings, approvals };
+}

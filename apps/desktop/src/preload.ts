@@ -2,10 +2,13 @@ import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'ele
 import {
   BOOTSTRAP_CHANNEL,
   BROWSER_VIEW_BOUNDS_CHANNEL,
+  BROWSER_VIEW_CLEAR_COOKIES_CHANNEL,
+  BROWSER_VIEW_DECIDE_CHANNEL,
   BROWSER_VIEW_DENIED_CHANNEL,
   BROWSER_VIEW_DEVTOOLS_CHANNEL,
   BROWSER_VIEW_NAVIGATE_CHANNEL,
   BROWSER_VIEW_OBSCURED_CHANNEL,
+  BROWSER_VIEW_APPROVAL_CHANNEL,
   BROWSER_VIEW_STATE_CHANNEL,
   CHECK_UPDATES_CHANNEL,
   KEEP_AWAKE_CHANNEL,
@@ -16,6 +19,8 @@ import {
   PICK_FILE_CHANNEL,
   PICK_FOLDER_CHANNEL,
   SET_THEME_CHANNEL,
+  parseBrowserApprovalRequest,
+  type BrowserApprovalDecision,
   type NotifyRequest,
   type NotifyTestResult,
   type PickFileRequest,
@@ -69,6 +74,24 @@ const bridge: TuffcodeBridge = {
       ipcRenderer.on(BROWSER_VIEW_DENIED_CHANNEL, listener);
       return () => {
         ipcRenderer.removeListener(BROWSER_VIEW_DENIED_CHANNEL, listener);
+      };
+    },
+    decideApproval: (
+      origin: string,
+      decision: BrowserApprovalDecision,
+      remember: boolean,
+    ): void => {
+      ipcRenderer.send(BROWSER_VIEW_DECIDE_CHANNEL, { origin, decision, remember });
+    },
+    clearCookies: (): Promise<void> => ipcRenderer.invoke(BROWSER_VIEW_CLEAR_COOKIES_CHANNEL),
+    onApproval: (callback): (() => void) => {
+      const listener = (_event: IpcRendererEvent, raw: unknown): void => {
+        const request = parseBrowserApprovalRequest(raw);
+        if (request !== null) callback(request);
+      };
+      ipcRenderer.on(BROWSER_VIEW_APPROVAL_CHANNEL, listener);
+      return () => {
+        ipcRenderer.removeListener(BROWSER_VIEW_APPROVAL_CHANNEL, listener);
       };
     },
   },
