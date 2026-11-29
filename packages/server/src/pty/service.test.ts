@@ -1,11 +1,20 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { Thread } from '@tuffcode/contracts';
+import type { ServerEvent, Thread } from '@tuffcode/contracts';
+import type { Logger } from '@tuffcode/shared';
+import type { IPty } from 'node-pty';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createWarningLog } from '../diagnostics.js';
 import { RpcError } from '../errors.js';
-import { createTestContext, type TestContext } from '../test-support.js';
+import { createEventBus } from '../events.js';
+import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
 import { commandExists, resolveShell } from './shell.js';
-import { TerminalService, terminalEnv, type TerminalDataEvent } from './service.js';
+import {
+  parseSessionListing,
+  TerminalService,
+  terminalEnv,
+  type TerminalDataEvent,
+} from './service.js';
 
 const NOW = '2026-11-24T00:00:00.000Z';
 /**
@@ -117,6 +126,8 @@ describe('TerminalService', () => {
         events.push(event);
         for (const waiter of waiters) waiter();
       },
+      logger: silentLogger(),
+      warnings: createWarningLog(),
     });
   });
 
@@ -210,6 +221,17 @@ describe('TerminalService', () => {
     expect(env.KEEP).toBe('yes');
     expect(env.TUFFCODE_TOKEN).toBeUndefined();
     expect(env.Tuffcode_Token).toBeUndefined();
+  });
+
+  it('treats a session column without the session id as unknown, not empty', () => {
+    // Darwin's sess is a bare hex session pointer, and some ps formats print 0.
+    expect(parseSessionListing('  1 7ff7c0a12340\n  2 7ff7c0a12340\n', 4242)).toBeNull();
+    // An all-decimal pointer still is not the session id.
+    expect(parseSessionListing('  1 123456789012\n  2 123456789012\n', 4242)).toBeNull();
+    expect(parseSessionListing('  1      0\n  2      0\n', 4242)).toBeNull();
+    expect(parseSessionListing('', 4242)).toBeNull();
+    expect(parseSessionListing('  1      7\n  2      0\n', 4242)).toBeNull();
+    expect(parseSessionListing('  1      7\n  2      7\n', 7)).toEqual([1, 2]);
   });
 
   it('rejects input, resize, and close for an unknown terminal', async () => {
@@ -330,6 +352,109 @@ describe('TerminalService', () => {
     'round-trips a token through the resolved POSIX shell',
     async () => {
       await roundTrip('thr_posix', resolveShell(null));
+    },
+    ROUND_TRIP_TIMEOUT_MS,
+  );
+
+  it.runIf(!isWindows)(
+    'kills a background job when the shell ignores the hangup',
+    async () => {
+      const worktree = join(ctx.env.root, 'wt-session-kill');
+      mkdirSync(worktree, { recursive: true });
+      addThread(ctx, 'thr_session_kill', worktree);
+      // A shell that survives SIGHUP and puts its job in its own process group,
+      // the shape of a dev server. Neither the shell pid nor its group holds the
+      // whole tree: only the pty's session does, so close must sweep the session.
+      const shell = join(ctx.env.root, 'hup-ignoring-shell');
+      writeFileSync(
+        shell,
+        "#!/bin/sh\nset -m\ntrap '' HUP\nsleep 300 &\necho child=$!\nwhile :; do sleep 0.1; done\n",
+      );
+      chmodSync(shell, 0o755);
+      ctx.repos.settings.patch({ shell });
+
+      const { terminalId } = service.open('thr_session_kill', 80, 24);
+      const match = await waitForOutput(() => {
+        const joined = events.map((event) => event.data).join('');
+        return /child=(\d+)/.exec(joined);
+      });
+      const childPid = Number(match[1]);
+      expect(processAlive(childPid)).toBe(true);
+
+      await service.close(terminalId);
+      try {
+        await waitForProcessGone(childPid);
+      } finally {
+        try {
+          process.kill(childPid, 'SIGKILL');
+        } catch {
+          // Already gone, which is the expected outcome.
+        }
+      }
+    },
+    ROUND_TRIP_TIMEOUT_MS,
+  );
+
+  it(
+    'records an unconfirmed close in the diagnostics log without a server event',
+    async () => {
+      const worktree = join(ctx.env.root, 'wt-no-exit');
+      mkdirSync(worktree, { recursive: true });
+      addThread(ctx, 'thr_no_exit', worktree);
+      const logged: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+      const logger: Logger = {
+        ...silentLogger(),
+        warn: (message, fields) => {
+          logged.push({ message, fields });
+        },
+      };
+      const warnings = createWarningLog();
+      // The server's wiring: a `server.warning` on the bus is the only way a frame
+      // reaches a socket, and it is also what feeds this log. The close path must
+      // land in the log without touching the bus, or a paired phone would get it.
+      const bus = createEventBus();
+      const busEvents: ServerEvent[] = [];
+      bus.subscribe((event) => {
+        busEvents.push(event);
+        if (event.type === 'server.warning') warnings.push(event.payload.message);
+      });
+      // A pty that never emits onExit and whose pid cannot be signalled: the exit
+      // wait has to time out and the close has to report instead of throwing.
+      const pid = 2_147_483_647;
+      const stuck = {
+        pid,
+        onData: () => undefined,
+        onExit: () => undefined,
+        write: () => undefined,
+        resize: () => undefined,
+        kill: () => undefined,
+      } as unknown as IPty;
+      const local = new TerminalService({
+        repos: ctx.repos,
+        onData: () => undefined,
+        logger,
+        warnings,
+        spawnPty: () => stuck,
+      });
+
+      const { terminalId } = local.open('thr_no_exit', 80, 24);
+      await expect(local.close(terminalId)).resolves.toBe(false);
+      expect(local.size).toBe(0);
+      expect(logged).toHaveLength(1);
+      expect(logged[0]?.fields).toMatchObject({
+        terminalId,
+        pid,
+        sessionId: isWindows ? null : pid,
+      });
+      expect(busEvents).toEqual([]);
+      expect(warnings.list()).toHaveLength(1);
+      expect(warnings.list()[0]).toContain(String(pid));
+
+      // Control: the observer and the server's log wiring are live, so the empty
+      // event list above is an absence, not a broken subscription.
+      bus.emit({ kind: 'event', type: 'server.warning', payload: { message: 'control' } });
+      expect(busEvents).toHaveLength(1);
+      expect(warnings.list()).toHaveLength(2);
     },
     ROUND_TRIP_TIMEOUT_MS,
   );
