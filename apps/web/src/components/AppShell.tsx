@@ -19,6 +19,8 @@ import {
   type PointerEvent,
 } from 'react';
 import { useAppStore } from '../store/app-store';
+import type { RpcClient } from '../rpc/client';
+import { useRpc } from '../rpc/rpc-context';
 import { InspectorPanel } from './inspector/InspectorPanel';
 import {
   EMPTY_DOCK,
@@ -56,6 +58,19 @@ function windowWidth(): number {
   return typeof window === 'undefined' ? 1280 : window.innerWidth;
 }
 
+/**
+ * The Reconnect action. It rebuilds the socket and, when a boot whose hydration failed
+ * left the store empty, retries `loadInitial` once: the old handler reloaded the page,
+ * which re-ran the same load. A healthy reconnect keeps its data and is not re-fetched.
+ */
+export async function reconnectFromShell(
+  rpc: Pick<RpcClient, 'reconnect' | 'request'>,
+): Promise<void> {
+  rpc.reconnect();
+  if (useAppStore.getState().projects.length > 0) return;
+  await useAppStore.getState().loadInitial(rpc).catch(() => undefined);
+}
+
 export function AppShell() {
   const [sidebarOpen, setSidebarOpen] = useState(() => !isPhoneLayout(windowWidth()));
   const [dock, setDock] = useState<DockState>(() => loadDockState());
@@ -64,6 +79,7 @@ export function AppShell() {
   const connection = useAppStore((state) => state.connection);
   const bootstrap = useAppStore((state) => state.bootstrap);
   const meta = CONNECTION_META[connection];
+  const rpc = useRpc();
   const matchRoute = useMatchRoute();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
@@ -334,7 +350,7 @@ export function AppShell() {
                 aria-label={`Connection: ${meta.label}`}
                 className={cn(
                   buttonVariants({ variant: 'ghost', size: 'sm' }),
-                  'h-11 gap-1.5 px-2 text-2xs max-md:hidden md:h-8',
+                  'size-11 shrink-0 gap-1.5 px-2 text-2xs md:h-8 md:w-auto',
                 )}
               >
                 <span aria-hidden="true" className={cn('size-2 rounded-full', meta.dot)} />
@@ -366,7 +382,7 @@ export function AppShell() {
                     size="sm"
                     className="mt-1 w-full"
                     data-testid="connection-reconnect"
-                    onClick={() => window.location.reload()}
+                    onClick={() => void reconnectFromShell(rpc)}
                   >
                     Reconnect
                   </Button>
