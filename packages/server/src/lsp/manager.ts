@@ -729,7 +729,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     return diagnostics.slice(0, MAX_DIAGNOSTICS_PER_FILE);
   }
 
-  async function diagnosticsFor(input: LspDiagnosticsInput): Promise<LspDiagnostic[] | null> {
+  async function languageDiagnostics(input: LspDiagnosticsInput): Promise<LspDiagnostic[] | null> {
     if (disposed) return null;
     if (isAborted(input.signal)) throw abortError();
     const language = languageForPath(input.filePath);
@@ -745,15 +745,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     touch(server);
     try {
       await enforceCap(server);
-      const diagnostics = await lspDiagnostics(server, input);
-      // Record the result the tool sees, so a provider merged in later is counted too.
-      recordSummaryPath(
-        root,
-        input.filePath,
-        diagnostics,
-        resolved.definition.id === 'typescript-language-server' ? 'typescript' : 'tsc',
-      );
-      return diagnostics;
+      return await lspDiagnostics(server, input);
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
         // An abandoned cold start has already been killed; do not keep a dead entry.
@@ -788,6 +780,23 @@ export function createLspManager(options: LspManagerOptions): LspManager {
       server.busy -= 1;
       if (servers.has(server.key)) touch(server);
     }
+  }
+
+  /**
+   * The language server or tsc result, then every other provider. The summary records
+   * this merged value, so a provider added here later (ESLint) is counted instead of
+   * the file showing as clean.
+   */
+  async function diagnosticsFor(input: LspDiagnosticsInput): Promise<LspDiagnostic[] | null> {
+    const diagnostics = await languageDiagnostics(input);
+    if (diagnostics === null) return null;
+    const root = await realRoot(input.worktree);
+    const source =
+      diagnostics.length > 0 && diagnostics.every((diagnostic) => diagnostic.source === 'tsc')
+        ? 'tsc'
+        : 'typescript';
+    recordSummaryPath(root, input.filePath, diagnostics, source);
+    return diagnostics;
   }
 
   function summaryFor(worktree: string): { files: DiagnosticsSummaryEntry[] } {
