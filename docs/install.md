@@ -1,4 +1,4 @@
-# Installing Tuffcode on Windows
+# Installing Tuffcode
 
 ## Build the installer
 
@@ -96,3 +96,78 @@ certificate is missing, not that the app is known to be unsafe.
 
 Set `TUFFCODE_HOME` to move the home directory. `TUFFCODE_USER_DATA` moves the Electron profile
 and its single-instance lock; `LOCALAPPDATA` moves the database, logs, and worktrees.
+
+## Linux
+
+This section describes the round 9 release. The build command, the Linux target in
+`electron-builder.yml` and the icon set arrive with the Linux packaging pull request (#50), so a
+checkout of `main` alone does not have `build:linux` yet. Merge this document after that one.
+
+### Build
+
+Requirements: Node 24, pnpm 11.3.0, and Ubuntu 24.04 x64. No compiler is needed because
+`node-pty` ships a linux-x64 prebuild.
+
+```sh
+pnpm install --frozen-lockfile
+pnpm build:server
+pnpm --filter @tuffcode/desktop run build:linux
+```
+
+Artifacts land in `apps/desktop/dist/`:
+
+- `Tuffcode-<version>-x86_64.AppImage`
+- `Tuffcode_<version>_amd64.deb`
+- `latest-linux.yml`
+
+The AppImage carries an embedded block map, so no `.AppImage.blockmap` file exists; the deb has
+neither. Windows keeps its `Tuffcode-Setup-<version>.exe`, `latest.yml` and `.exe.blockmap`.
+
+### Install
+
+```sh
+sudo apt install ./Tuffcode_<version>_amd64.deb
+```
+
+The deb installs to `/opt/Tuffcode`, adds `/usr/bin/tuffcode`, a desktop entry at
+`/usr/share/applications/tuffcode.desktop`, icons under `/usr/share/icons/hicolor`, and, when
+AppArmor is enabled, a userns profile at `/etc/apparmor.d/tuffcode`. Remove it with
+`sudo apt remove tuffcode`; `sudo apt purge tuffcode` also drops the profile.
+
+The AppImage needs no install:
+
+```sh
+chmod +x Tuffcode-<version>-x86_64.AppImage
+./Tuffcode-<version>-x86_64.AppImage
+```
+
+If FUSE2 is unavailable, run it with `APPIMAGE_EXTRACT_AND_RUN=1`.
+
+### Sandbox
+
+The deb keeps `chrome-sandbox` at 0755 and relies on the AppArmor profile, because Ubuntu 24.04
+restricts unprivileged user namespaces. The AppImage ships no profile and falls back to
+`--no-sandbox` from its `AppRun` when `unshare` is unavailable. Running the app as root requires
+`--no-sandbox`; that is a development workaround, never a supported configuration.
+
+### State and logs
+
+- `${XDG_DATA_HOME:-~/.local/share}/Tuffcode/tuffcode.db`: SQLite state.
+- The same directory holds `logs/` and `worktrees/`.
+- `~/.tuffcode/`: `server.json`, `token`, `secrets.bin`, `brain/`.
+- Set `TUFFCODE_HOME` to move the home directory, `TUFFCODE_USER_DATA` for the Electron profile,
+  and `XDG_DATA_HOME` for the database, logs and worktrees.
+
+### Updates
+
+AppImage builds update themselves through `latest-linux.yml`; deb builds update through the package
+manager. `TUFFCODE_UPDATE_URL` points a packaged build at a different feed, which is how a local
+`N` to `N+1` update is tested. The channel selector offers stable, beta and nightly, and only the
+latter two accept a prerelease or a downgrade.
+
+### Notifications and secrets
+
+Notifications need a running notification daemon; without one the app reports that the daemon did
+not show the message instead of claiming success. Provider keys use the OS secret store, so a
+session with no unlocked keyring (GNOME Keyring or KWallet) reports the backend and refuses to
+store credentials rather than writing them in plaintext.
