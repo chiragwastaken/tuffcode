@@ -126,6 +126,34 @@ test('serves the shell with a linked, valid manifest', async ({ page }) => {
   expect(sizes).toEqual(expect.arrayContaining(['192x192', '512x512']));
 });
 
+test('pairs by typing the code when the link cannot be opened', async ({ page }) => {
+  await page.goto(served('/'), { waitUntil: 'domcontentloaded' });
+  const input = page.getByTestId('pairing-code-input');
+  await expect(input, 'an unpaired served page must offer the code field').toBeVisible({
+    timeout: 20_000,
+  });
+
+  const code = await createCode();
+  // Typed the way a person reads it: lowercase, split in two with a hyphen.
+  await input.fill(code.slice(0, 4).toLowerCase() + '-' + code.slice(4).toLowerCase());
+  await page.getByTestId('pairing-submit').click();
+
+  await expect(page.getByTestId('connection-status')).toHaveAttribute('data-status', 'open', {
+    timeout: 20_000,
+  });
+  // The claim replaces `/pair` with `/`; the router may then open a saved thread.
+  expect(new URL(page.url()).pathname.startsWith('/pair')).toBe(false);
+  await expect(page.getByTestId('app-shell')).toBeVisible();
+});
+
+test('does not offer a pairing form on the desktop loopback listener', async ({ page }) => {
+  await page.goto(desktop('/'), { waitUntil: 'domcontentloaded' });
+  await expect(page.getByText('Could not start the Tuffcode server bridge')).toBeVisible({
+    timeout: 20_000,
+  });
+  await expect(page.getByTestId('pairing-code-input')).toHaveCount(0);
+});
+
 test('pairs a phone, registers the worker and drives a turn', async ({ page }) => {
   await pair(page);
   // The app has to register the worker itself; nothing in this spec calls register.

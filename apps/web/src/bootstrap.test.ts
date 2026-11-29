@@ -157,6 +157,22 @@ describe('bootstrap resolution', () => {
     ).rejects.toThrow('HTTP 500');
   });
 
+  it('names the status so a served page can tell a missing session from a fault', async () => {
+    const { impl } = stubFetch({ error: 'unauthorized' }, 401);
+
+    await expect(
+      resolveBootstrap({ fetchImpl: impl, location: BROWSER_LOCATION }),
+    ).rejects.toMatchObject({ name: 'BootstrapUnauthorizedError', status: 401 });
+  });
+
+  it('carries the server code when a listener refuses session auth', async () => {
+    const { impl } = stubFetch({ error: 'session-auth-unsupported' }, 403);
+
+    await expect(
+      resolveBootstrap({ fetchImpl: impl, location: BROWSER_LOCATION }),
+    ).rejects.toMatchObject({ status: 403, code: 'session-auth-unsupported' });
+  });
+
   it('rejects a bootstrap response without a usable port', async () => {
     const { impl } = stubFetch({ ...BROWSER_PAYLOAD, port: 0 });
 

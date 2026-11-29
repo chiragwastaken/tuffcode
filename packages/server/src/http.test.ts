@@ -90,6 +90,7 @@ async function startHarness(
     remote?: Partial<RemoteSettings>;
     withWebRoot?: boolean;
     listenHost?: string;
+    allowSessionAuth?: boolean;
   } = {},
 ): Promise<Harness> {
   const env = createTempEnv();
@@ -113,7 +114,7 @@ async function startHarness(
     verifyToken: (candidate) => candidate === token,
     verifySession: sessions.verify,
     sockets,
-    allowSessionAuth: true,
+    allowSessionAuth: options.allowSessionAuth ?? true,
   });
   await new Promise<void>((resolve) => {
     server.listen(0, options.listenHost ?? '127.0.0.1', () => resolve());
@@ -776,6 +777,15 @@ describe('http surface', () => {
 
     const anonymous = await fetch(harness.url('/bootstrap'));
     expect(anonymous.status).toBe(401);
+  });
+
+  it('reports session auth unsupported on a listener that never accepts a session', async () => {
+    harness = await startHarness({ allowSessionAuth: false });
+    const response = await fetch(harness.url('/bootstrap'), {
+      headers: { cookie: `${REMOTE_SESSION_COOKIE}=${'a'.repeat(64)}` },
+    });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: 'session-auth-unsupported' });
   });
 
   it('refuses the session cookie on plain HTTP to a non-loopback peer unless allowed', async () => {
