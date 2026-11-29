@@ -204,26 +204,7 @@ function parseResult(method: BrowserCall['method'], value: unknown): BrowserCall
         : method === 'act'
           ? ActResultSchema.safeParse(value)
           : ReadResultSchema.safeParse(value);
-  if (!parsed.success) return null;
-  const result = parsed.data as BrowserCallResult;
-  if (result.method === 'navigate') {
-    // The page changed: refs from the previous page must not grade the new one.
-    browserRefRegistry.reset();
-  }
-  if (result.method === 'read' && result.data.action === 'snapshot') {
-    // The classifier reads this synchronously, so the last snapshot is the page truth.
-    browserRefRegistry.remember(
-      result.data.nodes.map((node, index) => ({
-        ref: index + 1,
-        role: node.role,
-        name: node.name,
-        submit: node.submit === true,
-        password: node.password === true,
-        form: node.form === true,
-      })),
-    );
-  }
-  return result;
+  return parsed.success ? (parsed.data as BrowserCallResult) : null;
 }
 
 /**
@@ -241,6 +222,7 @@ export function createBrowserBridge(
   const pending = new Map<string, PendingCall>();
   const stateListeners = new Set<(state: BrowserState) => void>();
   const takeoverListeners = new Set<(active: boolean) => void>();
+  let lastSnapshotUrl: string | null = null;
   let takeover = false;
   let disposed = false;
   let closed = false;
@@ -258,6 +240,11 @@ export function createBrowserBridge(
     const notification = BrowserNotificationSchema.safeParse(payload);
     if (notification.success) {
       if (notification.data.type === 'browser.state') {
+        // A link click or an SPA route change only emits state; the refs are stale.
+        if (lastSnapshotUrl !== null && notification.data.state.url !== lastSnapshotUrl) {
+          browserRefRegistry.reset();
+          lastSnapshotUrl = null;
+        }
         for (const listener of stateListeners) listener(notification.data.state);
       } else {
         // The view reports the user taking the page; the server keeps the lease.
@@ -281,6 +268,24 @@ export function createBrowserBridge(
     if (result === null) {
       entry.reject(new Error('browser reply was malformed'));
       return;
+    }
+    if (result.method === 'navigate') {
+      // The page changed: refs from the previous page must not grade the new one.
+      browserRefRegistry.reset();
+      lastSnapshotUrl = null;
+    } else if (result.method === 'read' && result.data.action === 'snapshot') {
+      // The classifier reads this synchronously, so the last snapshot is the page truth.
+      lastSnapshotUrl = result.data.url;
+      browserRefRegistry.remember(
+        result.data.nodes.map((node, index) => ({
+          ref: index + 1,
+          role: node.role,
+          name: node.name,
+          submit: node.submit === true,
+          password: node.password === true,
+          form: node.form === true,
+        })),
+      );
     }
     entry.resolve(result);
   }

@@ -381,7 +381,7 @@ async function handleChat(
     if (toolResults === 3) {
       streamToolCall(response, 'call_takeover_click_after', 'browser', {
         action: 'click',
-        ref: 1,
+        ref: '@e1',
         role: 'link',
         name: 'More',
       });
@@ -398,7 +398,7 @@ async function handleChat(
     if (toolResults === 2) {
       streamToolCall(response, 'call_takeover_click', 'browser', {
         action: 'click',
-        ref: 1,
+        ref: '@e1',
         role: 'link',
         name: 'More',
       });
@@ -455,7 +455,7 @@ async function handleChat(
     if (toolResults === 2) {
       streamToolCall(response, 'call_browser_click', 'browser', {
         action: 'click',
-        ref: 2,
+        ref: '@e2',
         role: 'button',
         name: 'Send',
       });
@@ -472,7 +472,7 @@ async function handleChat(
     if (toolResults === 3) {
       streamToolCall(response, 'call_browser_click_allow', 'browser', {
         action: 'click',
-        ref: 2,
+        ref: '@e2',
         role: 'button',
         name: 'Send',
       });
@@ -489,7 +489,7 @@ async function handleChat(
     if (toolResults === 4) {
       streamToolCall(response, 'call_browser_type', 'browser', {
         action: 'type',
-        ref: 3,
+        ref: '@e3',
         role: 'input',
         name: 'Password',
         text: 'hunter2',
@@ -507,7 +507,7 @@ async function handleChat(
     if (toolResults === 5) {
       streamToolCall(response, 'call_browser_scroll', 'browser', {
         action: 'scroll',
-        ref: 4,
+        ref: '@e4',
         role: 'link',
         name: 'More',
       });

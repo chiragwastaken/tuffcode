@@ -260,8 +260,9 @@ describe('extra tool schemas', () => {
     const tokens = estimateTokens(serialized);
     console.log(`extra tool schemas: ${tokens} tokens (${serialized.length} chars)`);
     // Nine schemas since the diagnostics, web_search and browser tools joined; the turn
-    // sends only the ones its capabilities enable.
-    expect(tokens).toBeLessThan(2000);
+    // sends only the ones its capabilities enable, and the browser schema declares
+    // every interaction argument.
+    expect(tokens).toBeLessThan(2400);
   });
 
   it('keeps every extra schema valid', () => {

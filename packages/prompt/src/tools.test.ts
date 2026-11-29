@@ -31,6 +31,7 @@ describe('BROWSER_TOOL schema', () => {
     ).toBe(true);
     expect(accepts(parameters, { action: 'snapshot' })).toBe(true);
     expect(accepts(parameters, { action: 'navigate', url: 'https://example.com' })).toBe(true);
+    expect(accepts(parameters, { action: 'navigate' })).toBe(false);
   });
 
   it('rejects an interaction without a ref and an unknown argument', () => {

@@ -1165,6 +1165,15 @@ describe('classifyExtraTool', () => {
     expect(classifyExtraTool('browser', { ...safe, submit: true }, 'full-auto')).toBe('approve');
     // Read-only denies before any approval can be requested.
     expect(classifyExtraTool('browser', { ...safe, submit: true }, 'read-only')).toBe('deny');
+    // The ref may arrive as @eN, the shape the declared schema uses.
+    expect(classifyExtraTool('browser', { ...safe, ref: '@e1' }, 'full-auto')).toBe('allow');
+    expect(
+      classifyExtraTool(
+        'browser',
+        { action: 'click', ref: '@e2', role: 'button', name: 'Sign in' },
+        'full-auto',
+      ),
+    ).toBe('approve');
     // A submit button and a password field ask in every mode.
     expect(
       classifyExtraTool('browser', { action: 'click', ref: 2, role: 'button', name: 'Sign in' }, 'full-auto'),
