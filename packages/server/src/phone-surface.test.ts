@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import {
+  PHONE_ACTION_IDS,
+  PHONE_BLOCKED_ACTIONS,
+} from '../../../apps/web/src/components/actions.js';
 import { PHONE_SURFACE_METHODS, REMOTE_ALLOWED_METHODS } from './remote-policy.js';
 
 /**
@@ -24,5 +28,13 @@ describe('phone surface allowlist', () => {
     ]) {
       expect(REMOTE_ALLOWED_METHODS[method], method).toBeUndefined();
     }
+  });
+
+  it('does not offer a phone action whose method is desktop only', () => {
+    for (const action of PHONE_BLOCKED_ACTIONS) {
+      expect(PHONE_ACTION_IDS, action).not.toContain(action);
+    }
+    expect(PHONE_BLOCKED_ACTIONS).toContain('thread.delete');
+    expect(REMOTE_ALLOWED_METHODS['threads.delete']).toBeUndefined();
   });
 });

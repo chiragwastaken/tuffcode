@@ -110,6 +110,8 @@ export interface ActionContext {
   ui?: ActionUi;
   thread?: Thread;
   threadId?: string;
+  /** True when a paired phone is the principal; desktop-only actions are refused. */
+  remote?: boolean;
   /** The project root, used when a thread has no worktree of its own. */
   projectPath?: string;
   userMessage?: UserItem;
@@ -132,13 +134,44 @@ export interface ActionDefinition {
   run(ctx: ActionContext): void | Promise<void>;
 }
 
+/**
+ * Action ids a phone can reach. Anything that maps to a desktop-only method belongs in
+ * PHONE_BLOCKED_ACTIONS instead, so the two lists stay the test's contract.
+ */
+export const PHONE_ACTION_IDS: readonly ActionId[] = [
+  'thread.open',
+  'thread.rename',
+  'thread.copyPath',
+  'message.copy',
+  'message.copyMarkdown',
+  'message.edit',
+  'message.delete',
+  'message.retry',
+  'file.copyPath',
+  'diffLine.addComment',
+  'diffLine.copy',
+];
+
+/** Actions a phone must not offer because their method is desktop only. */
+export const PHONE_BLOCKED_ACTIONS: readonly ActionId[] = [
+  'thread.delete',
+  'file.openInTerminal',
+  'terminal.copy',
+  'terminal.paste',
+  'terminal.clear',
+];
+
 /** Why an action cannot run against this context, or null when it can. */
 export function actionUnavailableReason(id: ActionId, ctx: ActionContext): string | null {
   switch (id) {
     case 'thread.open':
     case 'thread.rename':
     case 'thread.copyPath':
+      return ctx.thread === undefined ? 'No thread' : null;
     case 'thread.delete':
+      // threads.delete is desktop only in the remote allowlist, so the phone must not
+      // offer the row at all.
+      if (ctx.remote === true) return 'Desktop only';
       return ctx.thread === undefined ? 'No thread' : null;
     case 'message.copy':
     case 'message.copyMarkdown':
@@ -251,7 +284,7 @@ export const ACTIONS: Record<ActionId, ActionDefinition> = {
     icon: Trash,
     run: async (ctx) => {
       const thread = ctx.thread;
-      if (thread === undefined) return;
+      if (thread === undefined || ctx.remote === true) return;
 
       if (ctx.input?.confirmed !== true) {
         ctx.ui?.deleteThread?.(thread);
