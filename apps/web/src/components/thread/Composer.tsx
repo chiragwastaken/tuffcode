@@ -821,15 +821,17 @@ export function Composer({ thread }: ComposerProps) {
                   }}
                 />
 
-                <div data-testid="model-picker-trigger" className="max-w-60 min-w-20">
-                  <ModelMenu
-                    thread={thread}
-                    open={modelPickerOpen}
-                    onOpenChange={setModelPickerOpen}
-                    disabled={!thread || updating}
-                    onApply={(patch) => void applyUpdate(patch)}
-                  />
-                </div>
+                {remote ? null : (
+                  <div data-testid="model-picker-trigger" className="max-w-60 min-w-20">
+                    <ModelMenu
+                      thread={thread}
+                      open={modelPickerOpen}
+                      onOpenChange={setModelPickerOpen}
+                      disabled={!thread || updating}
+                      onApply={(patch) => void applyUpdate(patch)}
+                    />
+                  </div>
+                )}
 
                 {thread && (settings?.showContextMeter ?? true) ? (
                   <ContextMeter

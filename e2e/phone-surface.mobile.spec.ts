@@ -74,6 +74,9 @@ test.describe('phone surface', () => {
   test('offers only controls the remote allowlist permits', async ({ page }) => {
     await openPhone(page);
 
+    // providers.models is denied, so the model picker is not on screen.
+    await expect(page.getByTestId('model-picker-trigger')).toHaveCount(0);
+
     await page.getByTestId('phone-dock-menu').click();
     await expect(page.getByTestId('phone-dock-activity')).toBeVisible();
     // Terminal, files and brain call denied methods, so the menu must not list them.
