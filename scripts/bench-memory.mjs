@@ -2,10 +2,17 @@
 /**
  * Memory, bundle and startup benchmark for issue #30.
  *
- * Samples the working set of every running Tuffcode process (main, server utility,
- * renderer, GPU, crashpad), the renderer chunks that load on boot, the server bundle
- * size, and, when a packaged executable is passed, the time from process start to
- * `/health` returning ok.
+ * Samples the private bytes and working set of every running Tuffcode process (main,
+ * server utility, renderer, GPU, crashpad), the JS heap of the processes that run app
+ * JavaScript, the renderer chunks that load on boot, the server bundle size, and, when a
+ * packaged executable is passed, the time from process start to `/health` returning ok.
+ *
+ * Memory is gated on summed private bytes (USS on Linux, "Working Set - Private" on
+ * Windows), not on the summed working set: that sum counts every shared Electron page
+ * once per process, so it sits above the floor of a blank Electron window and can never
+ * pass on any Electron build. The working-set sum is still printed, labelled as reported.
+ * A per-process JS heap ceiling covers main, server and renderer. The measured numbers
+ * behind the budgets are in `.tuffcode-ops/audits/memory-attribution.md`.
  *
  * Usage:
  *   node scripts/bench-memory.mjs                     sample the running app and dist chunks
@@ -18,15 +25,19 @@
  *   node scripts/bench-memory.mjs --exe <exe> --runs 4 --idle 60
  *   node scripts/bench-memory.mjs --exe <exe> --keep-profile   keep the temp profile
  *   node scripts/bench-memory.mjs --check             fail when a measured budget is exceeded
- *   node scripts/bench-memory.mjs --check --max-initial-kb 1200 --max-total-mb 500
+ *   node scripts/bench-memory.mjs --check --max-private-mb 320 --max-heap-mb 64
  *                                                     override a budget limit
+ *   node scripts/bench-memory.mjs --sample rows.json  evaluate a saved process list instead
+ *                                                     of sampling (synthetic input)
  *
  * A dev build can be sampled too, but only a packaged install has a meaningful first
  * launch number. Without `--exe` the app has to be running already; start it with a
  * fresh TUFFCODE_HOME, TUFFCODE_USER_DATA, LOCALAPPDATA and APPDATA so the numbers are
- * not inflated by a profile with years of history. With `--exe` the script creates that
- * profile itself under the system temp directory and only ever stops the processes it
- * launched from that executable's directory.
+ * not inflated by a profile with years of history. Start it with
+ * `--remote-debugging-port=0` so the renderer heap can be measured; the main and server
+ * heaps are read through a Node inspector that this script opens with SIGUSR1 on POSIX.
+ * With `--exe` the script creates that profile itself under the system temp directory and
+ * only ever stops the processes it launched from that executable's directory.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import {
@@ -38,9 +49,11 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
+import { connect } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { heapProbePlan, roleOf } from './bench-memory-probe.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -56,41 +69,56 @@ const installDir = exePath === null ? null : dirname(exePath);
 const runs = Number(option('--runs', exePath === null ? '0' : '4'));
 const keepProfile = args.includes('--keep-profile');
 const check = args.includes('--check');
-const maxTotalMb = Number(option('--max-total-mb', '450'));
+const sampleFile = option('--sample', null);
+const synthetic = sampleFile !== null;
+const maxPrivateMb = Number(option('--max-private-mb', '300'));
+const maxHeapMb = Number(option('--max-heap-mb', '64'));
 const maxInitialKb = Number(option('--max-initial-kb', '1500'));
 const maxFirstLaunchMs = Number(option('--max-first-launch-ms', '2800'));
 const maxWarmMedianMs = Number(option('--max-warm-median-ms', '400'));
 
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+/**
+ * Measured on this host (Linux 6.8, Electron 44.11.5, llvmpipe) and recorded in
+ * `.tuffcode-ops/audits/memory-attribution.md`. The floor is a blank window with no app
+ * code, so a private budget below it can never pass, and a total near it is the
+ * framework rather than the app. These are Linux USS measurements; the breach message
+ * labels them and no other platform borrows them.
+ */
+const LINUX_BLANK_ELECTRON_PRIVATE_MB = 190.0;
+const LINUX_WITH_THREAD_PRIVATE_MB = 271.0;
+const LINUX_WITHOUT_THREAD_PRIVATE_MB = 252.7;
 
-/** Splits an Electron command line into the role it plays in the tree. */
-function roleOf(command) {
-  if (command.includes('--type=renderer')) return 'renderer';
-  if (command.includes('--type=gpu-process')) return 'gpu';
-  if (command.includes('network.mojom.NetworkService')) return 'network';
-  if (command.includes('--type=utility')) return 'server';
-  if (command.includes('--type=crashpad-handler')) return 'crashpad';
-  return 'main';
-}
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 function sampleWindows() {
   // A packaged tree is every process whose image lives in the install directory, which
   // includes crashpad_handler.exe; a dev tree has no single directory, so it is matched
   // by name plus the crashpad handler that points at a Tuffcode path.
+  // "Working Set - Private" is the Windows counter for unshared resident bytes; it is
+  // read from the performance class because Win32_Process has no such field.
+  const privateTable = [
+    '$priv = @{}',
+    'Get-CimInstance Win32_PerfRawData_PerfProc_Process |',
+    '  ForEach-Object { $priv[[int]$_.IDProcess] = [double]$_.WorkingSetPrivate }',
+  ];
   const script =
     exePath === null
       ? [
           "$ErrorActionPreference = 'SilentlyContinue'",
+          ...privateTable,
           'Get-CimInstance Win32_Process |',
           "  Where-Object { ($_.Name -match 'tuffcode') -or ($_.Name -eq 'crashpad_handler.exe' -and $_.ExecutablePath -match 'tuffcode') } |",
-          '  Select-Object ProcessId, Name, WorkingSetSize, CommandLine | ConvertTo-Json -Compress',
+          "  Select-Object ProcessId, Name, WorkingSetSize, CommandLine, @{Name='PrivateBytes';Expression={$priv[[int]$_.ProcessId]}} |",
+          '  ConvertTo-Json -Compress',
         ].join('\n')
       : [
           "$ErrorActionPreference = 'SilentlyContinue'",
+          ...privateTable,
           `$dir = '${installDir.replaceAll("'", "''")}'`,
           'Get-CimInstance Win32_Process |',
           '  Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dir) } |',
-          '  Select-Object ProcessId, Name, WorkingSetSize, CommandLine | ConvertTo-Json -Compress',
+          "  Select-Object ProcessId, Name, WorkingSetSize, CommandLine, @{Name='PrivateBytes';Expression={$priv[[int]$_.ProcessId]}} |",
+          '  ConvertTo-Json -Compress',
         ].join('\n');
   const output = execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
     encoding: 'utf8',
@@ -101,9 +129,33 @@ function sampleWindows() {
   return rows.map((row) => ({
     pid: row.ProcessId,
     name: row.Name,
+    command: row.CommandLine ?? '',
     role: roleOf(row.CommandLine ?? ''),
     workingSetMb: Math.round((row.WorkingSetSize / (1024 * 1024)) * 10) / 10,
+    privateMb:
+      typeof row.PrivateBytes === 'number'
+        ? Math.round((row.PrivateBytes / (1024 * 1024)) * 10) / 10
+        : null,
   }));
+}
+
+/** Sums the unshared resident pages of one process: USS on Linux. */
+function posixPrivateMb(pid) {
+  let kb = 0;
+  let found = false;
+  try {
+    const rollup = readFileSync(`/proc/${String(pid)}/smaps_rollup`, 'utf8');
+    for (const line of rollup.split('\n')) {
+      const match = /^(?:Private_Clean|Private_Dirty):\s+(\d+) kB/.exec(line);
+      if (match === null) continue;
+      kb += Number(match[1]);
+      found = true;
+    }
+  } catch {
+    // A process can exit between the list and the rollup read.
+    return null;
+  }
+  return found ? Math.round((kb / 1024) * 10) / 10 : null;
 }
 
 function samplePosix() {
@@ -135,12 +187,26 @@ function samplePosix() {
     .map((row) => ({
       pid: row.pid,
       name: row.executable.split('/').pop() ?? row.executable,
+      command: row.command,
       role: roleOf(row.command),
       workingSetMb: Math.round((row.rss / 1024) * 10) / 10,
+      privateMb: posixPrivateMb(row.pid),
     }));
 }
 
 const sample = process.platform === 'win32' ? sampleWindows : samplePosix;
+
+/**
+ * Samples once more when a process exited between the list and its private read, so a
+ * departing crashpad handler cannot fail the private budget on a technicality.
+ */
+async function sampleWithPrivate() {
+  const rows = sample();
+  if (rows.every((row) => row.privateMb !== null)) return rows;
+  await sleep(300);
+  const retried = sample();
+  return retried.length === 0 ? rows : retried;
+}
 
 /** Chunks that the browser fetches before the first paint: the entry script plus modulepreload. */
 function initialChunks() {
@@ -179,6 +245,358 @@ function serverBundleSize() {
   const bundle = join(root, 'packages', 'server', 'dist', 'server.js');
   if (!existsSync(bundle)) return null;
   return Math.round((statSync(bundle).size / (1024 * 1024)) * 100) / 100;
+}
+
+/** True when something already accepts connections on a local port. */
+function portInUse(port) {
+  return new Promise((done) => {
+    const socket = connect({ host: '127.0.0.1', port });
+    const settle = (value) => {
+      socket.destroy();
+      done(value);
+    };
+    socket.once('connect', () => settle(true));
+    socket.once('error', () => settle(false));
+    socket.setTimeout(500, () => settle(false));
+  });
+}
+
+async function inspectorTargets(port) {
+  const response = await fetch(`http://127.0.0.1:${String(port)}/json/list`, {
+    signal: AbortSignal.timeout(1500),
+  });
+  if (!response.ok) throw new Error(`inspector answered HTTP ${String(response.status)}`);
+  return response.json();
+}
+
+/** One CDP or Node inspector session, with a hard timeout on every call. */
+function rpcSession(webSocketUrl) {
+  const socket = new WebSocket(webSocketUrl);
+  const pending = new Map();
+  let nextId = 0;
+  let opened = false;
+  const fail = () => {
+    for (const entry of pending.values()) entry.reject(new Error('the session closed'));
+    pending.clear();
+  };
+  socket.addEventListener('close', fail);
+  socket.addEventListener('error', fail);
+  socket.addEventListener('message', (event) => {
+    let message;
+    try {
+      message = JSON.parse(event.data);
+    } catch {
+      return;
+    }
+    const entry = pending.get(message.id);
+    if (entry === undefined) return;
+    pending.delete(message.id);
+    entry.resolve(message);
+  });
+  const ready = new Promise((resolveReady, rejectReady) => {
+    const timer = setTimeout(
+      () => rejectReady(new Error('the endpoint did not accept a connection')),
+      3000,
+    );
+    socket.addEventListener(
+      'open',
+      () => {
+        clearTimeout(timer);
+        opened = true;
+        resolveReady();
+      },
+      { once: true },
+    );
+  });
+  const send = (method, params) =>
+    new Promise((resolveSend, rejectSend) => {
+      if (!opened) {
+        rejectSend(new Error('the session is not open'));
+        return;
+      }
+      const id = ++nextId;
+      const timer = setTimeout(() => {
+        if (!pending.delete(id)) return;
+        rejectSend(new Error(`${method} timed out`));
+      }, 3000);
+      pending.set(id, {
+        resolve: (message) => {
+          clearTimeout(timer);
+          resolveSend(message);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          rejectSend(error);
+        },
+      });
+      try {
+        socket.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        pending.delete(id);
+        clearTimeout(timer);
+        rejectSend(error);
+      }
+    });
+  return {
+    ready,
+    send,
+    close: () => {
+      try {
+        socket.close();
+      } catch {
+        // already closed
+      }
+    },
+  };
+}
+
+async function evaluateInSession(session, expression) {
+  const response = await session.send('Runtime.evaluate', {
+    expression,
+    returnByValue: true,
+    awaitPromise: false,
+  });
+  const details = response.result?.exceptionDetails;
+  if (details !== undefined) {
+    throw new Error(details.text ?? 'the expression threw');
+  }
+  return response.result?.result?.value;
+}
+
+/**
+ * Closes an inspector this run opened, but only after it answers as the expected pid.
+ * A foreign inspector on the same port is left alone. The reply never arrives because
+ * closing the inspector drops the connection, so the call is not awaited.
+ */
+async function closeInspector(port, pid) {
+  let session = null;
+  try {
+    const targets = await inspectorTargets(port);
+    const target = targets[0];
+    if (target === undefined) return;
+    session = rpcSession(target.webSocketDebuggerUrl);
+    await session.ready;
+    const actual = await evaluateInSession(session, 'process.pid');
+    if (actual !== pid) return;
+    session
+      .send('Runtime.evaluate', {
+        expression:
+          "(() => { const module = process.getBuiltinModule?.('node:inspector'); module?.close(); return 'closed'; })()",
+      })
+      .catch(() => {});
+    await sleep(150);
+  } catch {
+    // The port may already be closed, which is the outcome this wants.
+  } finally {
+    session?.close();
+  }
+}
+
+/** Reads heapUsed over an inspector that must answer as the given pid. */
+async function readNodeHeap(port, pid) {
+  const targets = await inspectorTargets(port);
+  const target = targets[0];
+  if (target === undefined) throw new Error('the inspector lists no target');
+  const session = rpcSession(target.webSocketDebuggerUrl);
+  try {
+    await session.ready;
+    const actual = await evaluateInSession(session, 'process.pid');
+    if (actual !== pid) {
+      const error = new Error(
+        `the inspector on port ${String(port)} belongs to pid ${String(actual)}`,
+      );
+      error.foreign = true;
+      throw error;
+    }
+    const heapUsed = await evaluateInSession(session, 'process.memoryUsage().heapUsed');
+    if (typeof heapUsed !== 'number') throw new Error('heapUsed was not a number');
+    return Math.round((heapUsed / (1024 * 1024)) * 10) / 10;
+  } finally {
+    session.close();
+  }
+}
+
+/**
+ * Reads heapUsed from a Node process. The plan decides whether to connect to an
+ * inspector the app opened or to open one with SIGUSR1; a Chromium role never reaches
+ * this function. An occupied port is connected to first, because the pid check tells
+ * the app's own inspector apart from a foreign one.
+ */
+async function nodeHeapMb(row) {
+  const plan = heapProbePlan(row);
+  if (plan.action === 'skip') return { heapMb: null, note: plan.note };
+
+  try {
+    return { heapMb: await readNodeHeap(plan.port, row.pid), note: null };
+  } catch (error) {
+    if (error.foreign === true) {
+      return { heapMb: null, note: error.message };
+    }
+    if (plan.action !== 'signal') {
+      return { heapMb: null, note: error instanceof Error ? error.message : String(error) };
+    }
+    if (await portInUse(plan.port)) {
+      return {
+        heapMb: null,
+        note: `port ${String(plan.port)} answered but not as pid ${String(row.pid)}`,
+      };
+    }
+  }
+
+  try {
+    // Node opens its inspector on SIGUSR1. Only main and the Node server utility reach
+    // here, and both are Node processes.
+    process.kill(row.pid, 'SIGUSR1');
+  } catch {
+    return { heapMb: null, note: 'the process could not be signalled' };
+  }
+  const deadline = Date.now() + 3000;
+  let listening = false;
+  while (Date.now() < deadline) {
+    if (await portInUse(plan.port)) {
+      listening = true;
+      break;
+    }
+    await sleep(100);
+  }
+  if (!listening) {
+    // The signal may have landed late; close only an inspector that answers as this pid.
+    await closeInspector(plan.port, row.pid);
+    return { heapMb: null, note: `the inspector did not open on port ${String(plan.port)}` };
+  }
+  try {
+    return { heapMb: await readNodeHeap(plan.port, row.pid), note: null };
+  } catch (error) {
+    return { heapMb: null, note: error instanceof Error ? error.message : String(error) };
+  } finally {
+    await closeInspector(plan.port, row.pid);
+  }
+}
+
+/** The renderer's DevTools port: the launch flag, else the port file in the user data dir. */
+function devtoolsPort(rows) {
+  const mainRow = rows.find((row) => row.role === 'main');
+  const flag = /--remote-debugging-port=(\d+)/.exec(mainRow?.command ?? '');
+  if (flag !== null && Number(flag[1]) > 0) return Number(flag[1]);
+  const dirs = [];
+  if (profile !== null) dirs.push(profile.userData);
+  if (mainRow !== undefined && process.platform !== 'win32') {
+    try {
+      const environ = readFileSync(`/proc/${String(mainRow.pid)}/environ`, 'utf8');
+      const match = /\0TUFFCODE_USER_DATA=([^\0]+)\0/.exec(environ);
+      if (match !== null) dirs.push(match[1]);
+    } catch {
+      // The main process may have exited between sampling and discovery.
+    }
+  }
+  for (const row of rows) {
+    const match = /--user-data-dir=("[^"]+"|\S+)/.exec(row.command ?? '');
+    if (match !== null) dirs.push(match[1].replaceAll('"', ''));
+  }
+  for (const dir of dirs) {
+    const file = join(dir, 'DevToolsActivePort');
+    if (!existsSync(file)) continue;
+    const port = Number(readFileSync(file, 'utf8').split('\n')[0]);
+    if (Number.isInteger(port) && port > 0) return port;
+  }
+  return null;
+}
+
+/** Reads JSHeapUsedSize from the renderer page over CDP. */
+async function rendererHeapMb(rows) {
+  const port = devtoolsPort(rows);
+  if (port === null) {
+    return {
+      heapMb: null,
+      note: 'no DevTools endpoint; start the app with --remote-debugging-port=0',
+    };
+  }
+  let session = null;
+  try {
+    const response = await fetch(`http://127.0.0.1:${String(port)}/json/list`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    const targets = await response.json();
+    const pages = targets.filter((target) => target.type === 'page');
+    const page = pages.find((target) => target.url.includes('index.html')) ?? pages[0];
+    if (page === undefined) throw new Error('DevTools lists no page target');
+    session = rpcSession(page.webSocketDebuggerUrl);
+    await session.ready;
+    await session.send('Performance.enable', {});
+    const metrics = await session.send('Performance.getMetrics', {});
+    const heap = metrics.result?.metrics?.find((metric) => metric.name === 'JSHeapUsedSize');
+    if (heap === undefined) throw new Error('JSHeapUsedSize is missing');
+    return { heapMb: Math.round((heap.value / (1024 * 1024)) * 10) / 10, note: null };
+  } catch (error) {
+    return { heapMb: null, note: error instanceof Error ? error.message : String(error) };
+  } finally {
+    session?.close();
+  }
+}
+
+/**
+ * Adds heapMb and heapNote to the rows that run app JavaScript. Main and server are
+ * measured one after the other because both use the default inspector port.
+ */
+async function attachHeaps(rows) {
+  if (rows.length === 0) return;
+  for (const row of rows) {
+    if (row.role === 'renderer') continue;
+    if (row.role !== 'main' && row.role !== 'server') {
+      // Chromium helpers have no Node heap to read, and SIGUSR1 would terminate them.
+      row.heapMb = null;
+      row.heapNote = `${row.role} is not a Node process`;
+      continue;
+    }
+    const measured = await nodeHeapMb(row);
+    row.heapMb = measured.heapMb;
+    row.heapNote = measured.note;
+  }
+  const renderer = await rendererHeapMb(rows);
+  let rendererSeen = false;
+  for (const row of rows) {
+    if (row.role !== 'renderer') continue;
+    // The page target belongs to one renderer process. A second renderer, which only
+    // exists when a view is docked, is left unmeasured rather than given that number.
+    row.heapMb = rendererSeen ? null : renderer.heapMb;
+    row.heapNote = rendererSeen ? 'a second renderer process was not measured' : renderer.note;
+    rendererSeen = true;
+  }
+}
+
+/** Loads a saved process list so the budgets can be exercised without a running app. */
+function loadSample(path) {
+  const parsed = JSON.parse(readFileSync(resolve(path), 'utf8'));
+  const rows = Array.isArray(parsed) ? parsed : parsed.processes;
+  if (!Array.isArray(rows)) {
+    throw new Error('bench-memory: the sample file has no process list');
+  }
+  return rows.map((row, index) => {
+    const pid = Number(row.pid);
+    const workingSetMb = Number(row.workingSetMb);
+    const privateMb =
+      row.privateMb === null || row.privateMb === undefined ? null : Number(row.privateMb);
+    const heapMb = row.heapMb === null || row.heapMb === undefined ? null : Number(row.heapMb);
+    if (!Number.isInteger(pid) || !Number.isFinite(workingSetMb)) {
+      throw new Error(`bench-memory: sample row ${String(index)} needs a pid and workingSetMb`);
+    }
+    if (privateMb !== null && !Number.isFinite(privateMb)) {
+      throw new Error(`bench-memory: sample row ${String(index)} has an invalid privateMb`);
+    }
+    if (heapMb !== null && !Number.isFinite(heapMb)) {
+      throw new Error(`bench-memory: sample row ${String(index)} has an invalid heapMb`);
+    }
+    return {
+      pid,
+      name: typeof row.name === 'string' ? row.name : 'sample',
+      command: typeof row.command === 'string' ? row.command : '',
+      role: typeof row.role === 'string' ? row.role : 'main',
+      workingSetMb,
+      privateMb,
+      heapMb,
+      heapNote: heapMb === null ? 'not in the sample' : null,
+    };
+  });
 }
 
 /** Waits until the server the app spawned answers /health, and returns the elapsed ms. */
@@ -251,7 +669,9 @@ function createProfile() {
 }
 
 async function launchAndTime(profile) {
-  const child = spawn(exePath, [], {
+  // The renderer only exposes CDP when the port is set at launch. Port 0 lets Chromium
+  // pick one and record it in DevToolsActivePort under the user data directory.
+  const child = spawn(exePath, ['--remote-debugging-port=0'], {
     env: {
       ...process.env,
       TUFFCODE_HOME: profile.home,
@@ -275,6 +695,11 @@ let idleProcesses = [];
 let keptChild = null;
 let profile = null;
 
+if (synthetic && exePath !== null) {
+  console.error('bench-memory: --sample and --exe cannot be combined');
+  process.exit(1);
+}
+
 if (exePath !== null) {
   if (!existsSync(exePath)) {
     console.error(`bench-memory: no executable at ${exePath}`);
@@ -289,7 +714,7 @@ if (exePath !== null) {
     if (run === runs) {
       keptChild = launched.child;
       await sleep(idleSeconds * 1000);
-      idleProcesses = sample();
+      idleProcesses = await sampleWithPrivate();
     } else {
       stop(launched.child);
       await waitForExit(launched.child.pid);
@@ -297,7 +722,14 @@ if (exePath !== null) {
   }
 }
 
-if (keptChild === null) {
+if (synthetic) {
+  try {
+    idleProcesses = loadSample(sampleFile);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+} else if (keptChild === null) {
   const before = sample();
   if (before.length === 0) {
     // A headless gate has no app to sample; the size budgets still run.
@@ -307,25 +739,39 @@ if (keptChild === null) {
     }
   } else {
     await sleep(idleSeconds * 1000);
-    idleProcesses = sample();
+    idleProcesses = await sampleWithPrivate();
   }
 }
 
-const totalMb =
-  Math.round(idleProcesses.reduce((sum, row) => sum + row.workingSetMb, 0) * 10) / 10;
+if (!synthetic) await attachHeaps(idleProcesses);
+
+const roundMb = (value) => Math.round(value * 10) / 10;
+const totalWorkingSetMb =
+  idleProcesses.length === 0
+    ? 0
+    : roundMb(idleProcesses.reduce((sum, row) => sum + row.workingSetMb, 0));
+const privateRows = idleProcesses.filter((row) => typeof row.privateMb === 'number');
+const totalPrivateMb =
+  idleProcesses.length > 0 && privateRows.length === idleProcesses.length
+    ? roundMb(privateRows.reduce((sum, row) => sum + row.privateMb, 0))
+    : null;
 const chunks = chunkSizes();
 const initial = initialChunks();
 const largest = initial[0] ?? chunks[0];
 const firstLaunchMs = startRuns[0] ?? null;
 const warmRunsMs = startRuns.slice(1);
 const warmSorted = warmRunsMs.toSorted((a, b) => a - b);
-const warmMedianMs =
-  warmSorted.length === 0 ? null : warmSorted[Math.floor(warmSorted.length / 2)];
+const warmMedianMs = warmSorted.length === 0 ? null : warmSorted[Math.floor(warmSorted.length / 2)];
 
 const report = {
   idleSeconds,
+  synthetic,
   processCount: idleProcesses.length,
-  totalWorkingSetMb: totalMb,
+  totalPrivateMb,
+  privateBudgetMb: maxPrivateMb,
+  totalWorkingSetMb,
+  workingSetGated: false,
+  heapBudgetMb: maxHeapMb,
   processes: idleProcesses,
   firstLaunchMs,
   warmRunsMs,
@@ -340,6 +786,20 @@ const report = {
   chunks: chunks.slice(0, 15),
 };
 
+/**
+ * The recorded framework floor is a Linux USS measurement. Printing it on Windows would
+ * compare two different counters, so each platform gets its own line.
+ */
+function privateFloorNote() {
+  if (process.platform === 'linux') {
+    return `  blank Electron 44.11.5 window on Linux: ${LINUX_BLANK_ELECTRON_PRIVATE_MB.toFixed(1)} MB private (USS); Tuffcode measured ${LINUX_WITH_THREAD_PRIVATE_MB.toFixed(1)} MB with a thread open and ${LINUX_WITHOUT_THREAD_PRIVATE_MB.toFixed(1)} MB with none`;
+  }
+  if (process.platform === 'win32') {
+    return '  no Windows private-bytes floor is recorded; compare this total with the previous run on the same host';
+  }
+  return '  no private-bytes floor is recorded for this platform';
+}
+
 /** One line per exceeded budget; memory and startup metrics only count when measured. */
 function budgetViolations() {
   const violations = [];
@@ -348,7 +808,28 @@ function budgetViolations() {
     if (value <= limit) return;
     violations.push(`bench-memory: over budget: ${label} ${value} ${unit} > ${limit} ${unit}`);
   };
-  if (idleProcesses.length > 0) compare('total working set', totalMb, maxTotalMb, 'MB');
+  if (idleProcesses.length > 0) {
+    if (totalPrivateMb === null) {
+      violations.push(
+        'bench-memory: private bytes were not measured for every process; the private budget could not run',
+      );
+    } else if (totalPrivateMb > maxPrivateMb) {
+      const breakdown = idleProcesses
+        .map((row) => `${row.role} ${String(row.privateMb)} MB (pid ${String(row.pid)})`)
+        .join(', ');
+      violations.push(
+        [
+          `bench-memory: over budget: total private ${String(totalPrivateMb)} MB > ${String(maxPrivateMb)} MB`,
+          `  private by process: ${breakdown}`,
+          privateFloorNote(),
+        ].join('\n'),
+      );
+    }
+    for (const row of idleProcesses) {
+      if (typeof row.heapMb !== 'number') continue;
+      compare(`${row.role} (pid ${String(row.pid)}) JS heap`, row.heapMb, maxHeapMb, 'MB');
+    }
+  }
   if (initial.length === 0) {
     violations.push('bench-memory: no built renderer chunks found; run a build first');
   }
@@ -365,18 +846,37 @@ if (keptChild !== null) stop(keptChild);
 if (json) {
   console.log(JSON.stringify(report, null, 2));
 } else {
-  console.log(`Idle after ${String(idleSeconds)}s, ${String(idleProcesses.length)} processes`);
+  if (synthetic) {
+    console.log(`Synthetic sample, ${String(idleProcesses.length)} processes`);
+  } else {
+    console.log(`Idle after ${String(idleSeconds)}s, ${String(idleProcesses.length)} processes`);
+  }
+  console.log(
+    `  ${'pid'.padStart(7)}  ${'working set'.padStart(11)}  ${'private'.padStart(9)}  ${'heap'.padStart(7)}  role      name`,
+  );
   for (const row of report.processes) {
+    const heap = typeof row.heapMb === 'number' ? `${String(row.heapMb)} MB` : 'n/a';
     console.log(
-      `  ${String(row.pid).padStart(7)}  ${String(row.workingSetMb).padStart(8)} MB  ${row.role.padEnd(9)} ${row.name}`,
+      `  ${String(row.pid).padStart(7)}  ${`${String(row.workingSetMb)} MB`.padStart(11)}  ${`${String(row.privateMb)} MB`.padStart(9)}  ${heap.padStart(7)}  ${row.role.padEnd(9)} ${row.name}`,
     );
   }
   console.log(
-    `  total${' '.repeat(12)}${String(totalMb).padStart(8)} MB  budget ${String(maxTotalMb)} MB (stretch 400)`,
+    `  total private${' '.repeat(6)}${`${String(totalPrivateMb ?? 'n/a')} MB`.padStart(11)}  budget ${String(maxPrivateMb)} MB (gated)`,
   );
+  console.log(
+    `  total working set${' '.repeat(2)}${`${String(totalWorkingSetMb)} MB`.padStart(11)}  reported, not gated`,
+  );
+  console.log(`  JS heap ceiling ${String(maxHeapMb)} MB per process (main, server, renderer)`);
+  for (const row of report.processes) {
+    if (typeof row.heapMb === 'number') continue;
+    if (row.role !== 'main' && row.role !== 'server' && row.role !== 'renderer') continue;
+    console.log(`  heap not measured: ${row.role} (pid ${String(row.pid)}): ${row.heapNote}`);
+  }
   if (firstLaunchMs !== null) {
     console.log('');
-    console.log(`First launch: ${String(firstLaunchMs)} ms (budget ${String(maxFirstLaunchMs)} ms)`);
+    console.log(
+      `First launch: ${String(firstLaunchMs)} ms (budget ${String(maxFirstLaunchMs)} ms)`,
+    );
     console.log(
       `Warm starts: ${warmRunsMs.map(String).join(', ')} ms, median ${String(warmMedianMs)} ms (budget ${String(maxWarmMedianMs)} ms)`,
     );
