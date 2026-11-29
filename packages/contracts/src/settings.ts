@@ -9,7 +9,7 @@ export type Theme = ThemeId;
 export const LogLevelSchema = z.enum(['debug', 'info', 'warn', 'error']);
 export type LogLevel = z.infer<typeof LogLevelSchema>;
 
-export const UpdateChannelSchema = z.enum(['stable', 'beta']);
+export const UpdateChannelSchema = z.enum(['stable', 'beta', 'nightly']);
 export type UpdateChannel = z.infer<typeof UpdateChannelSchema>;
 
 export const InterfaceSizeSchema = z.enum(['compact', 'default', 'comfortable']);

@@ -11,7 +11,7 @@ const { autoUpdater } = electronUpdater;
 export const DISABLE_UPDATES_ENV = 'TUFFCODE_DISABLE_UPDATES';
 
 /** The release channel a build follows; mirrors the stored `updateChannel` setting. */
-export type UpdateChannel = 'stable' | 'beta';
+export type UpdateChannel = 'stable' | 'beta' | 'nightly';
 
 /** electron-updater's name for the feed that carries published releases. */
 const STABLE_FEED = 'latest';
@@ -73,7 +73,7 @@ export function storedUpdateChannel(dbFile: string): UpdateChannel {
     const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('updateChannel');
     if (row === undefined) return 'stable';
     const stored: unknown = JSON.parse(String(row['value']));
-    return stored === 'beta' ? 'beta' : 'stable';
+    return stored === 'beta' || stored === 'nightly' ? stored : 'stable';
   } catch {
     return 'stable';
   } finally {
@@ -86,14 +86,43 @@ export function resolveUpdateChannel(options: UpdaterOptions = {}): UpdateChanne
   return options.channel ?? storedUpdateChannel(options.dbFile ?? dbPath());
 }
 
+/** The electron-updater settings one channel maps to. */
+export interface UpdateChannelFeed {
+  /** Feed name; electron-updater appends the platform suffix (`-linux`, `-mac`). */
+  feed: string;
+  allowPrerelease: boolean;
+  allowDowngrade: boolean;
+}
+
+/**
+ * The channel-to-feed mapping. It takes only the channel: electron-updater's GitHub
+ * provider selects the release tag from the published releases, so no tag name can
+ * change the feed. Nightly releases are per-version semver prereleases such as
+ * `v0.3.3-nightly.20261129`, never a rolling tag named `nightly`.
+ */
+export function updateChannelFeed(channel: UpdateChannel): UpdateChannelFeed {
+  return {
+    feed: channel === 'stable' ? STABLE_FEED : channel,
+    allowPrerelease: channel !== 'stable',
+    allowDowngrade: channel !== 'stable',
+  };
+}
+
 /**
  * Points electron-updater at the channel before a check. Stable reads the published
- * `latest` feed and refuses prereleases; beta allows them, so prerelease builds are
- * offered alongside published ones.
+ * `latest` feed, refuses prereleases and refuses downgrades. Beta and nightly allow
+ * both, so prerelease builds are offered alongside published ones; the channel name
+ * becomes the feed file electron-updater fetches (`beta-linux.yml`, `nightly-linux.yml`
+ * on Linux and `beta.yml`, `nightly.yml` on Windows).
  */
 export function applyUpdateChannel(channel: UpdateChannel): void {
-  autoUpdater.allowPrerelease = channel === 'beta';
-  autoUpdater.channel = channel === 'beta' ? 'beta' : STABLE_FEED;
+  const mapping = updateChannelFeed(channel);
+  autoUpdater.allowPrerelease = mapping.allowPrerelease;
+  autoUpdater.channel = mapping.feed;
+  // The channel setter always turns allowDowngrade on, and electron-updater's own doc
+  // says to set it explicitly afterwards. Without this line a stable client accepts a
+  // lower version: "downgrade is allowed" in the packaged 0.3.3 log.
+  autoUpdater.allowDowngrade = mapping.allowDowngrade;
 }
 
 async function promptRestart(version: string, window: BrowserWindow | null): Promise<void> {
@@ -121,18 +150,32 @@ export async function checkNow(options: UpdaterOptions = {}): Promise<UpdateChec
   }
 
   try {
-    applyUpdateChannel(resolveUpdateChannel(options));
+    const channel = resolveUpdateChannel(options);
+    applyUpdateChannel(channel);
     const result = await autoUpdater.checkForUpdates();
     if (result === null) {
       return { status: 'unavailable', version: null, detail: BUSY_DETAIL, checkedAt };
     }
     const version = result.updateInfo.version;
     const current = app.getVersion();
-    if (version !== current) {
+    // electron-updater decides availability itself. On a channel that refuses downgrades,
+    // a lower feed version comes back with isUpdateAvailable false while updateInfo still
+    // names it; reporting that as available would promise a download that never starts.
+    if (result.isUpdateAvailable) {
       return {
         status: 'available',
         version,
         detail: `Tuffcode ${version} is available.`,
+        checkedAt,
+      };
+    }
+    if (version !== current) {
+      return {
+        status: 'current',
+        version: current,
+        detail:
+          `Tuffcode ${current} is newer than the latest ${channel} release, ` +
+          `${version}; no update is offered.`,
         checkedAt,
       };
     }
