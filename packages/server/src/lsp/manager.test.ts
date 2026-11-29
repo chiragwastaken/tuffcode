@@ -589,8 +589,8 @@ describe('createLspManager', () => {
     const first = await manager.diagnosticsFor({ worktree: root, filePath: fileA, text: 'a' });
     const second = await manager.diagnosticsFor({ worktree: root, filePath: fileB, text: 'b' });
 
-    expect(first[0]?.message).toBe('a');
-    expect(second[0]?.message).toBe('b');
+    expect(first?.[0]?.message).toBe('a');
+    expect(second?.[0]?.message).toBe('b');
     await manager.dispose();
   });
 
