@@ -74,6 +74,10 @@ describe('bind interface discovery', () => {
     const cases: InterfaceMap[] = [
       { veth1234: [{ address: '10.20.0.1', family: 'IPv4' }] },
       { 'br-abcd1234': [{ address: '10.20.0.1', family: 'IPv4' }] },
+      { podman0: [{ address: '10.88.0.1', family: 'IPv4' }] },
+      { cni0: [{ address: '10.88.1.1', family: 'IPv4' }] },
+      { 'flannel.1': [{ address: '10.244.0.1', family: 'IPv4' }] },
+      { 'kube-ipvs0': [{ address: '10.96.0.1', family: 'IPv4' }] },
       { tun0: [{ address: '10.20.0.1', family: 'IPv4' }] },
     ];
     for (const map of cases) expect(discoverInterfaces(map)[0]?.class).toBe('virtual');
