@@ -53,7 +53,11 @@ import {
   shouldRunCliInProcess,
   spawnCli,
 } from './cli';
-import { createShutdownController, installShutdownSignalHandlers } from './lifecycle';
+import {
+  createShutdownController,
+  handleSystemShutdown,
+  installShutdownSignalHandlers,
+} from './lifecycle';
 import { createApplicationMenu } from './menu';
 import { createSecretStore, type SecretStatus } from './secrets';
 import {
@@ -615,8 +619,12 @@ if (cliArgv !== undefined) {
         // register after ready: from here the drain above owns the signal, and a second
         // one is ignored instead of starting another teardown.
         installShutdownSignalHandlers(process, shutdown.request);
-        // Electron on Linux reports a system shutdown only through powerMonitor.
-        powerMonitor.on('shutdown', () => shutdown.request('powerMonitor'));
+        // Electron on Linux reports a system shutdown only through powerMonitor. Its
+        // listener gets an Event even though the installed types omit it; the helper calls
+        // preventDefault so Electron holds the logind delay for the drain.
+        powerMonitor.on('shutdown', (event?: unknown) =>
+          handleSystemShutdown(shutdown.request, event),
+        );
         return bootstrapApplication();
       })
       .catch((error: unknown) => {

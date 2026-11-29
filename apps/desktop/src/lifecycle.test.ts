@@ -4,6 +4,7 @@ import type { UtilityProcess } from 'electron';
 import { describe, expect, it, vi, type Mock } from 'vitest';
 import {
   createShutdownController,
+  handleSystemShutdown,
   installShutdownSignalHandlers,
   type ShutdownController,
 } from './lifecycle';
@@ -76,6 +77,33 @@ describe('createShutdownController', () => {
 
     expect(harness.calls).toEqual(['stopServer', 'quit']);
     expect(harness.stopServer).toHaveBeenCalledExactlyOnceWith(harness.server);
+  });
+
+  it('prevents the default powerMonitor shutdown and starts one drain', async () => {
+    const event = { preventDefault: vi.fn() };
+    const stopped = Promise.withResolvers<void>();
+    const harness = createHarness({ stop: () => stopped.promise });
+
+    handleSystemShutdown(harness.controller.request, event);
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(harness.stopServer).toHaveBeenCalledTimes(1);
+
+    // A second system shutdown event must not start another teardown.
+    handleSystemShutdown(harness.controller.request, event);
+    expect(harness.stopServer).toHaveBeenCalledTimes(1);
+
+    stopped.resolve();
+    await harness.quitCalled;
+    expect(harness.quit).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not throw when powerMonitor passes no event', async () => {
+    const harness = createHarness();
+
+    expect(() => handleSystemShutdown(harness.controller.request)).not.toThrow();
+    expect(() => handleSystemShutdown(harness.controller.request, {})).not.toThrow();
+    expect(harness.stopServer).toHaveBeenCalledTimes(1);
+    await harness.quitCalled;
   });
 
   it('runs the same stop-then-quit sequence for a signal and a window close', async () => {

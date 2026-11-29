@@ -41,6 +41,21 @@ export function installShutdownSignalHandlers(
   }
 }
 
+function isPreventableEvent(value: unknown): value is { preventDefault: () => void } {
+  if (typeof value !== 'object' || value === null || !('preventDefault' in value)) return false;
+  return typeof value.preventDefault === 'function';
+}
+
+/**
+ * Electron 44 passes an Event to `powerMonitor`'s shutdown listener and only delays the
+ * logind shutdown when the handler calls `preventDefault()`. The installed types omit the
+ * argument, so check it at runtime: a future Electron that passes nothing must not throw.
+ */
+export function handleSystemShutdown(request: (source: string) => void, event?: unknown): void {
+  if (isPreventableEvent(event)) event.preventDefault();
+  request('powerMonitor');
+}
+
 /**
  * Owns the one shutdown path for the app. The window close (`before-quit`), SIGTERM,
  * SIGINT, SIGHUP and `powerMonitor`'s shutdown all call into it, so they stop the
