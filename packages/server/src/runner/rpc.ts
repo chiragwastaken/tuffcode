@@ -21,6 +21,10 @@ export function createRunnerHandlers(deps: RunnerHandlerDeps): RpcHandlers {
     await deps.runner.interrupt(id);
     return {};
   });
+  handlers.set('threads.sendNow', async (params) => {
+    const { id } = params as RpcParams<'threads.sendNow'>;
+    return deps.runner.sendNow(id);
+  });
   handlers.set('threads.steer', (params) => {
     const { id, turnId, text } = params as RpcParams<'threads.steer'>;
     // The runner answers with ids; the RPC result also carries the `accepted` literal
