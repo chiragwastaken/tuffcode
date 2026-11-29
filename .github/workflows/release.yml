@@ -211,7 +211,14 @@ jobs:
           for name in latest.yml latest-linux.yml; do
             grep -qx "$name" <<<"$assets" || { echo "::error::missing $name"; missing=1; }
           done
-          [ "$(grep -c '\.blockmap$' <<<"$assets")" -ge 2 ] || { echo "::error::expected a blockmap per platform"; missing=1; }
+          # electron-builder packs Linux blockmaps inside the artifacts: the
+          # AppImage manifest entry carries blockMapSize and the deb has none, so
+          # exactly one external blockmap exists, for the Windows exe.
+          grep -Eq '^Tuffcode-Setup-.*\.exe\.blockmap$' <<<"$assets" || { echo "::error::missing the installer blockmap"; missing=1; }
+          if grep -Eq '\.(AppImage|deb)\.blockmap$' <<<"$assets"; then
+            echo "::error::Linux blockmaps are embedded, not external assets"
+            missing=1
+          fi
           [ "$missing" -eq 0 ] || exit 1
 
           # electron-updater stores the digest as base64 of the raw SHA-512, so
@@ -242,6 +249,18 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --clobber
           verify_manifest latest.yml
           verify_manifest latest-linux.yml
+
+          # The Linux update metadata must keep the AppImage's embedded blockmap,
+          # and a deb entry must never claim one. This catches a manifest that
+          # lost the map even when the checksum still matches.
+          if ! awk '/url:/ { app = ($0 ~ /\.AppImage$/) } app && /blockMapSize:/ { found = 1 } END { exit(found ? 0 : 1) }' latest-linux.yml; then
+            echo "::error::latest-linux.yml has no blockMapSize for the AppImage"
+            exit 1
+          fi
+          if awk '/url:/ { deb = ($0 ~ /\.deb$/) } deb && /blockMapSize:/ { found = 1 } END { exit(found ? 1 : 0) }' latest-linux.yml; then
+            echo "::error::latest-linux.yml claims a blockMapSize for the deb"
+            exit 1
+          fi
 
       # A draft is invisible to users and to electron-updater. Publishing gets
       # its own step after the upload and the checksum check. An already
