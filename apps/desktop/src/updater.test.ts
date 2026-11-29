@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -96,7 +96,20 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-const enabledOptions = { env: {}, packaged: true, channel: 'stable' as const };
+/** Mirrors the fpm target, which writes the package type into resources/package-type. */
+function resourcesWithPackageType(type: string): string {
+  const dir = mkdtempSync(join(tmpdir(), 'tuffcode-resources-'));
+  tempDirs.push(dir);
+  writeFileSync(join(dir, 'package-type'), type);
+  return dir;
+}
+
+const enabledOptions = {
+  env: {},
+  packaged: true,
+  platform: 'win32' as const,
+  channel: 'stable' as const,
+};
 
 beforeEach(() => {
   updaterMock.handlers.clear();
@@ -113,20 +126,106 @@ beforeEach(() => {
 });
 
 describe('updaterEnabled', () => {
-  it('is on for a packaged build with no opt-out flag', () => {
-    expect(updaterEnabled({ env: {}, packaged: true })).toBe(true);
+  const appImageEnv = { APPIMAGE: '/tmp/Tuffcode.AppImage' };
+
+  it('is on for a packaged Windows build with no opt-out flag', () => {
+    expect(updaterEnabled({ env: {}, packaged: true, platform: 'win32' })).toBe(true);
   });
 
-  it('is off when TUFFCODE_DISABLE_UPDATES is 1', () => {
-    expect(updaterEnabled({ env: { TUFFCODE_DISABLE_UPDATES: '1' }, packaged: true })).toBe(false);
+  it('is off for an unpackaged Windows build', () => {
+    expect(updaterEnabled({ env: {}, packaged: false, platform: 'win32' })).toBe(false);
+  });
+
+  it('is off for a packaged Windows build with the opt-out flag', () => {
+    expect(
+      updaterEnabled({ env: { TUFFCODE_DISABLE_UPDATES: '1' }, packaged: true, platform: 'win32' }),
+    ).toBe(false);
+  });
+
+  it('ignores any other value of the opt-out flag', () => {
+    expect(
+      updaterEnabled({ env: { TUFFCODE_DISABLE_UPDATES: '0' }, packaged: true, platform: 'win32' }),
+    ).toBe(true);
+  });
+
+  it('is on for a packaged Linux AppImage', () => {
+    expect(updaterEnabled({ env: appImageEnv, packaged: true, platform: 'linux' })).toBe(true);
+  });
+
+  it('is off for a packaged Linux AppImage with the opt-out flag', () => {
+    expect(
+      updaterEnabled({
+        env: { ...appImageEnv, TUFFCODE_DISABLE_UPDATES: '1' },
+        packaged: true,
+        platform: 'linux',
+      }),
+    ).toBe(false);
+  });
+
+  it('is on for a packaged Linux deb', () => {
+    expect(
+      updaterEnabled({
+        env: {},
+        packaged: true,
+        platform: 'linux',
+        resourcesPath: resourcesWithPackageType('deb'),
+      }),
+    ).toBe(true);
+  });
+
+  it('trims the package type written by the fpm target', () => {
+    expect(
+      updaterEnabled({
+        env: {},
+        packaged: true,
+        platform: 'linux',
+        resourcesPath: resourcesWithPackageType('deb\n'),
+      }),
+    ).toBe(true);
+  });
+
+  it('is off for a packaged Linux deb with the opt-out flag', () => {
+    expect(
+      updaterEnabled({
+        env: { TUFFCODE_DISABLE_UPDATES: '1' },
+        packaged: true,
+        platform: 'linux',
+        resourcesPath: resourcesWithPackageType('deb'),
+      }),
+    ).toBe(false);
+  });
+
+  it('is off for a packaged Linux build that is neither an AppImage nor a deb', () => {
+    expect(updaterEnabled({ env: {}, packaged: true, platform: 'linux' })).toBe(false);
+  });
+
+  it('is off for a packaged Linux build with neither marker and the opt-out flag', () => {
+    expect(
+      updaterEnabled({
+        env: { TUFFCODE_DISABLE_UPDATES: '1' },
+        packaged: true,
+        platform: 'linux',
+      }),
+    ).toBe(false);
+  });
+
+  it('is off for a packaged Linux build whose package type is not deb', () => {
+    expect(
+      updaterEnabled({
+        env: {},
+        packaged: true,
+        platform: 'linux',
+        resourcesPath: resourcesWithPackageType('rpm'),
+      }),
+    ).toBe(false);
+  });
+
+  it('is off for an empty APPIMAGE value', () => {
+    expect(updaterEnabled({ env: { APPIMAGE: '' }, packaged: true, platform: 'linux' })).toBe(false);
   });
 
   it('is off outside a packaged build even without the opt-out flag', () => {
     expect(updaterEnabled({ env: {}, packaged: false })).toBe(false);
-  });
-
-  it('ignores any other value of the opt-out flag', () => {
-    expect(updaterEnabled({ env: { TUFFCODE_DISABLE_UPDATES: '0' }, packaged: true })).toBe(true);
   });
 });
 
@@ -234,7 +333,7 @@ describe('checkNow', () => {
     updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.2.0' } });
     const dbFile = settingsDb([['updateChannel', '"beta"']]);
 
-    await checkNow({ env: {}, packaged: true, dbFile });
+    await checkNow({ env: {}, packaged: true, platform: 'win32', dbFile });
 
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(true);
     expect(updaterMock.autoUpdater.channel).toBe('beta');
@@ -247,7 +346,7 @@ describe('checkNow', () => {
     updaterMock.autoUpdater.channel = 'beta';
     const dbFile = settingsDb([['updateChannel', '"stable"']]);
 
-    await checkNow({ env: {}, packaged: true, dbFile });
+    await checkNow({ env: {}, packaged: true, platform: 'win32', dbFile });
 
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(false);
     expect(updaterMock.autoUpdater.channel).toBe('latest');
@@ -280,6 +379,75 @@ describe('checkNow', () => {
     expect(outcome.detail).toBe('An update check is already in progress.');
   });
 
+  it('reports unavailable and never touches the feed for a Linux build with no installer', async () => {
+    const outcome = await checkNow({ env: {}, packaged: true, platform: 'linux' });
+
+    expect(outcome.status).toBe('unavailable');
+    expect(outcome.version).toBeNull();
+    expect(outcome.detail).toBe(
+      'This Linux build cannot update itself. To update, install a newer AppImage or deb when one is available.',
+    );
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+  });
+
+  it('names the package type in the unavailable detail', async () => {
+    const outcome = await checkNow({
+      env: {},
+      packaged: true,
+      platform: 'linux',
+      resourcesPath: resourcesWithPackageType('rpm'),
+    });
+
+    expect(outcome.status).toBe('unavailable');
+    expect(outcome.detail).toBe(
+      'This rpm package cannot update itself. To update, install a newer AppImage or deb when one is available.',
+    );
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+  });
+
+  it('reports the disabled detail and skips the feed for a Linux AppImage with the opt-out', async () => {
+    const outcome = await checkNow({
+      env: { APPIMAGE: '/tmp/Tuffcode.AppImage', TUFFCODE_DISABLE_UPDATES: '1' },
+      packaged: true,
+      platform: 'linux',
+    });
+
+    expect(outcome.status).toBe('unavailable');
+    expect(outcome.detail).toBe('Updates are disabled in this build.');
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+  });
+
+  it('checks for a Linux deb package', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+
+    const outcome = await checkNow({
+      env: {},
+      packaged: true,
+      platform: 'linux',
+      resourcesPath: resourcesWithPackageType('deb'),
+      channel: 'stable',
+    });
+
+    expect(outcome.status).toBe('current');
+    expect(updaterMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks for a Linux AppImage', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+
+    const outcome = await checkNow({
+      env: { APPIMAGE: '/tmp/Tuffcode.AppImage' },
+      packaged: true,
+      platform: 'linux',
+      channel: 'stable',
+    });
+
+    expect(outcome.status).toBe('current');
+    expect(updaterMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+  });
+
   it('reports the failure message when the feed throws', async () => {
     updaterMock.autoUpdater.checkForUpdates.mockRejectedValue(new Error('network down'));
 
@@ -308,12 +476,29 @@ describe('setupUpdater', () => {
     expect(updaterMock.autoUpdater.autoInstallOnAppQuit).toBe(true);
   });
 
-  it('does nothing when updates are disabled', () => {
-    const { logger } = createLogger();
+  it('does nothing when updates are disabled', async () => {
+    const { logger, calls } = createLogger();
     setupUpdater(logger, { env: { TUFFCODE_DISABLE_UPDATES: '1' }, packaged: true });
+
+    await vi.advanceTimersByTimeAsync(5000);
 
     expect(updaterMock.autoUpdater.autoDownload).toBe(false);
     expect(updaterMock.handlers.size).toBe(0);
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
+  });
+
+  it('starts no feed check for a Linux build that cannot install updates', async () => {
+    const { logger, calls } = createLogger();
+    setupUpdater(logger, { env: {}, packaged: true, platform: 'linux' });
+
+    await vi.advanceTimersByTimeAsync(5000);
+
+    expect(updaterMock.autoUpdater.autoDownload).toBe(false);
+    expect(updaterMock.handlers.size).toBe(0);
+    expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+    expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+    expect(calls).toEqual([]);
   });
 
   it('offers a restart once the download lands and installs on Restart now', async () => {
@@ -392,7 +577,7 @@ describe('setupUpdater', () => {
     const { logger } = createLogger();
     updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
     const dbFile = settingsDb([['updateChannel', '"beta"']]);
-    setupUpdater(logger, { env: {}, packaged: true, dbFile });
+    setupUpdater(logger, { env: {}, packaged: true, platform: 'win32', dbFile });
 
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(true);
     expect(updaterMock.autoUpdater.channel).toBe('beta');
@@ -405,7 +590,7 @@ describe('setupUpdater', () => {
     const { logger } = createLogger();
     updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
     const dbFile = settingsDb([['updateChannel', '"stable"']]);
-    setupUpdater(logger, { env: {}, packaged: true, dbFile });
+    setupUpdater(logger, { env: {}, packaged: true, platform: 'win32', dbFile });
 
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(false);
     expect(updaterMock.autoUpdater.channel).toBe('latest');
