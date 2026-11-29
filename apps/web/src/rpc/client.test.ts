@@ -286,6 +286,96 @@ describe('rpc client', () => {
     client.close();
   });
 
+  it('dials exactly one socket for one manual Reconnect', () => {
+    const client = createClient();
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    client.reconnect();
+
+    expect(FakeSocket.instances).toHaveLength(2);
+    client.close();
+  });
+
+  it('does not dial when a signed-out device presses Reconnect', async () => {
+    vi.useFakeTimers();
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: async () => false,
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.isSignedOut()).toBe(true);
+    const created = FakeSocket.instances.length;
+
+    client.reconnect();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(FakeSocket.instances).toHaveLength(created);
+    client.close();
+  });
+
+  it('does not let a probe that resolves after Reconnect dial a second socket', async () => {
+    vi.useFakeTimers();
+    let resolveProbe: (authenticated: boolean) => void = () => undefined;
+    const probe = new Promise<boolean>((resolve) => {
+      resolveProbe = resolve;
+    });
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: () => probe,
+    });
+    const first = lastSocket();
+    first.open();
+    first.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    client.reconnect();
+    expect(FakeSocket.instances).toHaveLength(2);
+
+    resolveProbe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(FakeSocket.instances).toHaveLength(2);
+    client.close();
+  });
+
+  it('still reconnects after a normal transport failure', async () => {
+    vi.useFakeTimers();
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: async () => true,
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(FakeSocket.instances).toHaveLength(2);
+    client.close();
+  });
+
   it('drops an invalid event frame and signals a protocol error', () => {
     const statuses: string[] = [];
     const client = createClient();

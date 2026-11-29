@@ -255,7 +255,9 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
   }
 
   function scheduleReconnect(): void {
-    if (closedByUser || signedOut || reconnectTimer) return;
+    // `socket !== null` covers the probe that resolves after a manual Reconnect: the
+    // manual dial is live, so the probe's scheduled dial must not queue a second one.
+    if (closedByUser || signedOut || reconnectTimer || socket !== null) return;
     const delay = reconnectDelay(attempt, jitter());
     attempt += 1;
     reconnectTimer = setTimeout(() => {
@@ -379,7 +381,11 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
   }
 
   function connect(): void {
-    if (closedByUser || signedOut) return;
+    // One socket at a time. A second dial would overwrite `socket` and leave the first
+    // one's handlers attached, so its late onclose would settle the new socket's pending
+    // map. The manual Reconnect and the auth probe can both ask for a dial; the first
+    // one wins and the other is a no-op.
+    if (closedByUser || signedOut || socket !== null) return;
     emitStatus('connecting');
 
     let next: RpcSocket;
@@ -410,8 +416,11 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
     };
 
     next.onclose = () => {
+      // A socket that was already replaced must not touch the live one: settling here
+      // would fail the current socket's in-flight requests and schedule a third dial.
+      if (socket !== next) return;
       stopHeartbeat();
-      if (socket === next) socket = null;
+      socket = null;
       if (closedByUser) {
         emitStatus('closed');
         return;
@@ -429,6 +438,12 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
    */
   function resetConnection(): void {
     if (closedByUser) return;
+    // A dial queued before this reset (the auth probe schedules one) must not outlive
+    // it: the caller is replacing the socket now, and a late dial would race that.
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
     stopHeartbeat();
     const current = socket;
     socket = null;
@@ -552,11 +567,12 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
 
   /**
    * The manual Reconnect action: drop the current socket and dial now instead of
-   * waiting out the backoff. When #141 lands, this guard must also include its
-   * `signedOut` flag so a revoked phone cannot resurrect itself from this button.
+   * waiting out the backoff. A signed-out device is terminal, so the button must not
+   * revive it; resetConnection clears a dial queued before the click and the second
+   * clear drops the one it just scheduled, so only the manual dial remains.
    */
   function reconnect(): void {
-    if (closedByUser) return;
+    if (closedByUser || signedOut) return;
     attempt = 0;
     resetConnection();
     if (reconnectTimer !== null) {
