@@ -90,6 +90,51 @@ export function formatPercent(percent: number): string {
   return `${Math.round(clampPercent(percent) * 100)}%`;
 }
 
+export interface SpendThresholds {
+  warnUsdPerThread: number;
+  warnUsdPerDay: number;
+}
+
+export interface SpendWarningState {
+  thread: boolean;
+  day: boolean;
+}
+
+/**
+ * Formats USD without turning a sub-cent or unknown value into `$0.00`. A known zero
+ * stays `$0.00`; a positive value under a cent reads `<$0.01`; null, NaN and negative
+ * values read `Unknown`.
+ */
+export function formatUsd(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 'Unknown';
+  if (value === 0) return '$0.00';
+  if (value < 0.01) return '<$0.01';
+  return `$${value.toFixed(2)}`;
+}
+
+/**
+ * Which soft thresholds are met. A 0 threshold is off, and an unknown total cannot warn.
+ * These warnings never block a turn.
+ */
+export function spendWarnings(input: {
+  threadUsd: number | null;
+  todayUsd: number | null;
+  warnUsdPerThread: number;
+  warnUsdPerDay: number;
+}): SpendWarningState {
+  const thread =
+    input.warnUsdPerThread > 0 &&
+    input.threadUsd !== null &&
+    Number.isFinite(input.threadUsd) &&
+    input.threadUsd >= input.warnUsdPerThread;
+  const day =
+    input.warnUsdPerDay > 0 &&
+    input.todayUsd !== null &&
+    Number.isFinite(input.todayUsd) &&
+    input.todayUsd >= input.warnUsdPerDay;
+  return { thread, day };
+}
+
 /**
  * Segment rows keep one decimal below 10%: 130 of 33k tokens is 0.4%, and the
  * integer formatter would print the same `0%` for every small section.

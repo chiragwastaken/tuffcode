@@ -29,12 +29,21 @@ export interface TurnUsageTotal {
   costUsd: number | null;
 }
 
+/** App-wide totals for the local day: known cost, total tokens, and turn count. */
+export interface TodayUsageTotal {
+  usd: number;
+  tokens: number;
+  turns: number;
+}
+
 export interface TurnUsageRepo {
   /** Replaces the row for one turn; cumulative usage frames must not be summed. */
   upsert(input: TurnUsageInput): TurnUsageRecord;
   get(turnId: string): TurnUsageRecord | undefined;
   listByThread(threadId: string): TurnUsageRecord[];
   totalByThread(threadId: string): TurnUsageTotal;
+  /** Sums every thread's rows created on the local day of `now`. */
+  todayTotals(now?: Date): TodayUsageTotal;
 }
 
 const COLUMNS =
@@ -93,6 +102,13 @@ export function createTurnUsageRepo(db: DatabaseSync): TurnUsageRepo {
       SUM(cost_usd) AS cost_usd
     FROM turn_usage WHERE thread_id = ?
   `);
+  const selectToday = db.prepare(`
+    SELECT
+      COUNT(*) AS turns,
+      COALESCE(SUM(input_tokens + output_tokens + reasoning_output_tokens), 0) AS tokens,
+      COALESCE(SUM(cost_usd), 0) AS usd
+    FROM turn_usage WHERE created_at >= ?
+  `);
 
   function get(turnId: string): TurnUsageRecord | undefined {
     const row = selectOne.get(turnId);
@@ -130,6 +146,15 @@ export function createTurnUsageRepo(db: DatabaseSync): TurnUsageRepo {
         outputTokens: integer(row, 'output_tokens'),
         reasoningOutputTokens: integer(row, 'reasoning_output_tokens'),
         costUsd: nullableInteger(row, 'cost_usd'),
+      };
+    },
+    todayTotals: (now = new Date()) => {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+      const row = asRow(selectToday.get(start));
+      return {
+        turns: integer(row, 'turns'),
+        tokens: integer(row, 'tokens'),
+        usd: integer(row, 'usd'),
       };
     },
   };
