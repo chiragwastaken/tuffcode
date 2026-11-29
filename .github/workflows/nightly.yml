@@ -76,9 +76,19 @@ jobs:
       # main today. PR #50 moves them into electron-builder.yml with the same
       # names, so the assets do not move when it lands. --publish never keeps
       # electron-builder away from GitHub; the publish job owns the tag.
+      # Main has no linux icon set yet: PR #50 adds resources/icons, and until
+      # it lands electron-builder falls back to win.icon (icon.ico), which its
+      # icon tool rejects with 'Unsupported input format ".ico"'. Point at the
+      # 512 PNG that exists today, and stop overriding once the set is present
+      # so the artifact gets every size.
       - name: Build AppImage and deb
         run: |
+          icon=()
+          if [ ! -d apps/desktop/resources/icons ]; then
+            icon=(-c.linux.icon="$PWD/apps/web/public/icons/icon-512.png")
+          fi
           pnpm --filter @tuffcode/desktop exec electron-builder --linux AppImage deb --publish never \
+            "${icon[@]}" \
             -c.publish.channel=$NIGHTLY_CHANNEL \
             -c.linux.executableName=tuffcode \
             -c.appImage.artifactName='Tuffcode-${version}-${arch}.AppImage' \
@@ -232,7 +242,11 @@ jobs:
 
       # build:win is --publish never but hardcodes the default channel, so the
       # installer is built the same way with the nightly channel manifest.
+      # shell: bash is required: the default shell on windows-latest is pwsh,
+      # which treats the backslash continuation as an argument and fails with
+      # 'Unknown argument: \' (run 46289861339).
       - name: Build NSIS installer
+        shell: bash
         env:
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
