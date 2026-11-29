@@ -1,8 +1,11 @@
 import type { AdapterSession, Message, ServerEvent } from '@tuffcode/contracts';
 import { AdapterUnavailableError, RPC_METHODS, methods } from '@tuffcode/contracts';
+import { cacheRoot } from '@tuffcode/shared';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createCommandHandlers } from './commands/handlers.js';
+import type { TurnUsageInput } from './db/repos/turn-usage.js';
 import { createEventBus, type EventBus } from './events.js';
 import { RpcError } from './errors.js';
 import { createProvidersService } from './providers/service.js';
@@ -78,6 +81,87 @@ const DEFERRED = [
 ];
 
 const TERMINAL = ['terminal.open', 'terminal.input', 'terminal.resize', 'terminal.close'];
+
+/** Seeds a project and a thread for the usage tests; the fixture owns the database. */
+function seedUsageThread(ctx: TestContext, threadId: string): void {
+  const now = new Date().toISOString();
+  ctx.repos.projects.add({
+    id: `prj_${threadId}`,
+    name: threadId,
+    path: join(ctx.env.root, threadId),
+    defaultBranch: 'main',
+    createdAt: now,
+  });
+  ctx.repos.threads.create({
+    id: threadId,
+    projectId: `prj_${threadId}`,
+    parentThreadId: null,
+    title: threadId,
+    providerId: 'prv_test',
+    modelId: 'model-x',
+    executionMode: 'work',
+    permissionMode: 'ask',
+    status: 'idle',
+    worktreePath: null,
+    branch: null,
+    baseBranch: null,
+    createdAt: now,
+    updatedAt: now,
+  });
+}
+
+/** Seeds one usage row, with a turn because the table references it. */
+function seedUsage(
+  ctx: TestContext,
+  threadId: string,
+  turnId: string,
+  overrides: Partial<TurnUsageInput> = {},
+): void {
+  const now = new Date().toISOString();
+  ctx.repos.turns.create({
+    id: turnId,
+    threadId,
+    status: 'running',
+    injectedIds: [],
+    createdAt: now,
+  });
+  ctx.repos.turnUsage.upsert({
+    turnId,
+    threadId,
+    providerId: 'prv_test',
+    modelId: 'model-x',
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+    costUsd: null,
+    costSource: 'unknown',
+    createdAt: now,
+    ...overrides,
+  });
+}
+
+/** Writes the cached models.dev index the handler reads for cache savings. */
+function writePriceIndex(): void {
+  mkdirSync(cacheRoot(), { recursive: true });
+  writeFileSync(
+    join(cacheRoot(), 'models-dev.json'),
+    JSON.stringify({
+      fetchedAt: Date.now(),
+      index: {
+        'model-x': {
+          c: 128000,
+          o: 8192,
+          t: true,
+          r: false,
+          v: false,
+          p: { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 },
+        },
+      },
+    }),
+  );
+}
 
 interface HandlersFixture {
   ctx: TestContext;
@@ -416,6 +500,120 @@ describe('rpc registry', () => {
     });
     expect(missing.ok).toBe(false);
     if (!missing.ok) expect(missing.error.code).toBe('not-found');
+  });
+
+  it('computes cache savings from the cached price and never for a reported cost', async () => {
+    const { ctx, handlers } = fixture();
+    seedUsageThread(ctx, 'thr_savings');
+    writePriceIndex();
+    seedUsage(ctx, 'thr_savings', 'turn_saving', {
+      inputTokens: 1_000_000,
+      cachedInputTokens: 400_000,
+    });
+    seedUsage(ctx, 'thr_savings', 'turn_reported', {
+      inputTokens: 1_000_000,
+      cachedInputTokens: 400_000,
+      costUsd: 0.5,
+      costSource: 'reported',
+    });
+
+    const response = await dispatch(handlers, {
+      id: 'savings',
+      method: 'usage.get',
+      params: { threadId: 'thr_savings' },
+    });
+    expect(response.ok).toBe(true);
+    if (response.ok) {
+      const result = response.result as {
+        turns: { turnId: string; cacheSavingsUsd: number | null }[];
+        total: { costUsd: number | null; cacheSavingsUsd: number | null };
+      };
+      const saving = result.turns.find((turn) => turn.turnId === 'turn_saving');
+      const reported = result.turns.find((turn) => turn.turnId === 'turn_reported');
+      expect(saving?.cacheSavingsUsd).toBeCloseTo(0.36);
+      expect(reported?.cacheSavingsUsd).toBeNull();
+      expect(result.total.costUsd).toBe(0.5);
+      expect(result.total.cacheSavingsUsd).toBeCloseTo(0.36);
+    }
+  });
+
+  it('returns null cache savings when the price is unknown', async () => {
+    const { ctx, handlers } = fixture();
+    seedUsageThread(ctx, 'thr_no_price');
+    seedUsage(ctx, 'thr_no_price', 'turn_no_price', { cachedInputTokens: 400_000 });
+
+    const response = await dispatch(handlers, {
+      id: 'no-price',
+      method: 'usage.get',
+      params: { threadId: 'thr_no_price' },
+    });
+    expect(response.ok).toBe(true);
+    if (response.ok) {
+      const result = response.result as {
+        turns: { cacheSavingsUsd: number | null }[];
+        total: { cacheSavingsUsd: number | null };
+      };
+      expect(result.turns[0]?.cacheSavingsUsd).toBeNull();
+      expect(result.total.cacheSavingsUsd).toBeNull();
+    }
+  });
+
+  it('returns the app-wide day total and excludes yesterday', async () => {
+    const { ctx, handlers } = fixture();
+    seedUsageThread(ctx, 'thr_day');
+    seedUsageThread(ctx, 'thr_day_2');
+    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    seedUsage(ctx, 'thr_day', 'turn_day_1', {
+      inputTokens: 10,
+      outputTokens: 2,
+      reasoningOutputTokens: 1,
+      costUsd: 0.2,
+      costSource: 'reported',
+    });
+    seedUsage(ctx, 'thr_day_2', 'turn_day_2', {
+      inputTokens: 20,
+      outputTokens: 3,
+      reasoningOutputTokens: 1,
+      costUsd: 0.3,
+      costSource: 'reported',
+    });
+    seedUsage(ctx, 'thr_day', 'turn_yesterday', {
+      inputTokens: 999,
+      costUsd: 9,
+      costSource: 'reported',
+      createdAt: yesterday,
+    });
+
+    const response = await dispatch(handlers, {
+      id: 'day',
+      method: 'usage.get',
+      params: { threadId: 'thr_day' },
+    });
+    expect(response.ok).toBe(true);
+    if (response.ok) {
+      const result = response.result as {
+        today: { usd: number; tokens: number; turns: number };
+      };
+      expect(result.today).toEqual({ usd: 0.5, tokens: 37, turns: 2 });
+    }
+  });
+
+  it('returns zero day totals for a thread with no usage', async () => {
+    const { ctx, handlers } = fixture();
+    seedUsageThread(ctx, 'thr_empty');
+
+    const response = await dispatch(handlers, {
+      id: 'empty',
+      method: 'usage.get',
+      params: { threadId: 'thr_empty' },
+    });
+    expect(response.ok).toBe(true);
+    if (response.ok) {
+      const result = response.result as {
+        today: { usd: number; tokens: number; turns: number };
+      };
+      expect(result.today).toEqual({ usd: 0, tokens: 0, turns: 0 });
+    }
   });
 
   it('returns a turn id from threads.send while the run is still in flight', async () => {
