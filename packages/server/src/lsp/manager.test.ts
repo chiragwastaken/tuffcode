@@ -474,8 +474,11 @@ describe('createLspManager', () => {
       timeoutMs: 20_000,
     });
 
-    await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 1;' });
+    // Same text inside the 5 second window is one run; changed text re-runs tsc.
+    await manager.diagnosticsFor({ worktree: root, filePath, text: '' });
     expect(runCommand).toHaveBeenCalledTimes(1);
+    await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 1;' });
+    expect(runCommand).toHaveBeenCalledTimes(2);
     await manager.dispose();
   });
 
@@ -652,6 +655,181 @@ describe('createLspManager', () => {
     });
     expect(retry?.[0]?.message).toBe('b');
     expect(spawned).toHaveLength(2);
+    await manager.dispose();
+  });
+
+  it('coalesces published diagnostics into one per-file summary', async () => {
+    const root = await tempWorktree();
+    const filePath = join(await realpath(root), 'a.ts');
+    const summaries: {
+      worktree: string;
+      files: { path: string; errors: number; warnings: number; sources: string[] }[];
+    }[] = [];
+    const { spawn } = createSpawn(defaultScript);
+    const manager = createManager({
+      resolveCommand: lspOnly,
+      spawn,
+      exitGraceMs: 0,
+      onSummary: (summary) => summaries.push(summary),
+    });
+
+    await manager.diagnosticsFor({ worktree: root, filePath, text: 'const a = 1;' });
+    await vi.waitFor(() => {
+      expect(summaries.length).toBeGreaterThan(0);
+    });
+
+    expect(summaries.at(-1)?.files).toEqual([
+      { path: 'a.ts', errors: 1, warnings: 0, sources: ['typescript'] },
+    ]);
+    expect(manager.summaryFor(root).files).toEqual(summaries.at(-1)?.files);
+    await manager.dispose();
+  });
+
+  it('counts only severity 2 as a warning in the summary', async () => {
+    const root = await tempWorktree();
+    const filePath = join(await realpath(root), 'a.ts');
+    const script: Script = (message, state) => {
+      const id = message['id'];
+      const params = message['params'] as TextDocumentParams | undefined;
+      const uri = params?.textDocument?.uri ?? '';
+      const version = params?.textDocument?.version ?? 1;
+      switch (message['method']) {
+        case 'initialize':
+          if (typeof id === 'number') {
+            state.stdout.emit('data', frameOf({ jsonrpc: '2.0', id, result: { capabilities: {} } }));
+          }
+          return;
+        case 'textDocument/didOpen':
+        case 'textDocument/didChange':
+          state.stdout.emit(
+            'data',
+            frameOf({
+              jsonrpc: '2.0',
+              method: 'textDocument/publishDiagnostics',
+              params: {
+                uri,
+                version,
+                diagnostics: [
+                  { range: { start: { line: 0, character: 0 } }, severity: 1, message: 'error' },
+                  { range: { start: { line: 1, character: 0 } }, severity: 2, message: 'warning' },
+                  { range: { start: { line: 2, character: 0 } }, severity: 3, message: 'info' },
+                ],
+              },
+            }),
+          );
+          return;
+        case 'shutdown':
+          if (typeof id === 'number') {
+            state.stdout.emit('data', frameOf({ jsonrpc: '2.0', id, result: null }));
+          }
+          return;
+        default:
+          return;
+      }
+    };
+    const summaries: { files: { path: string; errors: number; warnings: number }[] }[] = [];
+    const { spawn } = createSpawn(script);
+    const manager = createLspManager({
+      resolveCommand: lspOnly,
+      spawn,
+      exitGraceMs: 0,
+      onSummary: (summary) => summaries.push(summary),
+    });
+
+    await manager.diagnosticsFor({ worktree: root, filePath, text: 'x' });
+    await vi.waitFor(() => {
+      expect(summaries.length).toBeGreaterThan(0);
+    });
+
+    expect(summaries.at(-1)?.files).toEqual([
+      { path: 'a.ts', errors: 1, warnings: 1, sources: ['typescript'] },
+    ]);
+    await manager.dispose();
+  });
+
+  it('labels the summary from the provider, not the page-supplied source', async () => {
+    const root = await tempWorktree();
+    const filePath = join(await realpath(root), 'a.ts');
+    const script: Script = (message, state) => {
+      const id = message['id'];
+      const params = message['params'] as TextDocumentParams | undefined;
+      const uri = params?.textDocument?.uri ?? '';
+      const version = params?.textDocument?.version ?? 1;
+      switch (message['method']) {
+        case 'initialize':
+          if (typeof id === 'number') {
+            state.stdout.emit('data', frameOf({ jsonrpc: '2.0', id, result: { capabilities: {} } }));
+          }
+          return;
+        case 'textDocument/didOpen':
+        case 'textDocument/didChange':
+          state.stdout.emit(
+            'data',
+            frameOf({
+              jsonrpc: '2.0',
+              method: 'textDocument/publishDiagnostics',
+              params: {
+                uri,
+                version,
+                // A server claiming to be tsc must not be labelled tsc.
+                diagnostics: [
+                  {
+                    range: { start: { line: 0, character: 0 } },
+                    severity: 1,
+                    message: 'spoofed',
+                    source: 'tsc',
+                  },
+                ],
+              },
+            }),
+          );
+          return;
+        case 'shutdown':
+          if (typeof id === 'number') {
+            state.stdout.emit('data', frameOf({ jsonrpc: '2.0', id, result: null }));
+          }
+          return;
+        default:
+          return;
+      }
+    };
+    const summaries: { files: { path: string; sources: string[] }[] }[] = [];
+    const { spawn } = createSpawn(script);
+    const manager = createManager({
+      resolveCommand: lspOnly,
+      spawn,
+      exitGraceMs: 0,
+      onSummary: (summary) => summaries.push(summary),
+    });
+
+    await manager.diagnosticsFor({ worktree: root, filePath, text: 'x' });
+    await vi.waitFor(() => {
+      expect(summaries.length).toBeGreaterThan(0);
+    });
+    expect(summaries.at(-1)?.files[0]?.sources).toEqual(['typescript']);
+    await manager.dispose();
+  });
+
+  it('records the tsc provider label for a command fallback', async () => {
+    const root = await tempWorktree();
+    const filePath = join(await realpath(root), 'src', 'a.ts');
+    const stdout = "src/a.ts(1,1): error TS2322: boom\n";
+    const runCommand = vi.fn(async () => ({ stdout }));
+    const summaries: { files: { path: string; sources: string[] }[] }[] = [];
+    const { spawn } = createSpawn(defaultScript);
+    const manager = createManager({
+      resolveCommand: tscOnly,
+      spawn,
+      runCommand,
+      exitGraceMs: 0,
+      onSummary: (summary) => summaries.push(summary),
+    });
+
+    await manager.diagnosticsFor({ worktree: root, filePath, text: '' });
+    await vi.waitFor(() => {
+      expect(summaries.length).toBeGreaterThan(0);
+    });
+    expect(summaries.at(-1)?.files[0]?.sources).toEqual(['tsc']);
     await manager.dispose();
   });
 

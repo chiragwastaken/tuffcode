@@ -780,6 +780,12 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     params: {},
     result: { path: 'C:/Users/Hp/AppData/Local/Tuffcode/logs/diagnostics.zip' },
   },
+  'diagnostics.get': {
+    params: { threadId: 'thr_1' },
+    result: {
+      files: [{ path: 'src/a.ts', errors: 2, warnings: 1, sources: ['typescript'] }],
+    },
+  },
 };
 
 const expectedMethods: RpcMethod[] = [
@@ -809,6 +815,7 @@ const expectedMethods: RpcMethod[] = [
   'council.start',
   'council.status',
   'diagnostics.export',
+  'diagnostics.get',
   'diff.get',
   'files.read',
   'files.tree',
@@ -955,8 +962,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 94 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(94);
+  it('exposes exactly 95 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(95);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);

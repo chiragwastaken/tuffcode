@@ -17,6 +17,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type FormEven
 import { toast } from 'sonner';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { badgeFor, NO_DIAGNOSTICS } from './diagnostics-badge';
 import { DIFF_LINE_MENU, type ActionContext } from '../actions';
 import { useActionPorts } from '../menu/action-context';
 import { useMenu } from '../menu/Menu';
@@ -76,6 +77,7 @@ function DiffPanelBody({ threadId, onOpenInTerminal }: DiffPanelProps) {
   const menu = useMenu();
   const ports = useActionPorts();
   const theme = useAppStore((state) => state.settings?.theme);
+  const diagnostics = useAppStore((state) => state.diagnostics[threadId] ?? NO_DIAGNOSTICS);
 
   const [checkpointId, setCheckpointId] = useState<string | null>(null);
   const [savingCheckpoint, setSavingCheckpoint] = useState(false);
@@ -475,6 +477,24 @@ function DiffPanelBody({ threadId, onOpenInTerminal }: DiffPanelProps) {
                   {selectedMeta.label}
                 </span>
               ) : null}
+              {(() => {
+                const badge = badgeFor(diagnostics, selectedFile.path);
+                if (badge === null) return null;
+                return (
+                  <span
+                    className="flex shrink-0 items-center gap-1.5 text-2xs tabular-nums"
+                    data-testid="diff-diagnostics-badge"
+                    title={`${badge.errors} errors, ${badge.warnings} warnings`}
+                  >
+                    {badge.errors > 0 ? (
+                      <span className="text-error-foreground">{badge.errors}E</span>
+                    ) : null}
+                    {badge.warnings > 0 ? (
+                      <span className="text-muted-foreground">{badge.warnings}W</span>
+                    ) : null}
+                  </span>
+                );
+              })()}
               <span className="ml-auto flex shrink-0 items-center gap-1.5 text-2xs tabular-nums">
                 <span className="text-success-foreground">+{selectedFile.additions}</span>
                 <span className="text-error-foreground">-{selectedFile.deletions}</span>
