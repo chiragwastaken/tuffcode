@@ -554,9 +554,8 @@ function readBootstrap(port: number, secrets: SecretStatus): BootstrapInfo | nul
 }
 
 let lockReleased = false;
-let updateInstallPending = false;
 
-/** Releases the lock once so an updater-spawned build can take it while this one exits. */
+/** Releases the lock once, at will-quit, so an updater-spawned build can take it. */
 function releaseLockForInstall(): void {
   if (lockReleased) return;
   lockReleased = true;
@@ -632,9 +631,6 @@ async function bootstrapApplication(): Promise<void> {
     getWindow: () => mainWindow,
     checkOnStart: checkUpdatesOnStart(dbPath()),
     releaseLock: releaseLockForInstall,
-    onUpdateReady: () => {
-      updateInstallPending = true;
-    },
   });
   logger.info('main process ready', { port: running.port });
 }
@@ -777,10 +773,8 @@ async function startApplication(): Promise<void> {
   app.on('before-quit', (event) => {
     // Explicit Quit always stops the server, from the tray, a hidden window or the menu.
     // The shared controller owns the drain; this flag only stops the close handler
-    // from hiding the window on the way out. An install on quit runs inside
-    // electron-updater's quit handler, after this event, so release the lock first.
+    // from hiding the window on the way out.
     isQuitting = true;
-    if (updateInstallPending) releaseLockForInstall();
     if (shutdown.interceptQuit()) event.preventDefault();
   });
 

@@ -3,6 +3,7 @@ import {
   LOCK_RETRY_ATTEMPTS,
   LOCK_RETRY_DELAY_MS,
   acquireSingleInstanceLock,
+  isAppImageLaunch,
   isUpdaterRelaunch,
 } from './instance-lock';
 
@@ -26,6 +27,17 @@ describe('isUpdaterRelaunch', () => {
   it('is false for an ordinary launch', () => {
     expect(isUpdaterRelaunch({})).toBe(false);
     expect(isUpdaterRelaunch({ APPIMAGE_SILENT_INSTALL: '1' })).toBe(false);
+  });
+});
+
+describe('isAppImageLaunch', () => {
+  it('is true when APPIMAGE names the running file', () => {
+    expect(isAppImageLaunch({ APPIMAGE: '/tmp/Tuffcode-0.3.3-x86_64.AppImage' })).toBe(true);
+  });
+
+  it('is false for a deb, NSIS or unpackaged launch', () => {
+    expect(isAppImageLaunch({})).toBe(false);
+    expect(isAppImageLaunch({ APPIMAGE: '  ' })).toBe(false);
   });
 });
 

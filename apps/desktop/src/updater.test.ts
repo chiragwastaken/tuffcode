@@ -22,17 +22,46 @@ import {
   type UpdateChannel,
 } from './updater';
 
-const appMock = vi.hoisted(() => ({
-  isPackaged: true,
-  getVersion: vi.fn<() => string>(),
-  releaseSingleInstanceLock: vi.fn<() => void>(),
-}));
+const appMock = vi.hoisted(() => {
+  const handlers = new Map<string, () => void>();
+  return {
+    isPackaged: true,
+    getVersion: vi.fn<() => string>(),
+    releaseSingleInstanceLock: vi.fn<() => void>(),
+    handlers,
+    on: (event: string, handler: () => void): void => {
+      handlers.set(event, handler);
+    },
+  };
+});
+
+const electronAutoUpdaterMock = vi.hoisted(() => {
+  const handlers = new Map<string, () => void>();
+  return {
+    handlers,
+    once: (event: string, handler: () => void): void => {
+      handlers.set(event, handler);
+    },
+    emit: (event: string): void => {
+      const handler = handlers.get(event);
+      handlers.delete(event);
+      handler?.();
+    },
+    clear: (): void => {
+      handlers.clear();
+    },
+  };
+});
 
 const dialogMock = vi.hoisted(() => ({
   showMessageBox: vi.fn<() => Promise<{ response: number }>>(),
 }));
 
-vi.mock('electron', () => ({ app: appMock, dialog: dialogMock }));
+vi.mock('electron', () => ({
+  app: appMock,
+  autoUpdater: electronAutoUpdaterMock,
+  dialog: dialogMock,
+}));
 
 const updaterMock = vi.hoisted(() => {
   const handlers = new Map<string, (payload: unknown) => void>();
@@ -136,8 +165,21 @@ const enabledOptions = {
   channel: 'stable' as const,
 };
 
+const appImageOptions = {
+  env: { APPIMAGE: '/tmp/Tuffcode-0.3.3-x86_64.AppImage' },
+  packaged: true,
+  platform: 'linux' as const,
+  channel: 'stable' as const,
+};
+
+function willQuit(): void {
+  appMock.handlers.get('will-quit')?.();
+}
+
 beforeEach(() => {
   updaterMock.handlers.clear();
+  appMock.handlers.clear();
+  electronAutoUpdaterMock.clear();
   updaterMock.autoUpdater.autoDownload = false;
   updaterMock.autoUpdater.autoInstallOnAppQuit = false;
   // Reset the channel first: its setter turns allowDowngrade on, so the flags are
@@ -823,58 +865,113 @@ describe('setupUpdater', () => {
     expect(updaterMock.autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1);
   });
 
-  it('releases the single instance lock before installing', async () => {
+  it('does not release the lock before an AppImage install is committed', async () => {
     const { logger } = createLogger();
     const releaseLock = vi.fn();
     dialogMock.showMessageBox.mockResolvedValue({ response: 0 });
-    setupUpdater(logger, { ...enabledOptions, getWindow: () => createWindow(), releaseLock });
+    setupUpdater(logger, { ...appImageOptions, getWindow: () => createWindow(), releaseLock });
 
     updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
     await vi.advanceTimersByTimeAsync(0);
 
-    const releaseOrder = releaseLock.mock.invocationCallOrder[0];
-    const installOrder = updaterMock.autoUpdater.quitAndInstall.mock.invocationCallOrder[0];
-    expect(releaseOrder).toBeDefined();
-    expect(installOrder).toBeDefined();
-    expect(releaseOrder!).toBeLessThan(installOrder!);
+    expect(updaterMock.autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1);
+    expect(releaseLock).not.toHaveBeenCalled();
   });
 
-  it('releases the lock through the app when no callback is supplied', async () => {
+  it('releases the lock at will-quit after a committed AppImage install', async () => {
     const { logger } = createLogger();
+    const releaseLock = vi.fn();
     dialogMock.showMessageBox.mockResolvedValue({ response: 0 });
-    setupUpdater(logger, { ...enabledOptions, getWindow: () => createWindow() });
+    setupUpdater(logger, { ...appImageOptions, getWindow: () => createWindow(), releaseLock });
 
     updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
     await vi.advanceTimersByTimeAsync(0);
+    electronAutoUpdaterMock.emit('before-quit-for-update');
 
-    const releaseOrder = appMock.releaseSingleInstanceLock.mock.invocationCallOrder[0];
+    // The server is still stopping, so a second launch must still be refused.
+    expect(releaseLock).not.toHaveBeenCalled();
+
+    willQuit();
+
+    expect(releaseLock).toHaveBeenCalledTimes(1);
     const installOrder = updaterMock.autoUpdater.quitAndInstall.mock.invocationCallOrder[0];
-    expect(releaseOrder).toBeDefined();
+    const releaseOrder = releaseLock.mock.invocationCallOrder[0];
     expect(installOrder).toBeDefined();
-    expect(releaseOrder!).toBeLessThan(installOrder!);
+    expect(releaseOrder).toBeDefined();
+    expect(installOrder!).toBeLessThan(releaseOrder!);
+  });
+
+  it('does not release the lock on the deb path', async () => {
+    const { logger } = createLogger();
+    const releaseLock = vi.fn();
+    dialogMock.showMessageBox.mockResolvedValue({ response: 0 });
+    setupUpdater(logger, {
+      env: {},
+      packaged: true,
+      platform: 'linux',
+      resourcesPath: resourcesWithPackageType('deb'),
+      channel: 'stable',
+      getWindow: () => createWindow(),
+      releaseLock,
+    });
+
+    updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
+    await vi.advanceTimersByTimeAsync(0);
+    electronAutoUpdaterMock.emit('before-quit-for-update');
+    willQuit();
+
+    expect(updaterMock.autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1);
+    expect(releaseLock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the lock held when the install never commits', async () => {
+    const { logger } = createLogger();
+    const releaseLock = vi.fn();
+    dialogMock.showMessageBox.mockResolvedValue({ response: 0 });
+    setupUpdater(logger, { ...appImageOptions, getWindow: () => createWindow(), releaseLock });
+
+    updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
+    await vi.advanceTimersByTimeAsync(0);
+    willQuit();
+
+    expect(releaseLock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the lock held on a normal quit', async () => {
+    const { logger } = createLogger();
+    const releaseLock = vi.fn();
+    setupUpdater(logger, { ...appImageOptions, getWindow: () => createWindow(), releaseLock });
+
+    willQuit();
+
+    expect(releaseLock).not.toHaveBeenCalled();
   });
 
   it('does not release the lock when Later is chosen', async () => {
     const { logger } = createLogger();
     const releaseLock = vi.fn();
     dialogMock.showMessageBox.mockResolvedValue({ response: 1 });
-    setupUpdater(logger, { ...enabledOptions, getWindow: () => createWindow(), releaseLock });
+    setupUpdater(logger, { ...appImageOptions, getWindow: () => createWindow(), releaseLock });
 
     updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
     await vi.advanceTimersByTimeAsync(0);
+    electronAutoUpdaterMock.emit('before-quit-for-update');
+    willQuit();
 
     expect(releaseLock).not.toHaveBeenCalled();
   });
 
-  it('reports a downloaded update so a quit can release the lock first', async () => {
+  it('releases through the app when no callback is supplied', async () => {
     const { logger } = createLogger();
-    const onUpdateReady = vi.fn();
-    setupUpdater(logger, { ...enabledOptions, getWindow: () => createWindow(), onUpdateReady });
+    dialogMock.showMessageBox.mockResolvedValue({ response: 0 });
+    setupUpdater(logger, { ...appImageOptions, getWindow: () => createWindow() });
 
     updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
     await vi.advanceTimersByTimeAsync(0);
+    electronAutoUpdaterMock.emit('before-quit-for-update');
+    willQuit();
 
-    expect(onUpdateReady).toHaveBeenCalledTimes(1);
+    expect(appMock.releaseSingleInstanceLock).toHaveBeenCalledTimes(1);
   });
 
   it('sets autoRunAppAfterInstall before the install call reads it', async () => {

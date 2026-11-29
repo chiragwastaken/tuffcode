@@ -1,12 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { app, dialog, type BrowserWindow } from 'electron';
+import { app, autoUpdater as electronAutoUpdater, dialog, type BrowserWindow } from 'electron';
 // electron-updater is CommonJS; Node's ESM loader cannot see its named exports,
 // so import the module object and destructure it at runtime.
 import electronUpdater from 'electron-updater';
 import { dbPath, type Logger } from '@tuffcode/shared';
 import type { UpdateCheckOutcome } from './bridge';
+import { isAppImageLaunch } from './instance-lock';
 
 const { autoUpdater } = electronUpdater;
 
@@ -49,10 +50,8 @@ export interface UpdaterOptions {
 export interface SetupUpdaterOptions extends UpdaterOptions {
   getWindow?: () => BrowserWindow | null;
   checkOnStart?: boolean;
-  /** Releases the single-instance lock so the build spawned by the installer can take it. */
+  /** Releases the single-instance lock when a committed AppImage install quits. */
   releaseLock?: () => void;
-  /** Called once a downloaded update is waiting for a restart or the next quit. */
-  onUpdateReady?: () => void;
 }
 
 /**
@@ -201,7 +200,7 @@ function applyFeedOverride(env: Record<string, string | undefined>): void {
 async function promptRestart(
   version: string,
   window: BrowserWindow | null,
-  releaseLock: () => void,
+  onInstallCommitted: (() => void) | null,
 ): Promise<void> {
   const options = {
     type: 'info' as const,
@@ -218,13 +217,17 @@ async function promptRestart(
       ? await dialog.showMessageBox(options)
       : await dialog.showMessageBox(window, options);
   if (result.response === 0) {
-    // AppImageUpdater spawns the new binary before this process exits, so the child
-    // would lose the single-instance lock race without releasing it first.
-    releaseLock();
     // BaseUpdater.quitAndInstall discards its isForceRunAfter argument unless isSilent
     // is true, and installs with autoRunAppAfterInstall instead. Set that flag
     // explicitly so the AppImage and deb updaters read true at install time.
     autoUpdater.autoRunAppAfterInstall = true;
+    if (onInstallCommitted !== null) {
+      // AppImageUpdater spawns the new binary inside quitAndInstall. This event fires
+      // only when install() succeeded and the quit is committed; a failed install emits
+      // nothing, so the lock stays held. The release itself waits for will-quit, after
+      // the server has stopped, so a second launch during shutdown is still refused.
+      electronAutoUpdater.once('before-quit-for-update', onInstallCommitted);
+    }
     autoUpdater.quitAndInstall();
   }
 }
@@ -295,6 +298,17 @@ export function setupUpdater(logger: Logger, options: SetupUpdaterOptions = {}):
   if (!updaterEnabled(options)) return;
 
   const releaseLock = options.releaseLock ?? (() => app.releaseSingleInstanceLock());
+  const appImageInstall = isAppImageLaunch(options.env ?? process.env);
+  let installCommitted = false;
+
+  // AppImage is the only updater that spawns the new build before this process exits.
+  // The deb relauncher and the NSIS installer wait for exit. Releasing earlier, or on
+  // those paths, would let a second launch take the lock while this instance still runs.
+  // will-quit fires after before-quit has stopped the server, so the lock is held for
+  // the whole shutdown and only a successful install releases it.
+  app.on('will-quit', () => {
+    if (installCommitted) releaseLock();
+  });
 
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
@@ -314,9 +328,13 @@ export function setupUpdater(logger: Logger, options: SetupUpdaterOptions = {}):
   });
   autoUpdater.on('update-downloaded', (info: { version: string }) => {
     logger.info('update downloaded', { version: info.version });
-    options.onUpdateReady?.();
     const window = options.getWindow?.() ?? null;
-    void promptRestart(info.version, window, releaseLock).catch((error: unknown) => {
+    const onInstallCommitted = appImageInstall
+      ? () => {
+          installCommitted = true;
+        }
+      : null;
+    void promptRestart(info.version, window, onInstallCommitted).catch((error: unknown) => {
       logger.error('update prompt failed', {
         message: error instanceof Error ? error.message : String(error),
       });

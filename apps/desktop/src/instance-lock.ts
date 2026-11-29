@@ -15,6 +15,16 @@ export function isUpdaterRelaunch(env: NodeJS.ProcessEnv = process.env): boolean
   return env[UPDATER_RELAUNCH_ENV] === 'true';
 }
 
+/**
+ * True when this process is the AppImage an update is replacing. The deb relauncher and
+ * the NSIS installer wait for this process to exit, so only the AppImage path needs the
+ * lock released before the process exits.
+ */
+export function isAppImageLaunch(env: NodeJS.ProcessEnv = process.env): boolean {
+  const path = env['APPIMAGE'];
+  return path !== undefined && path.trim().length > 0;
+}
+
 export interface AcquireSingleInstanceLockOptions {
   request: () => boolean;
   /** True only for the process electron-updater spawned to replace this one. */
