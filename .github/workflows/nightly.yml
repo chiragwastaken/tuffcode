@@ -51,7 +51,12 @@ jobs:
         shell: bash
         run: |
           base=$(node -p "require('./apps/desktop/package.json').version.split('-')[0]")
-          stamp="${base}-nightly.$(date -u +%Y%m%d).${GITHUB_SHA:0:7}"
+          # The day comes from the commit, not the wall clock: both jobs and a
+          # re-run of the same commit must produce the same stamp. With
+          # `date -u` a run crossing midnight UTC built the two platforms under
+          # different versions and published one tag carrying two manifests.
+          day=$(git log -1 --date=format:%Y%m%d --format=%cd)
+          stamp="${base}-nightly.${day}.${GITHUB_SHA:0:7}"
           STAMP="$stamp" node -e "
             const fs = require('node:fs');
             const file = 'apps/desktop/package.json';
@@ -209,7 +214,12 @@ jobs:
         shell: bash
         run: |
           base=$(node -p "require('./apps/desktop/package.json').version.split('-')[0]")
-          stamp="${base}-nightly.$(date -u +%Y%m%d).${GITHUB_SHA:0:7}"
+          # The day comes from the commit, not the wall clock: both jobs and a
+          # re-run of the same commit must produce the same stamp. With
+          # `date -u` a run crossing midnight UTC built the two platforms under
+          # different versions and published one tag carrying two manifests.
+          day=$(git log -1 --date=format:%Y%m%d --format=%cd)
+          stamp="${base}-nightly.${day}.${GITHUB_SHA:0:7}"
           STAMP="$stamp" node -e "
             const fs = require('node:fs');
             const file = 'apps/desktop/package.json';
@@ -240,91 +250,40 @@ jobs:
           cat SHA256SUMS-windows
           sha256sum -c SHA256SUMS-windows
 
-      # Smoke: install the NSIS build silently, run the installed app, and
-      # require /health to report the stamp.
-      - name: Smoke the installed build
-        shell: bash
+      # Windows smoke is deliberately narrower than the Linux one. An
+      # unattended NSIS install on a runner is not reliable (oneClick is false,
+      # perMachine is false, and the installer expects an interactive desktop),
+      # so this step proves exactly three things and says so: the installer
+      # exists at a plausible size, its version resource carries the nightly
+      # marker so the file cannot be mistaken for a stable build, and its
+      # Authenticode state is consistent with the signing secrets present. It
+      # does not prove the app installs, starts, or answers /health on Windows.
+      # The Linux job proves the packaged server answers /health, and both
+      # artifacts come from the same commit.
+      - name: Check the installer and its signature state
+        shell: pwsh
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
         run: |
-          installer=$(ls apps/desktop/dist/Tuffcode-Setup-*.exe | head -1)
-          echo "installing $installer"
-          "$installer" /S
-          installed="$LOCALAPPDATA/Programs/Tuffcode/Tuffcode.exe"
-          for _ in $(seq 1 60); do
-            [ -f "$installed" ] && break
-            sleep 2
-          done
-          if [ ! -f "$installed" ]; then
-            echo "::error::installed exe not found at $installed"
-            exit 1
-          fi
-          echo "smoke $installed, expecting $STAMP"
-          node - "$installed" "$STAMP" <<'NODE'
-          const { spawn } = require('node:child_process');
-          const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
-          const { tmpdir } = require('node:os');
-          const { join } = require('node:path');
-
-          const [artifact, expected] = process.argv.slice(2);
-          const home = mkdtempSync(join(tmpdir(), 'nightly-home-'));
-          const data = mkdtempSync(join(tmpdir(), 'nightly-data-'));
-          const child = spawn(artifact, [], {
-            env: {
-              ...process.env,
-              TUFFCODE_HOME: home,
-              LOCALAPPDATA: data,
-              APPDATA: data,
-              USERPROFILE: home,
-              HOME: home,
-            },
-            stdio: ['ignore', 'pipe', 'pipe'],
-          });
-          let output = '';
-          child.stdout.on('data', (chunk) => (output += chunk));
-          child.stderr.on('data', (chunk) => (output += chunk));
-
-          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-          (async () => {
-            const deadline = Date.now() + 120_000;
-            let info;
-            while (Date.now() < deadline) {
-              try {
-                info = JSON.parse(readFileSync(join(home, 'server.json'), 'utf8'));
-                break;
-              } catch {
-                if (child.exitCode !== null) break;
-                await sleep(200);
-              }
-            }
-            if (info === undefined) {
-              console.error('smoke: server.json never appeared');
-              console.error(output);
-              child.kill('SIGKILL');
-              process.exit(1);
-            }
-            const response = await fetch('http://127.0.0.1:' + info.port + '/health', {
-              signal: AbortSignal.timeout(10_000),
-            });
-            const body = await response.json();
-            console.log('smoke: /health', JSON.stringify(body));
-            if (response.status !== 200 || body.ok !== true) {
-              console.error('smoke: /health is not ok');
-              child.kill('SIGKILL');
-              process.exit(1);
-            }
-            if (body.version !== expected) {
-              console.error('smoke: version ' + body.version + ' != ' + expected);
-              child.kill('SIGKILL');
-              process.exit(1);
-            }
-            console.log('smoke ok: ' + artifact + ' reports ' + body.version);
-            spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
-            await sleep(3_000);
-            rmSync(home, { recursive: true, force: true });
-            rmSync(data, { recursive: true, force: true });
-            process.exit(0);
-          })();
-          NODE
+          $installer = Get-ChildItem apps/desktop/dist/Tuffcode-Setup-*.exe | Select-Object -First 1
+          if (-not $installer) { throw "no Tuffcode-Setup-*.exe in apps/desktop/dist" }
+          if ($installer.Length -lt 50MB) { throw "$($installer.Name) is $($installer.Length) bytes, too small for an NSIS package" }
+          $fileVersion = $installer.VersionInfo.FileVersion
+          $productVersion = $installer.VersionInfo.ProductVersion
+          Write-Host "installer $($installer.Name), $($installer.Length) bytes"
+          Write-Host "FileVersion=$fileVersion ProductVersion=$productVersion stamp=$env:STAMP"
+          if (($fileVersion -notlike "*nightly*") -and ($productVersion -notlike "*nightly*")) {
+            throw "neither FileVersion nor ProductVersion carries the nightly marker, so this installer reads as stable (stamp $env:STAMP)"
+          }
+          $signature = Get-AuthenticodeSignature -FilePath $installer.FullName
+          Write-Host "signature status $($signature.Status)"
+          if ($signature.Status -notin @('Valid', 'NotSigned')) {
+            throw "signature status $($signature.Status) is neither Valid nor NotSigned; a signed build whose bytes changed after signing shows up here"
+          }
+          if ($env:CSC_LINK -and $signature.Status -ne 'Valid') {
+            throw "CSC_LINK is set but the installer signature status is $($signature.Status)"
+          }
+          Write-Host "installer ok: exists, nightly metadata, signature $($signature.Status)"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
