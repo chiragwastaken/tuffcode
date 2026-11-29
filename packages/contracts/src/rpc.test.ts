@@ -1472,13 +1472,27 @@ describe('server events', () => {
           compacted: false,
         },
       },
-      { kind: 'event', type: 'server.warning', payload: { message: 'disk low', code: 'disk' } },
+      { kind: 'event', type: 'server.warning', payload: { message: 'disk low', code: 'disk', replayed: false } },
     ];
 
     expect(frames).toHaveLength(16);
     for (const frame of frames) {
       expect(ServerEventSchema.safeParse(frame).success, frame.type).toBe(true);
     }
+  });
+
+  it('marks a replayed warning and accepts a live one without the marker', () => {
+    const live = { kind: 'event', type: 'server.warning', payload: { message: 'disk low' } };
+    const replay = {
+      kind: 'event',
+      type: 'server.warning',
+      payload: { message: 'disk low', code: 'remote-bind-failed', replayed: true },
+    };
+    expect(ServerEventSchema.safeParse(live).success).toBe(true);
+    expect(ServerEventSchema.safeParse(replay).success).toBe(true);
+    expect(
+      ServerEventSchema.safeParse({ ...live, payload: { message: 'x', replayed: 'yes' } }).success,
+    ).toBe(false);
   });
 
   it('reads a context.updated frame without a limit source as the model window', () => {
