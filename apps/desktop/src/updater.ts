@@ -49,6 +49,10 @@ export interface UpdaterOptions {
 export interface SetupUpdaterOptions extends UpdaterOptions {
   getWindow?: () => BrowserWindow | null;
   checkOnStart?: boolean;
+  /** Releases the single-instance lock so the build spawned by the installer can take it. */
+  releaseLock?: () => void;
+  /** Called once a downloaded update is waiting for a restart or the next quit. */
+  onUpdateReady?: () => void;
 }
 
 /**
@@ -194,7 +198,11 @@ function applyFeedOverride(env: Record<string, string | undefined>): void {
   autoUpdater.setFeedURL({ provider: 'generic', url });
 }
 
-async function promptRestart(version: string, window: BrowserWindow | null): Promise<void> {
+async function promptRestart(
+  version: string,
+  window: BrowserWindow | null,
+  releaseLock: () => void,
+): Promise<void> {
   const options = {
     type: 'info' as const,
     title: 'Update ready',
@@ -210,6 +218,9 @@ async function promptRestart(version: string, window: BrowserWindow | null): Pro
       ? await dialog.showMessageBox(options)
       : await dialog.showMessageBox(window, options);
   if (result.response === 0) {
+    // AppImageUpdater spawns the new binary before this process exits, so the child
+    // would lose the single-instance lock race without releasing it first.
+    releaseLock();
     // BaseUpdater.quitAndInstall discards its isForceRunAfter argument unless isSilent
     // is true, and installs with autoRunAppAfterInstall instead. Set that flag
     // explicitly so the AppImage and deb updaters read true at install time.
@@ -283,6 +294,8 @@ export async function checkNow(options: UpdaterOptions = {}): Promise<UpdateChec
 export function setupUpdater(logger: Logger, options: SetupUpdaterOptions = {}): void {
   if (!updaterEnabled(options)) return;
 
+  const releaseLock = options.releaseLock ?? (() => app.releaseSingleInstanceLock());
+
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
   applyFeedOverride(options.env ?? process.env);
@@ -301,8 +314,9 @@ export function setupUpdater(logger: Logger, options: SetupUpdaterOptions = {}):
   });
   autoUpdater.on('update-downloaded', (info: { version: string }) => {
     logger.info('update downloaded', { version: info.version });
+    options.onUpdateReady?.();
     const window = options.getWindow?.() ?? null;
-    void promptRestart(info.version, window).catch((error: unknown) => {
+    void promptRestart(info.version, window, releaseLock).catch((error: unknown) => {
       logger.error('update prompt failed', {
         message: error instanceof Error ? error.message : String(error),
       });

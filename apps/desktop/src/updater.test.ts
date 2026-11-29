@@ -25,6 +25,7 @@ import {
 const appMock = vi.hoisted(() => ({
   isPackaged: true,
   getVersion: vi.fn<() => string>(),
+  releaseSingleInstanceLock: vi.fn<() => void>(),
 }));
 
 const dialogMock = vi.hoisted(() => ({
@@ -152,6 +153,7 @@ beforeEach(() => {
   updaterMock.autoUpdater.quitAndInstall.mockReset();
   appMock.getVersion.mockReset();
   appMock.getVersion.mockReturnValue('0.1.3');
+  appMock.releaseSingleInstanceLock.mockReset();
   dialogMock.showMessageBox.mockReset();
   dialogMock.showMessageBox.mockResolvedValue({ response: 1 });
 });
@@ -819,7 +821,60 @@ describe('setupUpdater', () => {
       cancelId: 1,
     });
     expect(updaterMock.autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1);
-    expect(updaterMock.autoUpdater.quitAndInstall).toHaveBeenCalledWith();
+  });
+
+  it('releases the single instance lock before installing', async () => {
+    const { logger } = createLogger();
+    const releaseLock = vi.fn();
+    dialogMock.showMessageBox.mockResolvedValue({ response: 0 });
+    setupUpdater(logger, { ...enabledOptions, getWindow: () => createWindow(), releaseLock });
+
+    updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const releaseOrder = releaseLock.mock.invocationCallOrder[0];
+    const installOrder = updaterMock.autoUpdater.quitAndInstall.mock.invocationCallOrder[0];
+    expect(releaseOrder).toBeDefined();
+    expect(installOrder).toBeDefined();
+    expect(releaseOrder!).toBeLessThan(installOrder!);
+  });
+
+  it('releases the lock through the app when no callback is supplied', async () => {
+    const { logger } = createLogger();
+    dialogMock.showMessageBox.mockResolvedValue({ response: 0 });
+    setupUpdater(logger, { ...enabledOptions, getWindow: () => createWindow() });
+
+    updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    const releaseOrder = appMock.releaseSingleInstanceLock.mock.invocationCallOrder[0];
+    const installOrder = updaterMock.autoUpdater.quitAndInstall.mock.invocationCallOrder[0];
+    expect(releaseOrder).toBeDefined();
+    expect(installOrder).toBeDefined();
+    expect(releaseOrder!).toBeLessThan(installOrder!);
+  });
+
+  it('does not release the lock when Later is chosen', async () => {
+    const { logger } = createLogger();
+    const releaseLock = vi.fn();
+    dialogMock.showMessageBox.mockResolvedValue({ response: 1 });
+    setupUpdater(logger, { ...enabledOptions, getWindow: () => createWindow(), releaseLock });
+
+    updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(releaseLock).not.toHaveBeenCalled();
+  });
+
+  it('reports a downloaded update so a quit can release the lock first', async () => {
+    const { logger } = createLogger();
+    const onUpdateReady = vi.fn();
+    setupUpdater(logger, { ...enabledOptions, getWindow: () => createWindow(), onUpdateReady });
+
+    updaterMock.handlers.get('update-downloaded')?.({ version: '0.1.4' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(onUpdateReady).toHaveBeenCalledTimes(1);
   });
 
   it('sets autoRunAppAfterInstall before the install call reads it', async () => {

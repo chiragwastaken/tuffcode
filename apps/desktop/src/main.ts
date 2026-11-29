@@ -47,6 +47,7 @@ import {
   type NotifyTestResult,
   type UpdateCheckOutcome,
 } from './bridge';
+import { acquireSingleInstanceLock, isUpdaterRelaunch } from './instance-lock';
 import { createMainLogger } from './logger';
 import {
   cliInvocation,
@@ -552,6 +553,17 @@ function readBootstrap(port: number, secrets: SecretStatus): BootstrapInfo | nul
   }
 }
 
+let lockReleased = false;
+let updateInstallPending = false;
+
+/** Releases the lock once so an updater-spawned build can take it while this one exits. */
+function releaseLockForInstall(): void {
+  if (lockReleased) return;
+  lockReleased = true;
+  app.releaseSingleInstanceLock();
+  logger.info('released the single instance lock for the update install');
+}
+
 async function bootstrapApplication(): Promise<void> {
   logger.info('starting main process', { version: app.getVersion(), packaged: app.isPackaged });
   app.setAppUserModelId('net.tuffcode.app');
@@ -619,6 +631,10 @@ async function bootstrapApplication(): Promise<void> {
   setupUpdater(logger, {
     getWindow: () => mainWindow,
     checkOnStart: checkUpdatesOnStart(dbPath()),
+    releaseLock: releaseLockForInstall,
+    onUpdateReady: () => {
+      updateInstallPending = true;
+    },
   });
   logger.info('main process ready', { port: running.port });
 }
@@ -732,6 +748,59 @@ function reExecAsNode(entry: string, argv: readonly string[]): void {
   app.exit(1);
 }
 
+async function startApplication(): Promise<void> {
+  const hasSingleInstanceLock = await acquireSingleInstanceLock({
+    request: () => app.requestSingleInstanceLock(),
+    updaterRelaunch: isUpdaterRelaunch(),
+    logger,
+  });
+
+  if (!hasSingleInstanceLock) {
+    app.quit();
+    return;
+  }
+
+  app.on('second-instance', () => {
+    // A hidden tray window still holds the lock, so a second launch reopens it instead
+    // of starting a second server.
+    showMainWindow();
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform === 'darwin') return;
+    // With keep-in-tray on, the close button only hides the window; the tray owns the
+    // app lifecycle and Quit is the only path that ends the server.
+    if (trayState.keepInTray) return;
+    app.quit();
+  });
+
+  app.on('before-quit', (event) => {
+    // Explicit Quit always stops the server, from the tray, a hidden window or the menu.
+    // The shared controller owns the drain; this flag only stops the close handler
+    // from hiding the window on the way out. An install on quit runs inside
+    // electron-updater's quit handler, after this event, so release the lock first.
+    isQuitting = true;
+    if (updateInstallPending) releaseLockForInstall();
+    if (shutdown.interceptQuit()) event.preventDefault();
+  });
+
+  app.on('will-quit', () => {
+    tray?.destroy();
+    tray = null;
+  });
+
+  try {
+    await app.whenReady();
+    await bootstrapApplication();
+  } catch (error: unknown) {
+    showStartupError(
+      'Tuffcode could not start',
+      error instanceof Error ? error.message : String(error),
+    );
+    app.quit();
+  }
+}
+
 const cliArgv = cliInvocation(process.argv, app.isPackaged);
 
 if (cliArgv !== undefined) {
@@ -740,47 +809,5 @@ if (cliArgv !== undefined) {
     await flushAndExit(1);
   });
 } else {
-  const hasSingleInstanceLock = app.requestSingleInstanceLock();
-
-  if (!hasSingleInstanceLock) {
-    app.quit();
-  } else {
-    app.on('second-instance', () => {
-      // A hidden tray window still holds the lock, so a second launch reopens it instead
-      // of starting a second server.
-      showMainWindow();
-    });
-
-    app.on('window-all-closed', () => {
-      if (process.platform === 'darwin') return;
-      // With keep-in-tray on, the close button only hides the window; the tray owns the
-      // app lifecycle and Quit is the only path that ends the server.
-      if (trayState.keepInTray) return;
-      app.quit();
-    });
-
-    app.on('before-quit', (event) => {
-      // Explicit Quit always stops the server, from the tray, a hidden window or the menu.
-      // The shared controller owns the drain; this flag only stops the close handler
-      // from hiding the window on the way out.
-      isQuitting = true;
-      if (shutdown.interceptQuit()) event.preventDefault();
-    });
-
-    app.on('will-quit', () => {
-      tray?.destroy();
-      tray = null;
-    });
-
-    void app
-      .whenReady()
-      .then(() => bootstrapApplication())
-      .catch((error: unknown) => {
-        showStartupError(
-          'Tuffcode could not start',
-          error instanceof Error ? error.message : String(error),
-        );
-        app.quit();
-      });
-  }
+  void startApplication();
 }
