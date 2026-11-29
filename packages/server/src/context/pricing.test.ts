@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { MetaIndex, ModelPrice } from '../providers/models-dev.js';
+import { buildMetaIndex } from '../providers/models-dev.js';
 import { cacheSavings, estimateCost, resolvePrice, type UsageCounts } from './pricing.js';
 
 function row(price?: ModelPrice) {
@@ -53,6 +54,41 @@ describe('resolvePrice', () => {
     expect(resolvePrice(INDEX, 'unknown-model')).toBeNull();
     expect(resolvePrice(INDEX, 'unpriced')).toBeNull();
     expect(resolvePrice(INDEX, '   ')).toBeNull();
+  });
+});
+
+describe('bare-id price merge', () => {
+  const withLimits = {
+    alpha: {
+      models: {
+        'shared-model': { id: 'shared-model', limit: { context: 200000, output: 64000 } },
+      },
+    },
+  };
+  const withPrice = {
+    beta: {
+      models: {
+        'shared-model': {
+          id: 'shared-model',
+          cost: { input: 1, output: 2, cache_read: 0.1, cache_write: 1 },
+        },
+      },
+    },
+  };
+
+  it.each([
+    ['limits first', { ...withLimits, ...withPrice }],
+    ['price first', { ...withPrice, ...withLimits }],
+  ])('keeps the price and the limits when %s', (_label, payload) => {
+    const index = buildMetaIndex(payload);
+    expect(resolvePrice(index, 'shared-model')).toEqual({
+      input: 1,
+      output: 2,
+      cacheRead: 0.1,
+      cacheWrite: 1,
+    });
+    expect(index['shared-model']?.c).toBe(200000);
+    expect(index['shared-model']?.o).toBe(64000);
   });
 });
 

@@ -98,9 +98,17 @@ export function buildMetaIndex(raw: unknown): MetaIndex {
       if (row.c === null && row.o === null && row.p === undefined) continue;
       const id = model.data.id.toLowerCase();
       index[`${providerId.toLowerCase()}/${id}`] = row;
-      // The bare id keeps the largest window seen, which is the vendor's own listing.
+      // The bare id keeps the richest capability row, but a price from a colliding
+      // entry must survive: a price-only row has no window to win the merge on.
       const existing = index[id];
-      if (existing === undefined || (row.c ?? 0) > (existing.c ?? 0)) index[id] = row;
+      if (existing === undefined) {
+        index[id] = row;
+      } else {
+        const keep = (row.c ?? 0) > (existing.c ?? 0) ? row : existing;
+        const other = keep === row ? existing : row;
+        const price = keep.p ?? other.p;
+        index[id] = price === undefined ? keep : { ...keep, p: price };
+      }
     }
   }
   return index;
