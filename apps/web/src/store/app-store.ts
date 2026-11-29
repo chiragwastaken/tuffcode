@@ -209,10 +209,15 @@ export function trimThreadEvents(
 
   const anchor = events[firstDropped] ?? events[first]!;
   const summary: ThreadEventRow = {
-    // Not a database row: the local id marks the notice this function owns.
+    // Not a database row: 0 cannot collide with a row id, which is positive. This
+    // row must never leave the store, because EventRowSchema requires id > 0. If a
+    // persistence or logging path ever needs it, give it a positive id and carry the
+    // dropped totals somewhere else rather than relaxing the schema.
     id: TRIM_SUMMARY_ROW_ID,
     threadId: events[0]!.threadId,
-    // The seq of the first row it replaces keeps its place in the replay order.
+    // The seq of the first row it replaces, so it sits where the dropped range began.
+    // When the oldest rows are structural this can exceed a kept row's seq; only the
+    // last row is read as the replay cursor, so nothing orders on it today.
     seq: previous?.seq ?? anchor.seq,
     type: 'notice',
     payload: {
