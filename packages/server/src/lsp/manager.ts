@@ -277,7 +277,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     root: string,
     filePath: string,
     diagnostics: readonly LspDiagnostic[],
-    source: string,
+    sources: readonly string[],
   ): void {
     let path: string;
     try {
@@ -296,7 +296,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     entry.errors = errors;
     // Only severity 2 is a warning; info and hint must not inflate the count.
     entry.warnings = diagnostics.filter((diagnostic) => diagnostic.severity === 2).length;
-    entry.sources.add(source);
+    for (const source of sources) entry.sources.add(source);
     files.set(path, entry);
     if (summaryTimer === null) {
       // The Activity panel must not re-render per diagnostic: one flush per burst.
@@ -316,12 +316,9 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     } catch {
       return;
     }
-    recordSummaryPath(
-      server.root,
-      filePath,
-      diagnostics,
+    recordSummaryPath(server.root, filePath, diagnostics, [
       server.resolved.definition.id === 'typescript-language-server' ? 'typescript' : 'tsc',
-    );
+    ]);
   }
 
   async function realRoot(worktree: string): Promise<string> {
@@ -740,11 +737,16 @@ export function createLspManager(options: LspManagerOptions): LspManager {
         code,
       });
     }
-    recordSummaryPath(root, input.filePath, diagnostics, 'tsc');
     return diagnostics.slice(0, MAX_DIAGNOSTICS_PER_FILE);
   }
 
-  async function languageDiagnostics(input: LspDiagnosticsInput): Promise<LspDiagnostic[] | null> {
+  interface ProviderResult {
+    diagnostics: LspDiagnostic[];
+    /** The manager's own provider identity, never the page-supplied `source` field. */
+    provider: string;
+  }
+
+  async function languageDiagnostics(input: LspDiagnosticsInput): Promise<ProviderResult | null> {
     if (disposed) return null;
     if (isAborted(input.signal)) throw abortError();
     const language = languageForPath(input.filePath);
@@ -753,14 +755,17 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     const resolved = await resolveServer(root, language);
     if (resolved === null) return null;
     if (resolved.definition.kind === 'command') {
-      return commandDiagnostics(resolved, root, input);
+      return {
+        diagnostics: await commandDiagnostics(resolved, root, input),
+        provider: resolved.definition.id,
+      };
     }
     const server = serverFor(root, language, resolved);
     server.busy += 1;
     touch(server);
     try {
       await enforceCap(server);
-      return await lspDiagnostics(server, input);
+      return { diagnostics: await lspDiagnostics(server, input), provider: 'typescript' };
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
         // An abandoned cold start has already been killed; do not keep a dead entry.
@@ -773,7 +778,12 @@ export function createLspManager(options: LspManagerOptions): LspManager {
         // request for another root can hit the cap while this server is live.
         if (server.client === null && server.starting === null) servers.delete(server.key);
         const fallback = await resolveFallback(root, language);
-        return fallback === null ? null : commandDiagnostics(fallback, root, input);
+        return fallback === null
+          ? null
+          : {
+              diagnostics: await commandDiagnostics(fallback, root, input),
+              provider: fallback.definition.id,
+            };
       }
       const reason = error instanceof Error ? error.message : String(error);
       if (server.client === null && server.starting === null && !server.failed) {
@@ -791,7 +801,10 @@ export function createLspManager(options: LspManagerOptions): LspManager {
       }
       const fallback = await resolveFallback(root, language);
       if (fallback === null) return null;
-      return commandDiagnostics(fallback, root, input);
+      return {
+        diagnostics: await commandDiagnostics(fallback, root, input),
+        provider: fallback.definition.id,
+      };
     } finally {
       server.busy -= 1;
       if (servers.has(server.key)) touch(server);
@@ -808,21 +821,24 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     // A plain JavaScript project has no TypeScript tooling but may still have ESLint;
     // the lint provider must run even when the language server has nothing to say.
     const lint = await eslint.diagnosticsFor(input);
-    const merged =
-      primary === null
-        ? lint === null
-          ? null
-          : lint.slice(0, MAX_DIAGNOSTICS_PER_FILE)
-        : lint === null || lint.length === 0
-          ? primary
-          : [...primary, ...lint].slice(0, MAX_DIAGNOSTICS_PER_FILE);
-    if (merged === null) return null;
     const root = await realRoot(input.worktree);
-    const source =
-      merged.length > 0 && merged.every((diagnostic) => diagnostic.source === 'tsc')
-        ? 'tsc'
-        : 'typescript';
-    recordSummaryPath(root, input.filePath, merged, source);
+    if (primary === null) {
+      if (lint === null) return null;
+      const capped = lint.slice(0, MAX_DIAGNOSTICS_PER_FILE);
+      recordSummaryPath(root, input.filePath, capped, ['eslint']);
+      return capped;
+    }
+    // The label is the manager's provider identity, so a language server cannot spoof
+    // it by publishing `source: 'tsc'`. A merged provider (ESLint) records its own
+    // label over the same merged array.
+    const merged =
+      lint === null || lint.length === 0
+        ? primary.diagnostics
+        : [...primary.diagnostics, ...lint].slice(0, MAX_DIAGNOSTICS_PER_FILE);
+    recordSummaryPath(root, input.filePath, merged, [
+      primary.provider,
+      ...(lint === null || lint.length === 0 ? [] : ['eslint']),
+    ]);
     return merged;
   }
 
