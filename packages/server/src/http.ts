@@ -657,7 +657,7 @@ export function createHttpServer(options: HttpServerOptions): Server {
         response,
         400,
         'insecure-transport',
-        'Pairing over plain HTTP on a network address would send the session cookie in the clear. Use an HTTPS address, or turn on the plain HTTP option in Settings > Remote access.',
+        'Pairing over plain HTTP on a network address would send the session cookie in the clear. Turn on "Allow plain HTTP on a network address" in Settings > Remote access, or use an HTTPS address.',
       );
       return;
     }

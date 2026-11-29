@@ -22,16 +22,11 @@ import { defineConfig, devices } from '@playwright/test';
  * not visible here.
  */
 const specArguments = process.argv.slice(2).filter((argument) => argument.endsWith('.spec.ts'));
+const servedBrowserSpec = /(?:mobile|android)\.spec\.ts$|(?:^|\/)pairing\.spec\.ts$/;
 const servedBrowserRun =
-  specArguments.length > 0 &&
-  specArguments.every(
-    (argument) => argument.includes('mobile.spec') || argument.includes('android.spec'),
-  );
+  specArguments.length > 0 && specArguments.every((argument) => servedBrowserSpec.test(argument));
 const electronOnlyRun =
-  specArguments.length > 0 &&
-  specArguments.every(
-    (argument) => !argument.includes('mobile.spec') && !argument.includes('android.spec'),
-  );
+  specArguments.length > 0 && specArguments.every((argument) => !servedBrowserSpec.test(argument));
 
 /** A free port, so two runs and a running desktop never collide on 4310. */
 function freePort(): number {
@@ -81,7 +76,7 @@ export default defineConfig({
   projects: [
     {
       name: 'electron',
-      testIgnore: /(mobile|android)\.spec\.ts$/,
+      testIgnore: /(mobile|android)\.spec\.ts$|(?:^|\/)pairing\.spec\.ts$/,
     },
     {
       name: 'pixel-7',
