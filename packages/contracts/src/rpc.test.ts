@@ -1585,12 +1585,20 @@ describe('server events', () => {
     const replay = {
       kind: 'event',
       type: 'server.warning',
-      payload: { message: 'disk low', code: 'remote-bind-failed', replayed: true },
+      payload: {
+        message: 'disk low',
+        code: 'remote-bind-failed',
+        replayed: true,
+        instance: '6f1c2a',
+      },
     };
     expect(ServerEventSchema.safeParse(live).success).toBe(true);
     expect(ServerEventSchema.safeParse(replay).success).toBe(true);
     expect(
       ServerEventSchema.safeParse({ ...live, payload: { message: 'x', replayed: 'yes' } }).success,
+    ).toBe(false);
+    expect(
+      ServerEventSchema.safeParse({ ...live, payload: { message: 'x', instance: 7 } }).success,
     ).toBe(false);
   });
 

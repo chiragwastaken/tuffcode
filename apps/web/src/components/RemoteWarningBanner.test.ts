@@ -11,10 +11,10 @@ import {
   type RemoteWarningState,
 } from './RemoteWarningBanner';
 
-function withWarning(code: string, message: string): RemoteWarningState {
+function withWarning(code: string, message: string, instance?: string): RemoteWarningState {
   return reduceRemoteWarning(INITIAL_REMOTE_WARNING_STATE, {
     type: 'warning',
-    payload: { code, message },
+    payload: { code, message, ...(instance === undefined ? {} : { instance }) },
   });
 }
 
@@ -81,10 +81,51 @@ describe('remote warning reducer', () => {
 describe('replayed warnings and clearing', () => {
   const BIND = 'Remote access could not listen on 0.0.0.0:4310 (EADDRINUSE).';
 
-  it('keeps a dismissed banner dismissed when the same frame is replayed', () => {
-    const dismissed = reduceRemoteWarning(withWarning('remote-bind-failed', BIND), {
-      type: 'dismiss',
+  it('keeps a dismissed banner dismissed when the same instance replays it', () => {
+    const dismissed = reduceRemoteWarning(
+      withWarning('remote-bind-failed', BIND, 'instance-1'),
+      { type: 'dismiss' },
+    );
+
+    const replayed = reduceRemoteWarning(dismissed, {
+      type: 'warning',
+      payload: {
+        code: 'remote-bind-failed',
+        message: BIND,
+        replayed: true,
+        instance: 'instance-1',
+      },
     });
+
+    expect(replayed).toBe(dismissed);
+    expect(replayed.dismissed).toBe(true);
+  });
+
+  it('re-arms a dismissed banner when a replay comes from a different instance', () => {
+    const dismissed = reduceRemoteWarning(
+      withWarning('remote-bind-failed', BIND, 'instance-1'),
+      { type: 'dismiss' },
+    );
+
+    const replayed = reduceRemoteWarning(dismissed, {
+      type: 'warning',
+      payload: {
+        code: 'remote-bind-failed',
+        message: BIND,
+        replayed: true,
+        instance: 'instance-2',
+      },
+    });
+
+    expect(replayed.dismissed).toBe(false);
+    expect(replayed.warning?.instance).toBe('instance-2');
+  });
+
+  it('keeps the pre-instance rule for a frame without an instance', () => {
+    const dismissed = reduceRemoteWarning(
+      withWarning('remote-bind-failed', BIND, 'instance-1'),
+      { type: 'dismiss' },
+    );
 
     const replayed = reduceRemoteWarning(dismissed, {
       type: 'warning',
@@ -137,6 +178,29 @@ describe('replayed warnings and clearing', () => {
     expect(getRemoteWarningState().dismissed).toBe(true);
 
     publishRemoteWarning({ code: 'remote-bind-failed', message: BIND });
+
+    expect(getRemoteWarningState().warning).not.toBeNull();
+    expect(getRemoteWarningState().dismissed).toBe(false);
+  });
+
+  it('shows the banner when a new server instance fails with the same warning', () => {
+    // Publish, dismiss, a clean restart leaves the store dismissed, then the next
+    // process fails to bind with the identical text. The new instance must re-arm it.
+    publishRemoteWarning({
+      code: 'remote-bind-failed',
+      message: BIND,
+      instance: 'instance-1',
+    });
+    dismissRemoteWarning();
+    clearRemoteWarningOnOpen();
+    expect(getRemoteWarningState().dismissed).toBe(true);
+
+    publishRemoteWarning({
+      code: 'remote-bind-failed',
+      message: BIND,
+      replayed: true,
+      instance: 'instance-2',
+    });
 
     expect(getRemoteWarningState().warning).not.toBeNull();
     expect(getRemoteWarningState().dismissed).toBe(false);

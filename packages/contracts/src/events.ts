@@ -296,6 +296,11 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
        * socket" from "the same failure happening again".
        */
       replayed: z.boolean().optional(),
+      /**
+       * One id per server process, set on every warning frame. A new process failing is a
+       * new failure even when the text is identical, so the renderer keys suppression on it.
+       */
+      instance: z.string().optional(),
     }),
   ),
 ]);
