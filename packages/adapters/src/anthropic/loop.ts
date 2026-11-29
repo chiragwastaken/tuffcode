@@ -232,6 +232,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
             ...(ctx.reasoningEffort !== undefined ? { reasoningEffort: ctx.reasoningEffort } : {}),
           },
           signal,
+          ctx.retryBudget,
         );
       } catch (error) {
         if (signal.aborted || isAbortError(error)) {

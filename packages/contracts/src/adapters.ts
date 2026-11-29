@@ -41,6 +41,25 @@ export interface TurnContext {
   toolOptions?: TurnToolOptions;
   /** Set only for subagent child threads: the tools their type may be offered and use. */
   toolProfile?: ToolProfile;
+  /**
+   * The turn's shared retry allowance. The runner creates one per turn so a client
+   * retry and a later request on the same turn draw from one counter. Out-of-turn
+   * callers leave it unset and each request gets a fresh budget.
+   */
+  retryBudget?: TurnRetryBudget;
+}
+
+/**
+ * A per-turn retry allowance shared by every provider request the turn makes.
+ * `maxAttempts` is the total attempts one request may reach; the first attempt of
+ * each request is free, so a turn with many tool steps still runs while the retries
+ * it can spend stay bounded.
+ */
+export interface TurnRetryBudget {
+  readonly maxAttempts: number;
+  readonly retriesSpent: number;
+  readonly attemptsLeft: number;
+  spend(): boolean;
 }
 
 /** One attachment as an adapter receives it, with the source already resolved. */

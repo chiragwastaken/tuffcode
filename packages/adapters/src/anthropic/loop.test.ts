@@ -3,8 +3,15 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AdapterDeps, AdapterEvent, AdapterLogger, TurnContext } from '@tuffcode/contracts';
+import type {
+  AdapterDeps,
+  AdapterEvent,
+  AdapterLogger,
+  TurnContext,
+  TurnRetryBudget,
+} from '@tuffcode/contracts';
 import type { AnthropicMessage, AnthropicRequestBody, MessagesStreamer } from './client.js';
+import { RetryBudget } from '../retry.js';
 import { compactHistory, mapStopReason, runTurn } from './loop.js';
 import { createToolSessionState } from '../openai/tools.js';
 
@@ -73,12 +80,18 @@ afterEach(async () => {
 
 class FakeClient implements MessagesStreamer {
   readonly requests: AnthropicRequestBody[] = [];
+  readonly budgets: (TurnRetryBudget | undefined)[] = [];
   private index = 0;
 
   constructor(private readonly streams: ReadableStream<Uint8Array>[]) {}
 
-  async stream(request: AnthropicRequestBody): Promise<ReadableStream<Uint8Array>> {
+  async stream(
+    request: AnthropicRequestBody,
+    _signal?: AbortSignal,
+    budget?: TurnRetryBudget,
+  ): Promise<ReadableStream<Uint8Array>> {
     this.requests.push({ ...request, messages: structuredClone(request.messages) });
+    this.budgets.push(budget);
     const next = this.streams[this.index];
     this.index += 1;
     if (next === undefined) throw new Error('unexpected request');
@@ -337,6 +350,29 @@ describe('runTurn', () => {
         },
       ],
     });
+  });
+
+  it('passes the turn budget to every request the turn makes', async () => {
+    const budget = new RetryBudget();
+    const client = new FakeClient([
+      streamOf(fixture('tool-use-stream'), 11),
+      streamOf(fixture('text-stream')),
+    ]);
+    await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    expect(client.budgets).toHaveLength(2);
+    expect(client.budgets[0]).toBe(budget);
+    expect(client.budgets[1]).toBe(budget);
   });
 
   it('runs two read-only calls of one step concurrently and keeps results in call order', async () => {

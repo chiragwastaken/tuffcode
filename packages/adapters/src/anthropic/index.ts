@@ -8,6 +8,7 @@ import {
 } from '@tuffcode/contracts';
 import { newId } from '@tuffcode/shared';
 import { planAttachments } from '../attachments.js';
+import { RetryBudget } from '../retry.js';
 import {
   AnthropicClient,
   readAnthropicConfig,
@@ -75,7 +76,12 @@ class AnthropicAdapter implements AdapterSession {
 
     const model = ctx.model.trim().length > 0 ? ctx.model : this.model;
     this.model = model;
-    const turnCtx: TurnContext = { ...ctx, model, signal: controller.signal };
+    const turnCtx: TurnContext = {
+      ...ctx,
+      model,
+      signal: controller.signal,
+      retryBudget: ctx.retryBudget ?? new RetryBudget(),
+    };
     const turnId = ctx.turnId;
     this.messages.push({ role: 'user', content: await userContent(text, ctx) });
 

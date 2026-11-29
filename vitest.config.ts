@@ -23,6 +23,9 @@ export default defineConfig({
       '@tuffcode/adapters/openai': fileURLToPath(
         new URL('./packages/adapters/src/openai/index.ts', import.meta.url),
       ),
+      '@tuffcode/adapters/retry': fileURLToPath(
+        new URL('./packages/adapters/src/retry.ts', import.meta.url),
+      ),
       '@tuffcode/adapters': fileURLToPath(
         new URL('./packages/adapters/src/index.ts', import.meta.url),
       ),
