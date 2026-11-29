@@ -13,6 +13,12 @@ import {
   resolveBootstrap,
   type ResolvedBootstrap,
 } from './bootstrap';
+import {
+  applyRemoteSettingsChange,
+  clearRemoteWarningOnOpen,
+  publishRemoteWarning,
+  RemoteWarningBanner,
+} from './components/RemoteWarningBanner';
 import { applyAppearance, applyTheme } from './components/settings/appearance';
 import { createRpcClient, type RpcClient } from './rpc/client';
 import { RpcProvider } from './rpc/rpc-context';
@@ -36,6 +42,9 @@ function ThemedToaster() {
 function wireClient(client: RpcClient): void {
   client.onStatus((status) => {
     useAppStore.getState().setConnection(status);
+    // The replay frames follow the open, so clearing here lets them decide the outcome
+    // instead of leaving a warning from a previous server on screen.
+    if (status === 'open') clearRemoteWarningOnOpen();
   });
 
   client.onEvent((event) => {
@@ -43,11 +52,19 @@ function wireClient(client: RpcClient): void {
     if (event.type === 'thread.updated') {
       state.upsertThread(event.payload);
     } else if (event.type === 'settings.updated') {
+      const previousRemote = state.settings?.remote;
       state.setSettings(event.payload);
       applyTheme(event.payload.theme);
       applyAppearance(event.payload);
+      // Only a rebind or a publicUrl change can make the banner stale; the shared
+      // predicates are the same ones the server rebinds on.
+      applyRemoteSettingsChange(previousRemote, event.payload.remote);
     } else if (event.type === 'providers.updated') {
       useAppStore.setState({ providers: event.payload });
+    } else if (event.type === 'server.warning') {
+      // The banner store keeps the warning even before React mounts, and replays of
+      // boot-time failures arrive here as ordinary warning frames.
+      publishRemoteWarning(event.payload);
     }
   });
 }
@@ -127,6 +144,7 @@ async function boot(): Promise<void> {
   root.render(
     <StrictMode>
       <RpcProvider client={client}>
+        <RemoteWarningBanner />
         <RouterProvider router={router} />
         <ThemedToaster />
       </RpcProvider>

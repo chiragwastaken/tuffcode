@@ -1,9 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_REMOTE_SETTINGS, type RemoteSettings, type Settings } from '@tuffcode/contracts';
+import {
+  DEFAULT_REMOTE_SETTINGS,
+  remoteListenerChanged,
+  type RemoteSettings,
+  type ServerEvent,
+  type Settings,
+} from '@tuffcode/contracts';
 import {
   cacheRoot,
   createLogger,
@@ -31,6 +38,7 @@ import { createRepos, type Repos } from './db/repos/index.js';
 import { createWarningLog, type DiagnosticsInput } from './diagnostics.js';
 import { createEventBus, type EventBus } from './events.js';
 import { createHttpServer as createHttpSurface } from './http.js';
+import { discoverInterfaces } from './interfaces.js';
 import { createMcpService, type McpService } from './mcp/service.js';
 import { createProvidersService, type ProvidersService } from './providers/service.js';
 import { createTerminalHandlers } from './pty/handlers.js';
@@ -53,6 +61,85 @@ import type { Subagents } from './subagents/types.js';
 import { createExtraTools } from './tools/extra.js';
 import { createRemoteSockets } from './remote-sockets.js';
 import { attachWebSocket, type AttachedWebSocket } from './ws.js';
+
+/** How many recent warnings a renderer that connects late is replayed. */
+const RECENT_WARNING_LIMIT = 20;
+
+/** Warning codes a listener that is up, or turned off, has resolved. */
+const RESOLVED_REMOTE_WARNING_CODES: Readonly<Record<string, true>> = {
+  'remote-bind-failed': true,
+  'remote-reconfigure-failed': true,
+  'remote-firewall-hint': true,
+};
+
+/**
+ * Drops warnings a live listener makes false. They are never persisted, but the ring is
+ * replayed to every new socket, so a resolved failure would otherwise come back after a
+ * reload and tell the user remote is down while it is up.
+ */
+export function pruneResolvedRemoteWarnings(events: ServerEvent[]): void {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== 'server.warning') continue;
+    const code = event.payload.code;
+    if (code !== undefined && RESOLVED_REMOTE_WARNING_CODES[code] === true) events.splice(index, 1);
+  }
+}
+
+/** Node attaches the errno to syscall errors; fall back to the error name. */
+function errorCode(error: unknown): string {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string'
+  ) {
+    return error.code;
+  }
+  return error instanceof Error ? error.name : 'UNKNOWN';
+}
+
+function hasBinary(name: string): boolean {
+  const path = process.env.PATH ?? '';
+  return path
+    .split(':')
+    .some((directory) => directory.length > 0 && existsSync(resolve(directory, name)));
+}
+
+/** The firewall tool this host actually has, or a generic instruction when neither is found. */
+function firewallAllowHint(port: number): string {
+  if (hasBinary('ufw')) return `open TCP ${port} with sudo ufw allow ${port}/tcp`;
+  if (hasBinary('firewall-cmd')) {
+    return `open TCP ${port} with sudo firewall-cmd --add-port=${port}/tcp --permanent && sudo firewall-cmd --reload`;
+  }
+  return `allow TCP ${port} inbound in your firewall (ufw or firewalld)`;
+}
+
+/** Hostname of an http(s) public URL, or undefined when it is unset or unusable. */
+function publicHostname(publicUrl: string): string | undefined {
+  const raw = publicUrl.trim();
+  if (raw.length === 0) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when the public host names this machine. A mismatch on Linux usually means the
+ * traffic arrives through NAT or a proxy, so a closed firewall port is the likely reason
+ * a phone cannot connect.
+ */
+function publicHostIsLocal(hostname: string): boolean {
+  if (hostname === 'localhost' || hostname === '::1' || hostname.startsWith('127.')) return true;
+  return discoverInterfaces().some(
+    (candidate) =>
+      candidate.address.toLowerCase() === hostname || candidate.name.toLowerCase() === hostname,
+  );
+}
 
 export interface ServerJson {
   port: number;
@@ -150,6 +237,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   // made the provider Vision toggle unreachable for those rows. Null them once per boot.
   repos.providers.repairDefaultCapabilities();
   const bus = createEventBus();
+  /** One id per server process: a new process failing is a new failure to the renderer. */
+  const warningInstance = randomUUID();
+
+  function emitWarning(payload: { message: string; code?: string }): void {
+    bus.emit({
+      kind: 'event',
+      type: 'server.warning',
+      payload: { ...payload, instance: warningInstance },
+    });
+  }
   const token = ensureToken();
   const startedAt = Date.now();
   const storedRemote = repos.settings.get().remote ?? DEFAULT_REMOTE_SETTINGS;
@@ -169,8 +266,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const secrets = createSecretBridge(options.parentPort);
   const resolveCommand = createResolveCommand();
   const warnings = createWarningLog();
+  // A renderer can connect long after a boot-time bind failure, so the last warnings are
+  // kept in memory and replayed once to each new socket. They are never persisted.
+  const recentWarnings: ServerEvent[] = [];
   bus.subscribe((event) => {
-    if (event.type === 'server.warning') warnings.push(event.payload.message);
+    if (event.type !== 'server.warning') return;
+    warnings.push(event.payload.message);
+    recentWarnings.push(event);
+    if (recentWarnings.length > RECENT_WARNING_LIMIT) {
+      recentWarnings.splice(0, recentWarnings.length - RECENT_WARNING_LIMIT);
+    }
   });
 
   const providers = createProvidersService({
@@ -347,6 +452,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     getSettings,
     sockets,
     allowSessionAuth: false,
+    getRecentWarnings: () => recentWarnings,
   });
 
   // The desktop listener stays on loopback at a stable OS assigned port. Remote access
@@ -379,20 +485,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       getSettings,
       sockets,
       allowSessionAuth: true,
+      getRecentWarnings: () => recentWarnings,
     });
     try {
       await listen(server, remote.bindHost, remote.port);
     } catch (error) {
       await attached.close();
       server.closeAllConnections();
-      const reason = error instanceof Error ? error.message : String(error);
-      bus.emit({
-        kind: 'event',
-        type: 'server.warning',
-        payload: {
-          message: `Remote access could not listen on ${remote.bindHost}:${remote.port} (${reason}). The desktop stays on loopback.`,
-          code: 'remote-bind-failed',
-        },
+      const detail = error instanceof Error ? error.message : String(error);
+      emitWarning({
+        message: `Remote access could not listen on ${remote.bindHost}:${remote.port} (${errorCode(error)}). ${detail}. The desktop stays on loopback.`,
+        code: 'remote-bind-failed',
       });
       return;
     }
@@ -400,6 +503,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     remoteServer = server;
     remoteWs = attached;
     remotePort = address !== null && typeof address !== 'string' ? address.port : undefined;
+    // The listener is up, so the old bind and reconfigure failures are no longer true.
+    pruneResolvedRemoteWarnings(recentWarnings);
+    const boundPort = remotePort ?? remote.port;
+    const publicHost = publicHostname(remote.publicUrl);
+    if (process.platform === 'linux' && publicHost !== undefined && !publicHostIsLocal(publicHost)) {
+      emitWarning({
+        code: 'remote-firewall-hint',
+        message: `Remote access is listening on ${remote.bindHost}:${boundPort}, but ${publicHost} is not an address of this machine. If a phone cannot connect, ${firewallAllowHint(boundPort)}.`,
+      });
+    }
   };
 
   const closeRemoteListener = async (): Promise<void> => {
@@ -408,6 +521,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     remoteServer = undefined;
     remoteWs = undefined;
     remotePort = undefined;
+    // Nothing is listening now, so a warning about the previous listener is history the
+    // next socket must not be told; a fresh failure emits its own warning.
+    pruneResolvedRemoteWarnings(recentWarnings);
     sockets.disconnectAllRemote();
     if (attached !== undefined) await attached.close();
     if (server !== undefined) {
@@ -420,11 +536,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const reconfigureRemote = async (next: RemoteSettings): Promise<void> => {
     const previous = remote;
     remote = next;
-    const listenerChanged =
-      previous.enabled !== next.enabled ||
-      previous.bindHost !== next.bindHost ||
-      previous.port !== next.port;
-    if (!listenerChanged) return;
+    // The same predicate the renderer uses to clear a stale banner, so the two agree on
+    // what a rebind is.
+    if (!remoteListenerChanged(previous, next)) return;
     await closeRemoteListener();
     await openRemoteListener();
   };
@@ -434,13 +548,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const next = event.payload.remote;
     if (JSON.stringify(next) === JSON.stringify(remote)) return;
     void reconfigureRemote(next).catch((error: unknown) => {
-      bus.emit({
-        kind: 'event',
-        type: 'server.warning',
-        payload: {
-          message: `Remote access could not be reconfigured: ${error instanceof Error ? error.message : String(error)}`,
-          code: 'remote-reconfigure-failed',
-        },
+      const detail = error instanceof Error ? error.message : String(error);
+      emitWarning({
+        message: `Remote access could not be reconfigured for ${next.bindHost}:${next.port} (${errorCode(error)}). ${detail}`,
+        code: 'remote-reconfigure-failed',
       });
     });
   });
