@@ -1,0 +1,174 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { buildRepoMap, estimateRepoTokens } from './repomap.js';
+
+const roots: string[] = [];
+
+/** A temporary git repository whose tracked files are exactly `files`. */
+function repo(files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), 'tuffcode-repomap-'));
+  roots.push(root);
+  execFileSync('git', ['init', '-b', 'main'], { cwd: root, stdio: 'ignore' });
+  for (const [path, content] of Object.entries(files)) {
+    const target = join(root, path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, content);
+  }
+  execFileSync('git', ['add', '-A'], { cwd: root, stdio: 'ignore' });
+  return root;
+}
+
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe('buildRepoMap', () => {
+  it('parses definitions from TypeScript, TSX, JavaScript and Python', async () => {
+    const root = repo({
+      'src/app.ts': [
+        "import { b } from './b';",
+        'export interface Shape {',
+        '  area(): number;',
+        '}',
+        'export type Id = string;',
+        "export const VERSION = '1';",
+        'export class Box {',
+        '  constructor(public size: number) {}',
+        '  area(): number {',
+        '    return 1;',
+        '  }',
+        '}',
+        'export function make(size: number): Box {',
+        '  return new Box(size);',
+        '}',
+      ].join('\n'),
+      'src/view.tsx': 'export function View() {\n  return null;\n}\n',
+      'src/legacy.js': 'function old() {}\n',
+      'py/tool.py': [
+        'class Runner:',
+        '    def run(self, task):',
+        '        pass',
+        '',
+        'def main(argv):',
+        '    pass',
+      ].join('\n'),
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('src/app.ts:');
+    expect(map.text).toContain('interface Shape');
+    expect(map.text).toContain('type Id');
+    expect(map.text).toContain('const VERSION');
+    expect(map.text).toContain('class Box');
+    expect(map.text).toContain('constructor(');
+    expect(map.text).toContain('area(');
+    expect(map.text).toContain('function make');
+    expect(map.text).toContain('View');
+    expect(map.text).toContain('function old');
+    expect(map.text).toContain('py/tool.py:');
+    expect(map.text).toContain('class Runner');
+    expect(map.text).toContain('def run');
+    expect(map.text).toContain('def main');
+    expect(map.files).toBeGreaterThanOrEqual(4);
+    expect(map.tokens).toBe(estimateRepoTokens(map.text));
+  });
+
+  it('ranks query matches, then references, then path depth', async () => {
+    const root = repo({
+      'src/alpha.ts': 'export function alpha() {}\n',
+      'src/beta.ts': 'export function beta() {}\n',
+      'deep/nested/gamma.ts': 'export function gamma() {}\n',
+      'src/calls.ts': 'alpha();\nalpha();\nalpha();\n',
+    });
+
+    const map = await buildRepoMap({ cwd: root, query: 'beta' });
+    const order = ['beta', 'alpha', 'gamma'].map((name) => map.text.indexOf(name));
+
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect(order[0]).toBeLessThan(order[1] ?? -1);
+    expect(order[1]).toBeLessThan(order[2] ?? -1);
+  });
+
+  it('sizes the tree to the token budget by binary search', async () => {
+    const lines = Array.from({ length: 30 }, (_unused, index) => `export function f${index}() {}`);
+    const root = repo({ 'src/many.ts': `${lines.join('\n')}\n` });
+
+    const small = await buildRepoMap({ cwd: root, budgetTokens: 60 });
+    expect(small.tokens).toBeLessThanOrEqual(60);
+    expect(small.definitions).toBeGreaterThan(0);
+    expect(small.definitions).toBeLessThan(30);
+    expect(small.text.length).toBeLessThan(60 * 4 + 4);
+
+    const large = await buildRepoMap({ cwd: root, budgetTokens: 5_000 });
+    expect(large.definitions).toBe(30);
+    expect(large.tokens).toBeLessThanOrEqual(5_000);
+
+    const medium = await buildRepoMap({ cwd: root, budgetTokens: 200 });
+    expect(medium.definitions).toBeGreaterThanOrEqual(small.definitions);
+    expect(medium.definitions).toBeLessThanOrEqual(large.definitions);
+  });
+
+  it('skips a file that fails to parse instead of failing the map', async () => {
+    const root = repo({
+      'src/bad.ts': '}\n',
+      'src/good.ts': 'export function fine() {}\n',
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('function fine');
+    expect(map.text).not.toContain('src/bad.ts');
+    expect(map.skipped).toBe(1);
+  });
+
+  it('ignores binary files, files above 256 KB and untracked build output', async () => {
+    const root = repo({
+      'src/bin.ts': 'const x = 1;\0\n',
+      'src/huge.ts': `export const big = 1;\n${'x'.repeat(300 * 1024)}`,
+      'src/kept.ts': 'export function kept() {}\n',
+    });
+    mkdirSync(join(root, 'dist'), { recursive: true });
+    writeFileSync(join(root, 'dist', 'build.js'), 'function built() {}\n');
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('function kept');
+    expect(map.text).not.toContain('bin.ts');
+    expect(map.text).not.toContain('huge.ts');
+    expect(map.text).not.toContain('dist/build.js');
+    expect(map.text).not.toContain('function built');
+    expect(map.skipped).toBe(2);
+  });
+
+  it('truncates a long signature at 120 characters on one line', async () => {
+    const parameters = Array.from({ length: 30 }, (_unused, index) => `argument${index}: string`);
+    const root = repo({
+      'src/long.ts': `export function veryLong(${parameters.join(', ')}): void {}\n`,
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+    const signatureLine = map.text
+      .split('\n')
+      .find((line) => line.includes('veryLong') && !line.endsWith(':'));
+
+    expect(signatureLine).toBeDefined();
+    const signature = (signatureLine ?? '').trim();
+    expect(signature.length).toBeLessThanOrEqual(120);
+    expect(signature.endsWith('...')).toBe(true);
+  });
+
+  it('is deterministic for the same repository and query', async () => {
+    const root = repo({
+      'src/a.ts': 'export function one() {}\nexport function two() {}\n',
+      'src/b.ts': 'one();\ntwo();\n',
+    });
+
+    const first = await buildRepoMap({ cwd: root, query: 'one two' });
+    const second = await buildRepoMap({ cwd: root, query: 'one two' });
+    expect(second.text).toBe(first.text);
+  });
+});
