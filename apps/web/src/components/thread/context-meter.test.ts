@@ -16,7 +16,6 @@ import {
   limitSourceLabel,
   segmentPercent,
   spendWarnings,
-  todayCostUsd,
   usagePercent,
   type ContextUsage,
 } from './context-meter';
@@ -77,21 +76,6 @@ describe('spend formatting and warnings', () => {
     for (const [value, expected] of cases) {
       expect(formatUsd(value)).toBe(expected);
     }
-  });
-
-  it('sums only known costs from the local day', () => {
-    const now = new Date(2026, 0, 15, 12, 0, 0);
-    const today = new Date(2026, 0, 15, 10, 0, 0).toISOString();
-    const yesterday = new Date(2026, 0, 14, 23, 0, 0).toISOString();
-    const rows = [
-      { createdAt: today, costUsd: 0.2 },
-      { createdAt: today, costUsd: 0.3 },
-      { createdAt: today, costUsd: null },
-      { createdAt: yesterday, costUsd: 9 },
-    ];
-    expect(todayCostUsd(rows, now)).toBeCloseTo(0.5);
-    expect(todayCostUsd([{ createdAt: today, costUsd: null }], now)).toBeNull();
-    expect(todayCostUsd([], now)).toBeNull();
   });
 
   it('warns only for enabled thresholds with a known total', () => {

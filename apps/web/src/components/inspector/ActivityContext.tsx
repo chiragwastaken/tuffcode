@@ -14,7 +14,6 @@ import {
   formatUsd,
   limitSourceLabel,
   spendWarnings,
-  todayCostUsd,
   usagePercent,
   type ContextUsage,
 } from '../thread/context-meter';
@@ -130,7 +129,7 @@ export function ActivityContext({ threadId, showPrompt }: { threadId: string; sh
       ? { thread: false, day: false }
       : spendWarnings({
           threadUsd: spend.total.costUsd,
-          todayUsd: todayCostUsd(spend.turns),
+          todayUsd: spend.today.usd,
           warnUsdPerThread: spendSettings?.warnUsdPerThread ?? 0,
           warnUsdPerDay: spendSettings?.warnUsdPerDay ?? 0,
         });
@@ -282,7 +281,14 @@ export function ActivityContext({ threadId, showPrompt }: { threadId: string; sh
           <div className="flex items-baseline justify-between gap-2 text-xs">
             <span className="font-medium text-foreground">{formatUsd(spend.total.costUsd)}</span>
             <span className="text-2xs text-muted-foreground">
-              {formatTokenCount(spend.total.cachedInputTokens)} cache saved
+              cache saved {formatUsd(spend.total.cacheSavingsUsd)}
+            </span>
+          </div>
+          <div className="flex items-baseline justify-between gap-2 text-2xs text-muted-foreground">
+            <span>Today</span>
+            <span className="tabular-nums">
+              {formatUsd(spend.today.usd)} · {formatTokenCount(spend.today.tokens)} tok ·{' '}
+              {spend.today.turns} turns
             </span>
           </div>
           {warnings.thread || warnings.day ? (
@@ -308,7 +314,7 @@ export function ActivityContext({ threadId, showPrompt }: { threadId: string; sh
                     tok
                   </span>
                   <span className="tabular-nums text-muted-foreground">
-                    {formatTokenCount(turn.cachedInputTokens)} saved
+                    saved {formatUsd(turn.cacheSavingsUsd)}
                   </span>
                   <span className="w-14 text-right tabular-nums text-muted-foreground">
                     {formatUsd(turn.costUsd)}

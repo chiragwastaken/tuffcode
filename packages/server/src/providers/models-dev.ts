@@ -238,6 +238,18 @@ export interface EnrichOptions {
 
 const IndexFileSchema = z.object({ fetchedAt: z.number(), index: z.record(z.string(), z.unknown()) });
 
+/** Reads the cached models.dev index without touching the network; null when absent. */
+export async function readCachedMetaIndex(cacheDir: string): Promise<MetaIndex | null> {
+  try {
+    const parsed = IndexFileSchema.safeParse(
+      JSON.parse(await readFile(join(cacheDir, 'models-dev.json'), 'utf8')),
+    );
+    return parsed.success ? (parsed.data.index as MetaIndex) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function loadIndex(options: EnrichOptions, fetchFn: MetaFetch): Promise<MetaIndex | null> {
   if (options.cacheDir === undefined) return null;
   const file = join(options.cacheDir, 'models-dev.json');

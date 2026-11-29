@@ -12,12 +12,14 @@ import {
   type Thread,
   type ThreadEventRow,
 } from '@tuffcode/contracts';
+import { cacheRoot } from '@tuffcode/shared';
 import type { z } from 'zod';
 import { buildBrainGraph } from './brain/graph.js';
 import { createBrainRpcHandlers, type BrainHandlerDeps } from './brain/handlers.js';
 import { searchMemory } from './brain/search.js';
 import { createBrainStore } from './brain/store.js';
 import { createCommentHandlers } from './comments/rpc.js';
+import { cacheSavings } from './context/pricing.js';
 import { createContextHandlers } from './context/rpc.js';
 import { createCouncilHandlers } from './council/rpc.js';
 import type { Council } from './council/types.js';
@@ -48,6 +50,7 @@ import { createPeerHandlers } from './peers/rpc.js';
 import type { PeersService } from './peers/service.js';
 import { addProject, listProjects, refreshProject, removeProject } from './projects.js';
 import { createPromptHandlers } from './prompt/rpc.js';
+import { readCachedMetaIndex } from './providers/models-dev.js';
 import { createProviderHandlers } from './providers/rpc.js';
 import type { ProvidersService } from './providers/service.js';
 import { createRunnerHandlers } from './runner/rpc.js';
@@ -229,12 +232,34 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   }));
   define('diff.applyHunks', (params) => applyHunks(deps.repos, params));
 
-  define('usage.get', ({ threadId }) => {
+  define('usage.get', async ({ threadId }) => {
     // getThread is the ownership check: an unknown thread is not-found.
     getThread(deps.repos, threadId);
+    const index = await readCachedMetaIndex(cacheRoot());
+    let savingsUsd: number | null = null;
+    const turns = deps.repos.turnUsage.listByThread(threadId).map((turn) => {
+      // A reported total already includes the cache discount, so it must not also
+      // receive a computed saving. Without a cached price the saving is unknown.
+      const saving =
+        turn.costSource === 'reported' || index === null
+          ? null
+          : cacheSavings(index, turn.modelId, {
+              inputTokens: turn.inputTokens,
+              cachedInputTokens: turn.cachedInputTokens,
+              cacheWriteInputTokens: turn.cacheWriteInputTokens,
+              outputTokens: turn.outputTokens,
+              reasoningOutputTokens: turn.reasoningOutputTokens,
+            }).usd;
+      if (saving !== null) savingsUsd = (savingsUsd ?? 0) + saving;
+      return { ...turn, cacheSavingsUsd: saving };
+    });
     return {
-      turns: deps.repos.turnUsage.listByThread(threadId),
-      total: deps.repos.turnUsage.totalByThread(threadId),
+      turns,
+      total: {
+        ...deps.repos.turnUsage.totalByThread(threadId),
+        cacheSavingsUsd: savingsUsd,
+      },
+      today: deps.repos.turnUsage.todayTotals(),
     };
   });
 

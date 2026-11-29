@@ -90,12 +90,6 @@ export function formatPercent(percent: number): string {
   return `${Math.round(clampPercent(percent) * 100)}%`;
 }
 
-/** A usage row's cost inputs for the local-day total. */
-export interface SpendRow {
-  createdAt: string;
-  costUsd: number | null;
-}
-
 export interface SpendThresholds {
   warnUsdPerThread: number;
   warnUsdPerDay: number;
@@ -116,24 +110,6 @@ export function formatUsd(value: number | null | undefined): string {
   if (value === 0) return '$0.00';
   if (value < 0.01) return '<$0.01';
   return `$${value.toFixed(2)}`;
-}
-
-/**
- * Sum of known costs from rows created on the local day of `now`. Null when no row has
- * a known cost, so an unknown price cannot read as a zero-spend day.
- */
-export function todayCostUsd(rows: readonly SpendRow[], now: Date = new Date()): number | null {
-  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  let total = 0;
-  let known = false;
-  for (const row of rows) {
-    if (row.costUsd === null || !Number.isFinite(row.costUsd)) continue;
-    const at = Date.parse(row.createdAt);
-    if (!Number.isFinite(at) || at < start) continue;
-    total += row.costUsd;
-    known = true;
-  }
-  return known ? total : null;
 }
 
 /**
