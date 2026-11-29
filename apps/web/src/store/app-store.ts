@@ -507,6 +507,8 @@ export interface AppState {
   diagnostics: Record<string, DiagnosticsFileSummary[]>;
   /** Installed plugins, refreshed by `plugins.updated`. */
   plugins: InstalledPlugin[];
+  /** True while the user owns the browser; server state, mirrored by an event. */
+  browserTakeover: boolean;
 
   setBootstrap(bootstrap: BootstrapInfo): void;
   setConnection(connection: ConnectionStatus): void;
@@ -543,6 +545,7 @@ export interface AppState {
   /** Replaces the per-file counts for a thread; the server sends the whole summary. */
   setDiagnostics(threadId: string, files: DiagnosticsFileSummary[]): void;
   setPlugins(plugins: InstalledPlugin[]): void;
+  setBrowserTakeover(active: boolean): void;
   mergeSubagentViews(threadId: string, views: readonly SubagentView[]): void;
   openSubagent(childId: string): void;
   closeSubagentPane(): void;
@@ -551,6 +554,7 @@ export interface AppState {
 
 const initialState = {
   diagnostics: {} as Record<string, DiagnosticsFileSummary[]>,
+  browserTakeover: false,
   connection: 'connecting' as ConnectionStatus,
   bootstrap: null,
   devices: [] as DeviceEntry[],
@@ -949,6 +953,7 @@ export function createAppStore() {
     setPlugins: (plugins) => set({ plugins }),
     setDiagnostics: (threadId, files) =>
       set((state) => ({ diagnostics: { ...state.diagnostics, [threadId]: files } })),
+    setBrowserTakeover: (active) => set({ browserTakeover: active }),
 
     mergeSubagentViews: (threadId, views) =>
       set((state) => {

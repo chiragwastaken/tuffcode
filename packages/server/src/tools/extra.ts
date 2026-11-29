@@ -17,6 +17,7 @@ import {
   type Settings,
 } from '@tuffcode/contracts';
 import { BROWSER_ACTIONS, type BrowserAction } from '@tuffcode/prompt';
+import type { BrowserActAction } from '../browser/bridge.js';
 import { z } from 'zod';
 import type { MemorySearchInput, MemorySearchResult } from '../brain/search.js';
 import type { BrowserReadAction, BrowserReadData } from '../browser/bridge.js';
@@ -78,6 +79,15 @@ export interface ExtraToolDeps {
   webSearch?: (input: WebSearchInput) => Promise<string>;
   /** Reads the built-in browser for the read-only `browser` tool. */
   browserRead?: (action: BrowserReadAction) => Promise<BrowserReadData>;
+  /** Acts on a `@eN` ref from the latest snapshot. */
+  browserAct?: (input: {
+    action: BrowserActAction;
+    ref: number;
+    role: string;
+    name: string;
+    text?: string;
+    key?: string;
+  }) => Promise<{ action: BrowserActAction; ref: number; role: string; name: string }>;
   /** Broadcasts a server event after a config write; absent keeps writes silent. */
   emit?: (event: ServerEvent) => void;
 }
@@ -694,8 +704,28 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
             );
           }
           case 'browser': {
-            if (deps.browserRead === undefined) throw new Error('the browser is unavailable');
             const action = requireString(args, 'action');
+            if (action === 'click' || action === 'type' || action === 'scroll' || action === 'press') {
+              if (deps.browserAct === undefined) throw new Error('the browser is unavailable');
+              const ref = args['ref'];
+              if (typeof ref !== 'number' || !Number.isInteger(ref) || ref < 1) {
+                throw new Error('ref must be the @eN number from the latest snapshot');
+              }
+              const role = requireString(args, 'role');
+              const name = typeof args['name'] === 'string' ? args['name'] : '';
+              const text = typeof args['text'] === 'string' ? args['text'] : undefined;
+              const key = typeof args['key'] === 'string' ? args['key'] : undefined;
+              const result = await deps.browserAct({
+                action,
+                ref,
+                role,
+                name,
+                ...(text === undefined ? {} : { text }),
+                ...(key === undefined ? {} : { key }),
+              });
+              return `browser ${result.action} @e${result.ref} ${result.role}: ${result.name}`;
+            }
+            if (deps.browserRead === undefined) throw new Error('the browser is unavailable');
             if (!(BROWSER_ACTIONS as readonly string[]).includes(action)) {
               throw new Error(`unknown browser action: ${action}`);
             }

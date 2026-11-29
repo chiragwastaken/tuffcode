@@ -280,6 +280,10 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
     'diagnostics.updated',
     z.object({ threadId: IdSchema, files: DiagnosticsFileSchema.array() }),
   ),
+  serverEvent(
+    'browser.takeover',
+    z.object({ threadId: IdSchema, active: z.boolean() }),
+  ),
   /** Discovered commands changed; the palette drops its cache and refetches. */
   serverEvent('commands.updated', z.object({})),
   /** Discovered skills changed; the palette drops its cache and refetches. */
