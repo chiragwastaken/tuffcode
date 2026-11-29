@@ -1,11 +1,19 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Thread } from '@tuffcode/contracts';
+import type { Logger } from '@tuffcode/shared';
+import type { IPty } from 'node-pty';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { RpcError } from '../errors.js';
-import { createTestContext, type TestContext } from '../test-support.js';
+import { createEventBus } from '../events.js';
+import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
 import { commandExists, resolveShell } from './shell.js';
-import { TerminalService, terminalEnv, type TerminalDataEvent } from './service.js';
+import {
+  parseSessionListing,
+  TerminalService,
+  terminalEnv,
+  type TerminalDataEvent,
+} from './service.js';
 
 const NOW = '2026-11-24T00:00:00.000Z';
 /**
@@ -117,6 +125,8 @@ describe('TerminalService', () => {
         events.push(event);
         for (const waiter of waiters) waiter();
       },
+      logger: silentLogger(),
+      bus: createEventBus(),
     });
   });
 
@@ -210,6 +220,17 @@ describe('TerminalService', () => {
     expect(env.KEEP).toBe('yes');
     expect(env.TUFFCODE_TOKEN).toBeUndefined();
     expect(env.Tuffcode_Token).toBeUndefined();
+  });
+
+  it('treats a session column without the session id as unknown, not empty', () => {
+    // Darwin's sess is a bare hex session pointer, and some ps formats print 0.
+    expect(parseSessionListing('  1 7ff7c0a12340\n  2 7ff7c0a12340\n', 4242)).toBeNull();
+    // An all-decimal pointer still is not the session id.
+    expect(parseSessionListing('  1 123456789012\n  2 123456789012\n', 4242)).toBeNull();
+    expect(parseSessionListing('  1      0\n  2      0\n', 4242)).toBeNull();
+    expect(parseSessionListing('', 4242)).toBeNull();
+    expect(parseSessionListing('  1      7\n  2      0\n', 4242)).toBeNull();
+    expect(parseSessionListing('  1      7\n  2      7\n', 7)).toEqual([1, 2]);
   });
 
   it('rejects input, resize, and close for an unknown terminal', async () => {
@@ -369,6 +390,58 @@ describe('TerminalService', () => {
           // Already gone, which is the expected outcome.
         }
       }
+    },
+    ROUND_TRIP_TIMEOUT_MS,
+  );
+
+  it(
+    'returns false and reports when the exit never arrives',
+    async () => {
+      const worktree = join(ctx.env.root, 'wt-no-exit');
+      mkdirSync(worktree, { recursive: true });
+      addThread(ctx, 'thr_no_exit', worktree);
+      const logged: Array<{ message: string; fields?: Record<string, unknown> }> = [];
+      const warnings: string[] = [];
+      const bus = createEventBus();
+      bus.subscribe((event) => {
+        if (event.type === 'server.warning') warnings.push(event.payload.message);
+      });
+      const logger: Logger = {
+        ...silentLogger(),
+        warn: (message, fields) => {
+          logged.push({ message, fields });
+        },
+      };
+      // A pty that never emits onExit and whose pid cannot be signalled: the exit
+      // wait has to time out and the close has to report instead of throwing.
+      const pid = 2_147_483_647;
+      const stuck = {
+        pid,
+        onData: () => undefined,
+        onExit: () => undefined,
+        write: () => undefined,
+        resize: () => undefined,
+        kill: () => undefined,
+      } as unknown as IPty;
+      const local = new TerminalService({
+        repos: ctx.repos,
+        onData: () => undefined,
+        logger,
+        bus,
+        spawnPty: () => stuck,
+      });
+
+      const { terminalId } = local.open('thr_no_exit', 80, 24);
+      await expect(local.close(terminalId)).resolves.toBe(false);
+      expect(local.size).toBe(0);
+      expect(logged).toHaveLength(1);
+      expect(logged[0]?.fields).toMatchObject({
+        terminalId,
+        pid,
+        sessionId: isWindows ? null : pid,
+      });
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain(String(pid));
     },
     ROUND_TRIP_TIMEOUT_MS,
   );
