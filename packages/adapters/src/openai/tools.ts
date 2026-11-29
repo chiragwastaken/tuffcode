@@ -231,9 +231,17 @@ const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
-  diagnostics: [],
-  web_search: [],
-  browser: ['snapshot', 'console', 'requests', 'url', 'click', 'type', 'scroll', 'press'],
+  browser: [
+    'snapshot',
+    'console',
+    'requests',
+    'url',
+    'navigate',
+    'click',
+    'type',
+    'scroll',
+    'press',
+  ],
 };
 
 /** Tools without an `action` argument; their key argument names what they do. */
@@ -280,6 +288,10 @@ export function classifyExtraTool(
     // Reading the page changes nothing, so no mode asks.
     if (action === 'snapshot' || action === 'console' || action === 'requests' || action === 'url') {
       return 'allow';
+    }
+    if (action === 'navigate') {
+      if (mode === 'read-only') return 'deny';
+      return mode === 'full-auto' ? 'allow' : 'approve';
     }
     // An interaction that could submit a form or fill a credential always asks, in
     // every mode including full-auto: that is the prompt-injection mitigation.
