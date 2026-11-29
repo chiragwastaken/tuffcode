@@ -32,6 +32,15 @@ function writeCommand(projectPath: string): void {
   );
 }
 
+function writeCommandNamed(projectPath: string, name: string): void {
+  const dir = join(projectPath, '.tuffcode', 'commands');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, `${name}.md`),
+    `---\nname: ${name}\ndescription: ${name} command\n---\nBody\n`,
+  );
+}
+
 describe('commands.reload', () => {
   let ctx: TestContext;
   let repo: string;
@@ -100,6 +109,7 @@ describe('commands.reload', () => {
     const text = await reloadConfig({ repos: ctx.repos, bus, mcp: { invalidate } }, projectId);
 
     expect(text).toContain('Failed: MCP servers (bridge down)');
+    expect(text).not.toMatch(/\d+ MCP servers/);
     const types = events.map((event) => event.type);
     expect(types).not.toContain('mcp.updated');
     for (const type of [
@@ -113,10 +123,40 @@ describe('commands.reload', () => {
     }
   });
 
-  it('skips the connector section when no MCP service is wired', async () => {
+  it('does not count a section that failed', async () => {
+    vi.spyOn(ctx.repos.providers, 'list').mockImplementation(() => {
+      throw new Error('db closed');
+    });
+
+    const text = await reloadConfig(
+      { repos: ctx.repos, mcp: { invalidate: vi.fn(() => Promise.resolve()) } },
+      projectId,
+    );
+
+    expect(text).toContain('Failed: providers (db closed)');
+    expect(text).not.toMatch(/\d+ providers/);
+    expect(text).toContain('MCP servers');
+  });
+
+  it('names the connector section when no MCP service is wired', async () => {
     const text = await reloadConfig({ repos: ctx.repos }, projectId);
-    expect(text).toContain('1 MCP servers');
+    expect(text).toContain('Not refreshed: MCP servers (no MCP service is wired)');
+    expect(text).not.toMatch(/\d+ MCP servers/);
     expect(text).not.toContain('Failed');
+  });
+
+  it('discovers a command added while the app is running after a reload', async () => {
+    const bus = createEventBus();
+    bus.subscribe((event) => events.push(event));
+    const before = listCommands(repo, { pluginDirs: pluginCommandDirs(ctx.repos) });
+
+    writeCommandNamed(repo, 'release-notes');
+    const text = await reloadConfig({ repos: ctx.repos, bus }, projectId);
+
+    expect(text).toContain(`${before.length + 1} commands`);
+    const commands = listCommands(repo, { pluginDirs: pluginCommandDirs(ctx.repos) });
+    expect(commands.map((command) => command.name)).toContain('release-notes');
+    expect(events.some((event) => event.type === 'commands.updated')).toBe(true);
   });
 
   it('refuses an unknown project', async () => {
