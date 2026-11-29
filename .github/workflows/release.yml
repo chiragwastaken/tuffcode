@@ -257,7 +257,10 @@ jobs:
             echo "::error::latest-linux.yml has no blockMapSize for the AppImage"
             exit 1
           fi
-          if awk '/url:/ { deb = ($0 ~ /\.deb$/) } deb && /blockMapSize:/ { found = 1 } END { exit(found ? 1 : 0) }' latest-linux.yml; then
+          # The same awk with a positive control: exit 0 when a deb blockMapSize
+          # is found, so the `if` fires exactly on the defect. The previous
+          # inversion passed clean manifests and failed correct ones.
+          if awk '/url:/ { deb = ($0 ~ /\.deb$/) } deb && /blockMapSize:/ { found = 1 } END { exit(found ? 0 : 1) }' latest-linux.yml; then
             echo "::error::latest-linux.yml claims a blockMapSize for the deb"
             exit 1
           fi
