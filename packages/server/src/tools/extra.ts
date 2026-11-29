@@ -100,6 +100,18 @@ const ConfigModelSchema = z.record(z.string(), z.unknown());
 /** MCP env values are stored in plain text, so secret-shaped names are refused, D48. */
 const SECRET_ENV_KEY = /(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i;
 
+/** The ref shapes a model can send: `@e1`, `e1`, `1`, or the number 1. */
+export function parseBrowserRef(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 1 ? value : null;
+  }
+  if (typeof value !== 'string') return null;
+  const match = /^@?e?(\d+)$/i.exec(value.trim());
+  if (match === null || match[1] === undefined) return null;
+  const ref = Number(match[1]);
+  return Number.isSafeInteger(ref) && ref >= 1 ? ref : null;
+}
+
 function failure(error: unknown): string {
   return error instanceof Error ? error.message : 'request failed';
 }
@@ -710,9 +722,9 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
             }
             if (action === 'click' || action === 'type' || action === 'scroll' || action === 'press') {
               if (deps.browserAct === undefined) throw new Error('the browser is unavailable');
-              const ref = args['ref'];
-              if (typeof ref !== 'number' || !Number.isInteger(ref) || ref < 1) {
-                throw new Error('ref must be the @eN number from the latest snapshot');
+              const ref = parseBrowserRef(args['ref']);
+              if (ref === null) {
+                throw new Error('ref must be @eN from the latest snapshot');
               }
               const role = requireString(args, 'role');
               const name = typeof args['name'] === 'string' ? args['name'] : '';

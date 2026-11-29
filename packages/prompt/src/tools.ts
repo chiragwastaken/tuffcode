@@ -545,12 +545,15 @@ export const BROWSER_TOOL: ExtraToolSchema = {
     oneOf: [
       {
         properties: {
-          action: {
-            type: 'string',
-            enum: ['snapshot', 'console', 'requests', 'url', 'navigate'],
-          },
+          action: { type: 'string', enum: ['snapshot', 'console', 'requests', 'url'] },
         },
         required: ['action'],
+      },
+      {
+        properties: {
+          action: { type: 'string', enum: ['navigate'] },
+        },
+        required: ['action', 'url'],
       },
       {
         properties: {

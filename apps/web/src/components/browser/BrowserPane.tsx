@@ -35,7 +35,9 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
   const rpc = useRpc();
   const takeover = useAppStore((state) => state.browserTakeover);
   const threadId = useAppStore((state) => state.activeThreadId);
+  const connected = useAppStore((state) => state.connection === 'open');
   const [leaseBusy, setLeaseBusy] = useState(false);
+  const [leaseKnown, setLeaseKnown] = useState(false);
   const [history, setHistory] = useState<string[]>(() =>
     initialUrl === undefined ? [] : [initialUrl],
   );
@@ -61,19 +63,24 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
   );
 
   // The lease is server state: after a renderer reload the event is gone, so read it.
+  // Re-read when the socket reconnects; a failed read keeps the buttons pending.
   useEffect(() => {
-    if (threadId === null) return;
+    if (threadId === null || !connected) return;
     let disposed = false;
     void rpc.request('browser.get', { threadId }).then(
       (state) => {
-        if (!disposed) useAppStore.getState().setBrowserTakeover(state.takeover);
+        if (disposed) return;
+        useAppStore.getState().setBrowserTakeover(state.takeover);
+        setLeaseKnown(true);
       },
-      () => undefined,
+      () => {
+        if (!disposed) setLeaseKnown(false);
+      },
     );
     return () => {
       disposed = true;
     };
-  }, [rpc, threadId]);
+  }, [rpc, threadId, connected]);
 
   // Closing the pane gives the page back, so a later agent call is not refused forever.
   useEffect(
@@ -144,11 +151,11 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
           variant="ghost"
           size="sm"
           data-testid="browser-takeover"
-          disabled={leaseBusy || threadId === null}
+          disabled={leaseBusy || threadId === null || !leaseKnown}
           onClick={() => void setLease(!takeover)}
         >
           <Hand className="mr-1 size-3" />
-          {takeover ? 'Release' : 'Take over'}
+          {!leaseKnown ? 'Checking…' : takeover ? 'Release' : 'Take over'}
         </Button>
         <IconButton
           icon={ExternalLink}

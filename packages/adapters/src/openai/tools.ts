@@ -223,6 +223,15 @@ export function isDestructiveCommand(command: string): boolean {
   return DESTRUCTIVE_COMMANDS.some((pattern) => pattern.test(command));
 }
 
+/** `@e1`, `e1`, `1` and the number 1 all name the same snapshot ref. */
+function browserRefNumber(value: unknown): number {
+  if (typeof value === 'number') return Number.isInteger(value) && value >= 1 ? value : 0;
+  if (typeof value !== 'string') return 0;
+  const match = /^@?e?(\d+)$/i.exec(value.trim());
+  if (match === null || match[1] === undefined) return 0;
+  return Number(match[1]);
+}
+
 /** Known actions per extra tool; anything else is refused rather than guessed at. */
 const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   mcp: ['list', 'call'],
@@ -231,6 +240,8 @@ const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
+  diagnostics: [],
+  web_search: [],
   browser: [
     'snapshot',
     'console',
@@ -299,7 +310,7 @@ export function classifyExtraTool(
     if (args['submit'] === true) return 'approve';
     // The ref risk comes from the last snapshot. An unknown ref (stale, or never
     // snapshotted on this page) fails closed and asks rather than guessing.
-    const ref = typeof args['ref'] === 'number' ? args['ref'] : 0;
+    const ref = browserRefNumber(args['ref']);
     if (browserRefRegistry.risk(ref) !== 'safe') return 'approve';
     return mode === 'full-auto' ? 'allow' : 'approve';
   }

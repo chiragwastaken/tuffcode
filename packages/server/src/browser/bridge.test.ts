@@ -217,3 +217,40 @@ describe('ref map lifetime', () => {
     expect(browserRefRegistry.risk(1)).toBe('unknown');
   });
 });
+
+describe('state-driven reset', () => {
+  it('forgets refs when the reported page URL changes', async () => {
+    const fake = fakePort();
+    const browser = createBrowserBridge(fake.port);
+    const snapshot = browser.call({ method: 'read', action: 'snapshot' });
+    const id = fake.sent.at(-1)?.['id'];
+    fake.deliver({
+      id,
+      ok: true,
+      value: {
+        method: 'read',
+        action: 'snapshot',
+        data: {
+          action: 'snapshot',
+          url: 'https://a/',
+          title: 'A',
+          nodes: [{ role: 'button', name: 'Send', submit: true }],
+          truncated: false,
+        },
+      },
+    });
+    await snapshot;
+    expect(browserRefRegistry.risk(1)).toBe('risky');
+
+    const state = (url: string) => ({
+      type: 'browser.state',
+      state: { url, title: url, loading: false, canGoBack: true, canGoForward: false },
+    });
+    fake.deliver(state('https://a/'));
+    expect(browserRefRegistry.risk(1)).toBe('risky');
+
+    fake.deliver(state('https://a/next'));
+    expect(browserRefRegistry.risk(1)).toBe('unknown');
+    browser.dispose();
+  });
+});
