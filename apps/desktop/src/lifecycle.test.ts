@@ -6,6 +6,7 @@ import {
   createShutdownController,
   handleSystemShutdown,
   installShutdownSignalHandlers,
+  installShutdownSources,
   type ShutdownController,
 } from './lifecycle';
 import type { RunningServer } from './server';
@@ -60,6 +61,31 @@ function createHarness(
     logger: createLogger(),
   });
   return { calls, server, stopServer, quit, quitCalled: quitCalled.promise, controller };
+}
+
+function createSourceTargets(
+  platform: NodeJS.Platform,
+  options: { stop?: () => Promise<void> } = {},
+) {
+  const harness = createHarness(options);
+  const processTarget = {
+    on: vi.fn<(signal: NodeJS.Signals, listener: () => void) => unknown>(),
+  };
+  const powerMonitor = {
+    on: vi.fn<(event: 'shutdown', listener: (event?: unknown) => void) => unknown>(),
+  };
+  const windowTarget = new EventEmitter();
+  const windowOn = vi.spyOn(windowTarget, 'on');
+  const logger = createLogger();
+  const sources = installShutdownSources({
+    platform,
+    process: processTarget,
+    powerMonitor,
+    window: windowTarget,
+    request: harness.controller.request,
+    logger,
+  });
+  return { harness, processTarget, powerMonitor, windowTarget, windowOn, logger, sources };
 }
 
 describe('createShutdownController', () => {
@@ -189,4 +215,76 @@ describe('createShutdownController', () => {
 
     expect(harness.quit).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('installShutdownSources', () => {
+  it('registers a session end and no POSIX signal on win32', () => {
+    const { processTarget, powerMonitor, windowOn, logger, sources } = createSourceTargets('win32');
+
+    expect(processTarget.on).not.toHaveBeenCalled();
+    expect(powerMonitor.on).not.toHaveBeenCalled();
+    expect(windowOn.mock.calls.map(([event]) => event)).toEqual([
+      'query-session-end',
+      'session-end',
+    ]);
+    expect(sources).toEqual(['session-end']);
+    expect(logger.info).toHaveBeenCalledWith('shutdown sources active', {
+      platform: 'win32',
+      sources: ['session-end'],
+    });
+  });
+
+  it('drains once from a session end and does not double-quit when a window close follows', async () => {
+    const stopped = Promise.withResolvers<void>();
+    const { harness, windowTarget } = createSourceTargets('win32', {
+      stop: () => stopped.promise,
+    });
+
+    const query = { preventDefault: vi.fn() };
+    windowTarget.emit('query-session-end', query);
+    expect(query.preventDefault).toHaveBeenCalledTimes(1);
+    expect(harness.stopServer).toHaveBeenCalledExactlyOnceWith(harness.server);
+
+    // Electron sends the final event as well; the controller is already draining.
+    windowTarget.emit('session-end', {});
+    windowTarget.emit('session-end', {});
+    expect(harness.stopServer).toHaveBeenCalledTimes(1);
+    expect(harness.quit).not.toHaveBeenCalled();
+
+    // A window close while the drain runs is deferred, not a second teardown.
+    expect(harness.controller.interceptQuit()).toBe(true);
+    expect(harness.stopServer).toHaveBeenCalledTimes(1);
+
+    stopped.resolve();
+    await harness.quitCalled;
+
+    expect(harness.calls).toEqual(['stopServer', 'quit']);
+    expect(harness.quit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<NodeJS.Platform>(['linux', 'darwin'])(
+    'keeps the signals and the powerMonitor shutdown on %s',
+    (platform) => {
+      const { harness, processTarget, powerMonitor, windowOn, logger, sources } =
+        createSourceTargets(platform);
+
+      expect(processTarget.on.mock.calls.map(([signal]) => signal)).toEqual([
+        'SIGTERM',
+        'SIGINT',
+        'SIGHUP',
+      ]);
+      expect(powerMonitor.on).toHaveBeenCalledTimes(1);
+      expect(windowOn).not.toHaveBeenCalled();
+      expect(sources).toEqual(['SIGTERM', 'SIGINT', 'SIGHUP', 'powerMonitor:shutdown']);
+      expect(logger.info).toHaveBeenCalledWith('shutdown sources active', {
+        platform,
+        sources: ['SIGTERM', 'SIGINT', 'SIGHUP', 'powerMonitor:shutdown'],
+      });
+
+      const event = { preventDefault: vi.fn() };
+      powerMonitor.on.mock.calls[0]?.[1](event);
+      expect(event.preventDefault).toHaveBeenCalledTimes(1);
+      expect(harness.stopServer).toHaveBeenCalledTimes(1);
+    },
+  );
 });

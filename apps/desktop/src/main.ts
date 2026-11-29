@@ -53,11 +53,7 @@ import {
   shouldRunCliInProcess,
   spawnCli,
 } from './cli';
-import {
-  createShutdownController,
-  handleSystemShutdown,
-  installShutdownSignalHandlers,
-} from './lifecycle';
+import { createShutdownController, installShutdownSources } from './lifecycle';
 import { createApplicationMenu } from './menu';
 import { createSecretStore, type SecretStatus } from './secrets';
 import {
@@ -435,6 +431,19 @@ async function bootstrapApplication(): Promise<void> {
   mainWindow = window;
   createApplicationMenu(window);
 
+  // Register after ready, because Electron installs its own POSIX handlers during
+  // startup, and with the window in hand, because Windows delivers a logoff or restart
+  // as a window session end. The installer registers only what this platform can
+  // deliver and logs the list once.
+  installShutdownSources({
+    platform: process.platform,
+    process,
+    powerMonitor,
+    window,
+    request: shutdown.request,
+    logger,
+  });
+
   const running = await starting;
   if (running === null) {
     app.quit();
@@ -614,19 +623,7 @@ if (cliArgv !== undefined) {
 
     void app
       .whenReady()
-      .then(() => {
-        // Electron installs its own POSIX handlers for these signals during startup, so
-        // register after ready: from here the drain above owns the signal, and a second
-        // one is ignored instead of starting another teardown.
-        installShutdownSignalHandlers(process, shutdown.request);
-        // Electron on Linux reports a system shutdown only through powerMonitor. Its
-        // listener gets an Event even though the installed types omit it; the helper calls
-        // preventDefault so Electron holds the logind delay for the drain.
-        powerMonitor.on('shutdown', (event?: unknown) =>
-          handleSystemShutdown(shutdown.request, event),
-        );
-        return bootstrapApplication();
-      })
+      .then(() => bootstrapApplication())
       .catch((error: unknown) => {
         showStartupError(
           'Tuffcode could not start',
