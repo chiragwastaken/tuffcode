@@ -376,6 +376,60 @@ async function handleChat(
     return;
   }
 
+  if (prompt.includes('browser-takeover-after')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 3) {
+      streamToolCall(response, 'call_takeover_click_after', 'browser', {
+        action: 'click',
+        ref: 1,
+        role: 'link',
+        name: 'More',
+      });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Clicked after release.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-takeover-click')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 2) {
+      streamToolCall(response, 'call_takeover_click', 'browser', {
+        action: 'click',
+        ref: 1,
+        role: 'link',
+        name: 'More',
+      });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Clicked.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-takeover-prepare')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 0) {
+      streamToolCall(response, 'call_takeover_nav', 'browser', {
+        action: 'navigate',
+        url: process.env['TUFFCODE_E2E_FORM_URL'] ?? 'http://127.0.0.1:1/',
+      });
+      response.end();
+      return;
+    }
+    if (toolResults === 1) {
+      streamToolCall(response, 'call_takeover_snap', 'browser', { action: 'snapshot' });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Prepared.');
+    response.end();
+    return;
+  }
+
   if (prompt.includes('browser-form-prepare')) {
     const toolResults = messages.filter((message) => message.role === 'tool').length;
     if (toolResults === 0) {
