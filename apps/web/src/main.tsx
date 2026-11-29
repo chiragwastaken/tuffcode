@@ -46,6 +46,10 @@ function wireClient(client: RpcClient): void {
       state.setSettings(event.payload);
       applyTheme(event.payload.theme);
       applyAppearance(event.payload);
+    } else if (event.type === 'remote.status') {
+      state.setRemoteStatus(event.payload);
+    } else if (event.type === 'server.warning') {
+      state.applyServerWarning(event.payload);
     } else if (event.type === 'providers.updated') {
       useAppStore.setState({ providers: event.payload });
     }

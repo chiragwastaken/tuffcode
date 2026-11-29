@@ -49,6 +49,7 @@ const IMPLEMENTED = [
   'providers.remove',
   'providers.test',
   'providers.upsert',
+  'remote.status',
   'settings.get',
   'settings.set',
   'skills.list',
@@ -139,6 +140,7 @@ function makeHandlers(
       secretBridgeAvailable: false,
     },
     featureHandlers: options.featureHandlers ?? [],
+    remoteStatus: () => ({ listening: null, lastError: null }),
   });
   return { ctx, handlers, bus, runner, events };
 }

@@ -1,6 +1,7 @@
 import type { PairCreateResult, RemoteSessionView } from '@tuffcode/contracts';
 import { Button, Input } from '@tuffcode/ui';
 import { useEffect, useState } from 'react';
+import { RemoteWarningBanner } from '../../components/RemoteWarningBanner';
 import { SettingsRow } from '../../components/settings/settings-row';
 import { SaveBar } from '../../components/settings/save-bar';
 import { SettingsSectionHeader } from '../../components/settings/settings-section-header';
@@ -105,6 +106,7 @@ export function RemoteSection() {
         title="Remote access"
         description="Serve the same Tuffcode workspace to a phone or another browser. Pairing is a one-time code; every device gets its own revocable session."
       />
+      <RemoteWarningBanner />
 
       <div className="divide-y divide-border rounded-lg border border-border">
         <SettingsRow

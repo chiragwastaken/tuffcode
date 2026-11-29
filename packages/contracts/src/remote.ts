@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { IsoDateTimeSchema } from './entities.js';
 
 /**
  * Remote access is off by default. Loopback stays the only reachable interface until
@@ -36,6 +37,37 @@ export const DEFAULT_REMOTE_SETTINGS: RemoteSettings = {
   allowedOrigins: [],
   allowInsecureLan: false,
 };
+
+/** One address the remote listener answers on. */
+export const RemoteListenerSchema = z.object({
+  host: z.string(),
+  port: z.number().int().min(0).max(65535),
+});
+export type RemoteListener = z.infer<typeof RemoteListenerSchema>;
+
+/**
+ * Why the remote listener is not answering. `code` is the `server.warning` code that
+ * produced it, so a renderer can tell a bind failure from an unrelated warning.
+ */
+export const RemoteBindErrorSchema = z.object({
+  code: z.string(),
+  message: z.string(),
+  host: z.string(),
+  port: z.number().int().min(0).max(65535),
+  at: IsoDateTimeSchema,
+});
+export type RemoteBindError = z.infer<typeof RemoteBindErrorSchema>;
+
+/**
+ * The listener's last outcome, kept in server memory rather than only on the event bus.
+ * `lastError` survives a renderer reload, so the settings screen cannot claim remote
+ * access is on while nothing listens.
+ */
+export const RemoteStatusSchema = z.object({
+  listening: RemoteListenerSchema.nullable(),
+  lastError: RemoteBindErrorSchema.nullable(),
+});
+export type RemoteStatus = z.infer<typeof RemoteStatusSchema>;
 
 /** Name of the cookie that carries a paired device session. */
 export const REMOTE_SESSION_COOKIE = 'tuffcode_session';

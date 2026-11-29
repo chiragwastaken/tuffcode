@@ -16,6 +16,7 @@ import {
   ThreadSchema,
   TodoPhaseSchema,
 } from './entities.js';
+import { RemoteStatusSchema } from './remote.js';
 import { SettingsSchema } from './settings.js';
 
 export const AdapterEventSchema = z.discriminatedUnion('type', [
@@ -260,11 +261,19 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
     }),
   ),
   serverEvent('settings.updated', SettingsSchema),
+  /**
+   * The remote listener's last outcome. Sent whenever it changes, so a renderer that is
+   * already open does not have to infer the state from an ephemeral warning frame.
+   */
+  serverEvent('remote.status', RemoteStatusSchema),
   serverEvent(
     'server.warning',
     z.object({
       message: z.string(),
       code: z.string().optional(),
+      /** Bind address and port a `remote-bind-failed` warning is about. */
+      host: z.string().optional(),
+      port: z.number().int().min(0).max(65535).optional(),
     }),
   ),
 ]);

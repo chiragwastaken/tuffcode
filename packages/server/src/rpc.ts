@@ -7,6 +7,7 @@ import {
   type RpcMethod,
   type RpcParams,
   type PermissionMode,
+  type RemoteStatus,
   type RpcResult,
   type ServerResponse,
   type Thread,
@@ -79,6 +80,8 @@ export interface RpcDeps {
   subagents?: Subagents;
   /** Present once the MCP slice is wired; absent leaves its methods unregistered. */
   mcp?: McpService;
+  /** Last remote listener outcome, read by the settings banner after a reload. */
+  remoteStatus: () => RemoteStatus;
   featureHandlers: readonly RpcHandlers[];
 }
 
@@ -187,6 +190,7 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   );
 
   define('settings.get', () => deps.repos.settings.get());
+  define('remote.status', () => deps.remoteStatus());
   define('settings.set', ({ patch }) => {
     const settings = deps.repos.settings.patch(patch);
     deps.bus.emit({ kind: 'event', type: 'settings.updated', payload: settings });

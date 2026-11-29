@@ -598,6 +598,10 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     result: { models: [model], source: 'sdk' },
   },
   'settings.get': { params: {}, result: DEFAULT_SETTINGS },
+  'remote.status': {
+    params: {},
+    result: { listening: { host: '0.0.0.0', port: 4310 }, lastError: null },
+  },
   'settings.set': {
     params: { patch: { theme: 'light', brainEnabled: false } },
     result: DEFAULT_SETTINGS,
@@ -846,6 +850,7 @@ const expectedMethods: RpcMethod[] = [
   'providers.remove',
   'providers.test',
   'providers.upsert',
+  'remote.status',
   'settings.get',
   'settings.set',
   'skills.list',
@@ -955,8 +960,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 94 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(94);
+  it('exposes exactly 95 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(95);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);

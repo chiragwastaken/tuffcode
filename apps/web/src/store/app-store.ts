@@ -4,9 +4,11 @@ import type {
   Message,
   Project,
   ProviderView,
+  RemoteStatus,
   RpcMethod,
   RpcParams,
   RpcResult,
+  ServerEvent,
   Settings,
   SubagentMessage,
   SubagentStatus,
@@ -312,6 +314,9 @@ export interface RpcRequester {
   request<M extends RpcMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>>;
 }
 
+/** The `server.warning` payload, so the store never drifts from the wire schema. */
+export type ServerWarningInput = Extract<ServerEvent, { type: 'server.warning' }>['payload'];
+
 export interface AppState {
   connection: ConnectionStatus;
   bootstrap: BootstrapInfo | null;
@@ -320,6 +325,8 @@ export interface AppState {
   events: Record<string, ThreadEventRow[]>;
   messages: Record<string, Message[]>;
   settings: Settings | null;
+  /** The remote listener's last outcome, from `remote.status` on mount and on change. */
+  remoteStatus: RemoteStatus | null;
   providers: ProviderView[];
   activeThreadId: string | null;
   /** Every known child across threads, keyed by `childId`. */
@@ -345,6 +352,9 @@ export interface AppState {
   setMessages(threadId: string, messages: Message[]): void;
   removeMessage(threadId: string, messageId: string): void;
   setSettings(settings: Settings): void;
+  setRemoteStatus(status: RemoteStatus): void;
+  /** A `remote-bind-failed` warning becomes banner state; every other code is ignored. */
+  applyServerWarning(warning: ServerWarningInput): void;
   upsertProvider(provider: ProviderView): void;
   setActiveThread(threadId: string | null): void;
   subagentStarted(input: SubagentStartedInput): void;
@@ -377,6 +387,7 @@ const initialState = {
   events: {} as Record<string, ThreadEventRow[]>,
   messages: {} as Record<string, Message[]>,
   settings: null,
+  remoteStatus: null as RemoteStatus | null,
   providers: [] as ProviderView[],
   activeThreadId: null,
   subagents: {} as Record<string, SubagentChild>,
@@ -534,7 +545,42 @@ export function createAppStore() {
         return { messages: { ...state.messages, [threadId]: next } };
       }),
 
-    setSettings: (settings) => set({ settings }),
+    setSettings: (settings) =>
+      set((state) => {
+        const previous = state.settings?.remote;
+        const next = settings.remote;
+        // The listener is reconfigured after this frame, so the previous outcome no
+        // longer describes it: drop it until `remote.status` reports the new attempt.
+        // A frame that does not touch the listener keeps the current banner.
+        const listenerChanged =
+          previous === undefined ||
+          previous.enabled !== next.enabled ||
+          previous.bindHost !== next.bindHost ||
+          previous.port !== next.port;
+        return { settings, remoteStatus: listenerChanged ? null : state.remoteStatus };
+      }),
+
+    setRemoteStatus: (remoteStatus) => set({ remoteStatus }),
+
+    applyServerWarning: (warning) =>
+      set((state) => {
+        // Only a bind failure means "the listener is down". A different warning is
+        // about something else and must not claim remote access stopped.
+        if (warning.code !== 'remote-bind-failed') return {};
+        const remote = state.settings?.remote;
+        return {
+          remoteStatus: {
+            listening: null,
+            lastError: {
+              code: warning.code,
+              message: warning.message,
+              host: warning.host ?? remote?.bindHost ?? '',
+              port: warning.port ?? remote?.port ?? 0,
+              at: new Date().toISOString(),
+            },
+          },
+        };
+      }),
 
     upsertProvider: (provider) =>
       set((state) => {

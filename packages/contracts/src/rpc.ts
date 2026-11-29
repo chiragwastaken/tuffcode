@@ -46,6 +46,7 @@ import {
   TodoListSchema,
 } from './entities.js';
 import { ServerEventSchema, ThreadEventRowSchema, type ServerEvent } from './events.js';
+import { RemoteStatusSchema } from './remote.js';
 import { SettingsPatchSchema, SettingsSchema } from './settings.js';
 
 export const PROTOCOL_VERSION = 1;
@@ -538,6 +539,14 @@ export const methods = {
   'settings.get': {
     params: EmptyObjectSchema,
     result: SettingsSchema,
+  },
+  /**
+   * The remote listener's last outcome. Desktop only: a paired phone cannot change the
+   * bind settings, and the remote method allowlist stays closed for this method.
+   */
+  'remote.status': {
+    params: EmptyObjectSchema,
+    result: RemoteStatusSchema,
   },
   'settings.set': {
     params: z.object({ patch: SettingsPatchSchema }),

@@ -3,7 +3,12 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_REMOTE_SETTINGS, type RemoteSettings, type Settings } from '@tuffcode/contracts';
+import {
+  DEFAULT_REMOTE_SETTINGS,
+  type RemoteSettings,
+  type RemoteStatus,
+  type Settings,
+} from '@tuffcode/contracts';
 import {
   cacheRoot,
   createLogger,
@@ -96,6 +101,8 @@ export interface RunningServer {
   readonly remote: RemoteSettings;
   /** The remote listener's port while remote access is on, otherwise undefined. */
   readonly remotePort: number | undefined;
+  /** Last bind outcome, kept in memory so a reload still sees a failed bind. */
+  readonly remoteStatus: RemoteStatus;
   webRoot: string | undefined;
   close(): Promise<void>;
 }
@@ -150,6 +157,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   // made the provider Vision toggle unreachable for those rows. Null them once per boot.
   repos.providers.repairDefaultCapabilities();
   const bus = createEventBus();
+  // The listener's last outcome is state, not only an event: a renderer that reloads
+  // after a failed bind must still learn that nothing is listening.
+  let remoteStatus: RemoteStatus = { listening: null, lastError: null };
+  const publishRemoteStatus = (next: RemoteStatus): void => {
+    remoteStatus = next;
+    bus.emit({ kind: 'event', type: 'remote.status', payload: next });
+  };
   const token = ensureToken();
   const startedAt = Date.now();
   const storedRemote = repos.settings.get().remote ?? DEFAULT_REMOTE_SETTINGS;
@@ -330,6 +344,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     council,
     subagents,
     mcp,
+    remoteStatus: () => remoteStatus,
     featureHandlers: [
       createTerminalHandlers(terminals),
       createTodoHandlers({ todos }),
@@ -386,12 +401,25 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       await attached.close();
       server.closeAllConnections();
       const reason = error instanceof Error ? error.message : String(error);
+      const message = `Remote access could not listen on ${remote.bindHost}:${remote.port} (${reason}). The desktop stays on loopback.`;
+      publishRemoteStatus({
+        listening: null,
+        lastError: {
+          code: 'remote-bind-failed',
+          message,
+          host: remote.bindHost,
+          port: remote.port,
+          at: new Date().toISOString(),
+        },
+      });
       bus.emit({
         kind: 'event',
         type: 'server.warning',
         payload: {
-          message: `Remote access could not listen on ${remote.bindHost}:${remote.port} (${reason}). The desktop stays on loopback.`,
+          message,
           code: 'remote-bind-failed',
+          host: remote.bindHost,
+          port: remote.port,
         },
       });
       return;
@@ -400,6 +428,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     remoteServer = server;
     remoteWs = attached;
     remotePort = address !== null && typeof address !== 'string' ? address.port : undefined;
+    publishRemoteStatus({
+      listening: { host: remote.bindHost, port: remotePort ?? remote.port },
+      lastError: null,
+    });
   };
 
   const closeRemoteListener = async (): Promise<void> => {
@@ -415,6 +447,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       server.closeAllConnections();
       await closeHttp(server);
     }
+    // Disabling remote discards a failure too: the user asked for no listener, so the
+    // old bind error no longer describes anything they should act on.
+    publishRemoteStatus({
+      listening: null,
+      lastError: remote.enabled ? remoteStatus.lastError : null,
+    });
   };
 
   const reconfigureRemote = async (next: RemoteSettings): Promise<void> => {
@@ -508,6 +546,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     },
     get remotePort() {
       return remotePort;
+    },
+    get remoteStatus() {
+      return remoteStatus;
     },
     webRoot,
     close,
