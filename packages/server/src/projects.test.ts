@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { addProject, listProjects, refreshProject, removeProject } from './projects.js';
 import { addTestProvider, createTestContext, initRepo, type TestContext } from './test-support.js';
@@ -22,8 +22,11 @@ describe('projects service', () => {
     const project = await addProject(ctx.repos, repo);
     expect(project.name).toBe('demo-repo');
     expect(project.defaultBranch).toBe('main');
-    expect(project.path.toLowerCase()).toBe(
-      realpathSync.native(repo).replace(/\//g, '\\').toLowerCase(),
+    // The stored path is the repository root under the host separator rules: backslashes
+    // on win32, forward slashes on posix. `resolve` applies exactly that rule to both
+    // sides, so the assertion still proves the stored path is the realpath of the repo.
+    expect(resolve(project.path).toLowerCase()).toBe(
+      resolve(realpathSync.native(repo)).toLowerCase(),
     );
     expect(project.lastOpenedAt).not.toBeNull();
     expect(listProjects(ctx.repos).map((row) => row.id)).toEqual([project.id]);
