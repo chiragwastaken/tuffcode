@@ -7,6 +7,10 @@ the project uses semantic versioning.
 
 ### Linux support
 
+Each item below lands through its own pull request in the round 9 stack, so this entry describes the
+release those pull requests make up: `main` alone does not contain them yet, and this document must
+merge last. The build command it refers to arrives with the Linux packaging pull request.
+
 - Linux is a first class target alongside Windows. `pnpm build:linux` produces
   `Tuffcode-<version>-x86_64.AppImage`, `Tuffcode_<version>_amd64.deb` and `latest-linux.yml`, with
   a desktop entry, a PNG icon set, `tuffcode` as the package and executable name, and an AppArmor

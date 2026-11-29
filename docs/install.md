@@ -99,6 +99,10 @@ and its single-instance lock; `LOCALAPPDATA` moves the database, logs, and workt
 
 ## Linux
 
+This section describes the round 9 release. The build command, the Linux target in
+`electron-builder.yml` and the icon set arrive with the Linux packaging pull request (#50), so a
+checkout of `main` alone does not have `build:linux` yet. Merge this document after that one.
+
 ### Build
 
 Requirements: Node 24, pnpm 11.3.0, and Ubuntu 24.04 x64. No compiler is needed because
