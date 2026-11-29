@@ -17,6 +17,7 @@ import {
   resolveUpdateChannel,
   setupUpdater,
   storedUpdateChannel,
+  updateChannelFeed,
   updaterEnabled,
   type UpdateChannel,
 } from './updater';
@@ -202,6 +203,38 @@ describe('resolveUpdateChannel', () => {
     const dbFile = settingsDb([['updateChannel', '"beta"']]);
 
     expect(resolveUpdateChannel({ dbFile })).toBe('beta');
+  });
+});
+
+describe('updateChannelFeed', () => {
+  it('maps each channel to a feed without reading a release tag', () => {
+    // The producer publishes per-version semver tags whose prerelease identifier starts
+    // with nightly, for example v0.3.3-nightly.20261129, and serves nightly.yml and
+    // nightly-linux.yml. This mapping takes only the channel, so the tag shape cannot
+    // change the feed; electron-updater's provider resolves the tag itself.
+    expect(updateChannelFeed('stable')).toEqual({
+      feed: 'latest',
+      allowPrerelease: false,
+      allowDowngrade: false,
+    });
+    expect(updateChannelFeed('beta')).toEqual({
+      feed: 'beta',
+      allowPrerelease: true,
+      allowDowngrade: true,
+    });
+    expect(updateChannelFeed('nightly')).toEqual({
+      feed: 'nightly',
+      allowPrerelease: true,
+      allowDowngrade: true,
+    });
+  });
+
+  it('never returns a version-shaped feed name', () => {
+    // A feed is a channel name; a release tag such as v0.3.3-nightly.20261129 must not
+    // leak into it, which is what would happen if the mapping read a tag.
+    for (const channel of ['stable', 'beta', 'nightly'] as const) {
+      expect(updateChannelFeed(channel).feed).not.toMatch(/^v?\d/);
+    }
   });
 });
 

@@ -86,6 +86,28 @@ export function resolveUpdateChannel(options: UpdaterOptions = {}): UpdateChanne
   return options.channel ?? storedUpdateChannel(options.dbFile ?? dbPath());
 }
 
+/** The electron-updater settings one channel maps to. */
+export interface UpdateChannelFeed {
+  /** Feed name; electron-updater appends the platform suffix (`-linux`, `-mac`). */
+  feed: string;
+  allowPrerelease: boolean;
+  allowDowngrade: boolean;
+}
+
+/**
+ * The channel-to-feed mapping. It takes only the channel: electron-updater's GitHub
+ * provider selects the release tag from the published releases, so no tag name can
+ * change the feed. Nightly releases are per-version semver prereleases such as
+ * `v0.3.3-nightly.20261129`, never a rolling tag named `nightly`.
+ */
+export function updateChannelFeed(channel: UpdateChannel): UpdateChannelFeed {
+  return {
+    feed: channel === 'stable' ? STABLE_FEED : channel,
+    allowPrerelease: channel !== 'stable',
+    allowDowngrade: channel !== 'stable',
+  };
+}
+
 /**
  * Points electron-updater at the channel before a check. Stable reads the published
  * `latest` feed, refuses prereleases and refuses downgrades. Beta and nightly allow
@@ -94,12 +116,13 @@ export function resolveUpdateChannel(options: UpdaterOptions = {}): UpdateChanne
  * on Linux and `beta.yml`, `nightly.yml` on Windows).
  */
 export function applyUpdateChannel(channel: UpdateChannel): void {
-  autoUpdater.allowPrerelease = channel !== 'stable';
-  autoUpdater.channel = channel === 'stable' ? STABLE_FEED : channel;
+  const mapping = updateChannelFeed(channel);
+  autoUpdater.allowPrerelease = mapping.allowPrerelease;
+  autoUpdater.channel = mapping.feed;
   // The channel setter always turns allowDowngrade on, and electron-updater's own doc
   // says to set it explicitly afterwards. Without this line a stable client accepts a
   // lower version: "downgrade is allowed" in the packaged 0.3.3 log.
-  autoUpdater.allowDowngrade = channel !== 'stable';
+  autoUpdater.allowDowngrade = mapping.allowDowngrade;
 }
 
 async function promptRestart(version: string, window: BrowserWindow | null): Promise<void> {
