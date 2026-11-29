@@ -155,11 +155,23 @@ describe('turn tool policy', () => {
     const narrowed = {
       ...settings,
       enabledTools: ['read'],
-      capabilities: { ...settings.capabilities, skills: false, connectors: false, todo: false },
+      capabilities: {
+        ...settings.capabilities,
+        skills: false,
+        connectors: false,
+        todo: false,
+        browser: false,
+      },
     };
     const ordinary = turnToolPolicy({ settings: narrowed, council: false });
     expect(ordinary.toolAllowlist).toEqual(['read']);
-    expect(ordinary.toolOptions).toMatchObject({ skill: false, mcp: false, todo: false, subagent: true });
+    expect(ordinary.toolOptions).toMatchObject({
+      skill: false,
+      mcp: false,
+      todo: false,
+      browser: false,
+      subagent: true,
+    });
     const council = turnToolPolicy({ settings: narrowed, council: true });
     expect(council.toolAllowlist).toBeUndefined();
     expect(Object.values(council.toolOptions).every(Boolean)).toBe(true);

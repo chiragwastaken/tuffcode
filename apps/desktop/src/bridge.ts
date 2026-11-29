@@ -335,13 +335,39 @@ export interface BrowserState {
   canGoForward: boolean;
 }
 
+export type BrowserReadAction = 'snapshot' | 'console' | 'requests' | 'url';
+
+export interface BrowserSnapshotNode {
+  role: string;
+  name: string;
+}
+
+export interface BrowserConsoleEntry {
+  level: string;
+  text: string;
+}
+
+export interface BrowserRequestEntry {
+  method: string;
+  url: string;
+  status: number;
+}
+
+export type BrowserReadData =
+  | { action: 'snapshot'; url: string; title: string; nodes: BrowserSnapshotNode[]; truncated: boolean }
+  | { action: 'console'; entries: BrowserConsoleEntry[]; truncated: boolean }
+  | { action: 'requests'; entries: BrowserRequestEntry[]; truncated: boolean }
+  | { action: 'url'; url: string; title: string };
+
 export type BrowserCall =
   | { method: 'navigate'; url: string }
-  | { method: 'state' };
+  | { method: 'state' }
+  | { method: 'read'; action: BrowserReadAction };
 
 export type BrowserCallResult =
   | { method: 'navigate'; url: string; title: string }
-  | { method: 'state'; state: BrowserState };
+  | { method: 'state'; state: BrowserState }
+  | { method: 'read'; action: BrowserReadAction; data: BrowserReadData };
 
 export type BrowserReply =
   | { id: string; type?: 'browser.reply'; ok: true; value: BrowserCallResult }
@@ -363,6 +389,12 @@ export interface BrowserPage {
   canGoBack(): boolean;
   canGoForward(): boolean;
   on(event: BrowserPageEvent, listener: () => void): void;
+  /** Runs one read-only script in the page and returns its JSON-safe value. */
+  evaluate(script: string): Promise<unknown>;
+  /** Recent console messages, already bounded by the page adapter. */
+  consoleEntries(): BrowserConsoleEntry[];
+  /** Recent network completions, already bounded by the page adapter. */
+  requestEntries(): BrowserRequestEntry[];
   destroy(): void;
 }
 
@@ -383,6 +415,42 @@ const UNSUPPORTED_CALL_ERROR = 'Unsupported browser call.';
 const BROWSER_CALL_FAILED_ERROR = 'The browser call failed.';
 
 /**
+ * A bounded outline of the page, run inside the renderer. It returns roles and short
+ * accessible names only: no HTML, no attributes, no page text beyond the label. The
+ * server assigns element refs and adds the untrusted label.
+ */
+const SNAPSHOT_SCRIPT = `(() => {
+  const MAX_NODES = 120;
+  const MAX_NAME = 120;
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS']);
+  const roles = {
+    H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', H5: 'heading', H6: 'heading',
+    A: 'link', BUTTON: 'button', INPUT: 'input', TEXTAREA: 'textbox', SELECT: 'combobox',
+    IMG: 'image', P: 'text', LI: 'listitem', TABLE: 'table', FORM: 'form', NAV: 'navigation',
+    MAIN: 'main', HEADER: 'banner', FOOTER: 'contentinfo', LABEL: 'label'
+  };
+  const nodes = [];
+  let truncated = false;
+  const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim().slice(0, MAX_NAME);
+  const nameOf = (el) => clean(
+    el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('alt') || el.innerText || el.textContent
+  );
+  const walk = (el, depth) => {
+    if (nodes.length >= MAX_NODES) { truncated = true; return; }
+    if (depth > 12) return;
+    if (SKIP.has(el.tagName)) return;
+    const role = roles[el.tagName];
+    if (role !== undefined) {
+      const name = nameOf(el);
+      if (name.length > 0) nodes.push({ role, name });
+    }
+    for (const child of el.children) walk(child, depth + 1);
+  };
+  if (document.body) walk(document.body, 0);
+  return { url: location.href, title: document.title, nodes, truncated };
+})()`;
+
+/**
  * Only an absolute http(s) URL may be loaded from the bridge. A file, javascript or
  * data URL would let a caller reach beyond a page.
  */
@@ -390,6 +458,13 @@ export function parseBrowserCall(value: unknown): BrowserCall | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   if (record['method'] === 'state') return { method: 'state' };
+  if (record['method'] === 'read') {
+    const action = record['action'];
+    if (action === 'snapshot' || action === 'console' || action === 'requests' || action === 'url') {
+      return { method: 'read', action };
+    }
+    return null;
+  }
   if (record['method'] !== 'navigate') return null;
   const url = record['url'];
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return null;
@@ -455,6 +530,50 @@ export function attachBrowserBridge(
   async function runCall(call: BrowserCall): Promise<BrowserCallResult> {
     const current = ensurePage();
     if (call.method === 'state') return { method: 'state', state: browserState(current) };
+    if (call.method === 'read') {
+      if (call.action === 'url') {
+        return {
+          method: 'read',
+          action: 'url',
+          data: { action: 'url', url: current.getURL(), title: current.getTitle() },
+        };
+      }
+      if (call.action === 'console') {
+        return {
+          method: 'read',
+          action: 'console',
+          data: { action: 'console', entries: current.consoleEntries(), truncated: false },
+        };
+      }
+      if (call.action === 'requests') {
+        return {
+          method: 'read',
+          action: 'requests',
+          data: { action: 'requests', entries: current.requestEntries(), truncated: false },
+        };
+      }
+      const raw = await current.evaluate(SNAPSHOT_SCRIPT);
+      const record = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
+      const nodes = Array.isArray(record['nodes'])
+        ? record['nodes'].flatMap((node) => {
+            if (typeof node !== 'object' || node === null) return [];
+            const entry = node as Record<string, unknown>;
+            if (typeof entry['role'] !== 'string' || typeof entry['name'] !== 'string') return [];
+            return [{ role: entry['role'], name: entry['name'] }];
+          })
+        : [];
+      return {
+        method: 'read',
+        action: 'snapshot',
+        data: {
+          action: 'snapshot',
+          url: typeof record['url'] === 'string' ? record['url'] : current.getURL(),
+          title: typeof record['title'] === 'string' ? record['title'] : current.getTitle(),
+          nodes: nodes.slice(0, 120),
+          truncated: record['truncated'] === true || nodes.length > 120,
+        },
+      };
+    }
     await current.loadURL(call.url);
     return { method: 'navigate', url: current.getURL() || call.url, title: current.getTitle() };
   }

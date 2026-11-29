@@ -36,6 +36,7 @@ const NO_SERVER_TOOLS: TurnToolOptions = {
   todo: false,
   skill: false,
   webFetch: false,
+  browser: false,
   mcp: false,
 };
 
@@ -55,6 +56,7 @@ export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToo
     todo: extra,
     skill: extra,
     webFetch: extra,
+    browser: extra,
     mcp: extra,
   };
   const wanted = ctx.toolOptions;
@@ -65,6 +67,7 @@ export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToo
     todo: available.todo && wanted.todo,
     skill: available.skill && wanted.skill,
     webFetch: available.webFetch && wanted.webFetch,
+    browser: available.browser && wanted.browser,
     mcp: available.mcp && wanted.mcp,
   };
 }
@@ -85,6 +88,8 @@ export function isServerToolOffered(name: string, options: TurnToolOptions): boo
       return options.skill;
     case 'web_fetch':
       return options.webFetch;
+    case 'browser':
+      return options.browser;
     default:
       return true;
   }

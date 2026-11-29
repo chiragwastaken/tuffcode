@@ -14,7 +14,7 @@ const ROWS: { key: keyof Capabilities; label: string; description: string }[] = 
   { key: 'subagents', label: 'Subagents', description: 'Agents may spawn, steer, wait for and stop typed subagents.' },
   { key: 'todo', label: 'Task list', description: 'Agents keep a live todo list for multi-step work.' },
   { key: 'webFetch', label: 'Web fetch', description: 'Agents may read public web pages. Asks first in Ask mode; private hosts are refused.' },
-  { key: 'browser', label: 'Browser tab', description: 'The built-in browser panel for previews and docs.' },
+  { key: 'browser', label: 'Browser tab', description: 'The built-in browser panel for previews and docs. Agents may read the page structure (bounded, with element refs), console messages, network requests and the current URL; read-only, never clicks or types.' },
   { key: 'worktrees', label: 'Worktrees', description: 'Adds a worktree option when you start a new chat. Disabled, every chat runs in the project folder.' },
 ];
 

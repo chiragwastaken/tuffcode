@@ -166,6 +166,7 @@ const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
+  browser: ['snapshot', 'console', 'requests', 'url'],
 };
 
 /** Tools without an `action` argument; their key argument names what they do. */
@@ -195,6 +196,11 @@ export function classifyExtraTool(
     // A fetch reaches the network and leaves the repository, so ask until full-auto.
     if (mode === 'read-only') return 'deny';
     return mode === 'ask' || mode === 'accept-edits' ? 'approve' : 'allow';
+  }
+  if (name === 'browser') {
+    // Every browser action only reads the page, so no mode needs to ask.
+    const action = typeof args.action === 'string' ? args.action : '';
+    return EXTRA_TOOL_ACTIONS.browser.includes(action) ? 'allow' : 'deny';
   }
   const action = typeof args.action === 'string' ? args.action : '';
   if (ACTIONLESS_EXTRA_TOOLS[name] !== true && !EXTRA_TOOL_ACTIONS[name].includes(action)) {
