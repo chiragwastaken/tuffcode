@@ -1,6 +1,8 @@
 import {
   DEFAULT_SETTINGS,
   ProviderConfigSchema,
+  type ExtraToolName,
+  type ExtraToolResult,
   type McpTool,
   type ProviderView,
   type ServerEvent,
@@ -14,6 +16,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { MemorySearchInput, MemorySearchResult } from '../brain/search.js';
 import type { UpsertBrainInput } from '../db/repos/index.js';
 import { createDiagnosticsTool } from '../lsp/diagnostics-tool.js';
+import { McpTransportError } from '../mcp/client.js';
 import type { McpService, UpsertMcpWithSecretInput } from '../mcp/service.js';
 import type { ProvidersService, ProvidersUpsertInput } from '../providers/service.js';
 import { createTestContext, type TestContext } from '../test-support.js';
@@ -28,6 +31,9 @@ interface HarnessOptions {
   callResult?: string;
   /** The search runner behind web_search; absent keeps the tool unavailable. */
   webSearch?: (input: { query: string; limit: number }) => Promise<string>;
+  callError?: boolean;
+  /** Makes every `mcp call` fail the way a dead child does. */
+  callThrows?: Error;
   /** Makes both secret bridges fail the way a locked or missing keychain does. */
   secretStorageDown?: boolean;
   /** The `diagnostics` tool implementation under test. */
@@ -36,6 +42,11 @@ interface HarnessOptions {
 
 interface Harness {
   run(name: string, args: Record<string, unknown>, cwd?: string): Promise<string>;
+  runResult(
+    name: ExtraToolName,
+    args: Record<string, unknown>,
+    cwd?: string,
+  ): Promise<ExtraToolResult>;
   providerCalls: ProvidersUpsertInput[];
   mcpSaves: UpsertMcpWithSecretInput[];
   brainAdds: UpsertBrainInput[];
@@ -118,7 +129,8 @@ describe('extra tools', () => {
       listTools: async () => options.mcpTools ?? [],
       callTool: async (id, tool, args) => {
         callCalls.push({ id, tool, args });
-        return options.callResult ?? 'called';
+        if (options.callThrows !== undefined) throw options.callThrows;
+        return { text: options.callResult ?? 'called', isError: options.callError === true };
       },
       oauthStart: async () => ({
         flowId: 'flow',
@@ -156,7 +168,9 @@ describe('extra tools', () => {
       emit: (event) => events.push(event),
     });
     return {
-      run: (name, args, cwd = 'C:/work') => tools.run(name, args, { cwd }),
+      run: async (name: ExtraToolName, args: Record<string, unknown>, cwd = 'C:/work') =>
+        (await tools.run(name, args, { cwd })).output,
+      runResult: (name, args, cwd = 'C:/work') => tools.run(name, args, { cwd }),
       providerCalls,
       mcpSaves,
       brainAdds,
@@ -240,15 +254,16 @@ describe('extra tools', () => {
 
     const text = await h.run('mcp', { action: 'list' }, 'C:/work');
 
-    expect(text).toContain('files (');
+    expect(text).toContain('files [mcp_');
     expect(text).toContain('  read_file: Read a file');
     expect(text).toContain('  list_dir');
     expect(text).not.toContain('second line');
-    expect(text).toContain('legacy (');
+    expect(text).toContain('legacy [mcp_');
     expect(text).toContain('disabled');
   });
 
   it('parses JSON tool arguments for mcp call', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
     const h = harness({ callResult: 'file body' });
 
     const text = await h.run(
@@ -261,7 +276,97 @@ describe('extra tools', () => {
     expect(h.callCalls).toEqual([{ id: 'mcp_1', tool: 'read_file', args: { path: 'src' } }]);
   });
 
+  it('accepts a unique server label in place of the id', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'Files', command: 'fake-mcp' });
+    const h = harness({ callResult: 'file body' });
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'files', tool: 'read_file', arguments: '{"path":"src"}' },
+      'C:/work',
+    );
+
+    expect(result).toEqual({ output: 'file body', isError: false });
+    expect(h.callCalls).toEqual([{ id: 'mcp_1', tool: 'read_file', args: { path: 'src' } }]);
+  });
+
+  it('refuses an ambiguous label and names the ids to use', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    ctx.repos.mcp.upsert({ id: 'mcp_2', label: 'files', command: 'fake-mcp' });
+    const h = harness();
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'files', tool: 'read_file' },
+      'C:/work',
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('ambiguous');
+    expect(result.output).toContain('mcp_1');
+    expect(result.output).toContain('mcp_2');
+    expect(h.callCalls).toEqual([]);
+  });
+
+  it('reports an unknown server as a failed result that lists the known ids', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    const h = harness();
+
+    const result = await h.runResult('mcp', { action: 'call', server: 'nope', tool: 'x' });
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('MCP server not found: nope');
+    expect(result.output).toContain('mcp_1');
+    expect(result.retryable).toBeUndefined();
+  });
+
+  it('passes a server-side tool failure through as isError', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    const h = harness({ callResult: 'permission denied by server', callError: true });
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'mcp_1', tool: 'write_file' },
+      'C:/work',
+    );
+
+    expect(result).toEqual({ output: 'permission denied by server', isError: true });
+  });
+
+  it('marks a transport failure retryable so the harness tries again', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    const h = harness({ callThrows: new McpTransportError('MCP server exited with code 1') });
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'mcp_1', tool: 'read_file' },
+      'C:/work',
+    );
+
+    expect(result).toEqual({
+      output: 'MCP server exited with code 1',
+      isError: true,
+      retryable: true,
+    });
+  });
+
+  it('does not mark a validation failure retryable', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    const h = harness();
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'mcp_1', tool: 'read_file', arguments: '{oops' },
+      'C:/work',
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('arguments must be valid JSON');
+    expect(result.retryable).toBeUndefined();
+  });
+
   it('returns an error string for malformed tool arguments', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
     const h = harness();
 
     const text = await h.run(
@@ -829,7 +934,7 @@ describe('extra tools', () => {
 
     await expect(h.run('nope', {}, 'C:/work')).resolves.toBe('unknown tool: nope');
     await expect(h.run('mcp', { action: 'nope' }, 'C:/work')).resolves.toBe(
-      'unknown mcp action: nope',
+      'unknown mcp action: nope (use list or call)',
     );
   });
 

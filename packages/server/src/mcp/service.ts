@@ -3,7 +3,7 @@ import type { McpRepo, UpsertMcpServerInput } from '../db/repos/index.js';
 import { badRequest, notFound } from '../errors.js';
 import type { EventBus } from '../events.js';
 import type { Secrets } from '../secrets/bridge.js';
-import { createMcpClient, type McpClient, type McpSpawnFn } from './client.js';
+import { createMcpClient, type McpCallResult, type McpClient, type McpSpawnFn } from './client.js';
 import {
   createHttpMcpClient,
   McpAuthRequiredError,
@@ -98,7 +98,7 @@ export interface McpService {
   remove(id: string): void;
   test(id: string): Promise<McpTestResult>;
   listTools(id: string): Promise<McpTool[]>;
-  callTool(id: string, tool: string, args: Record<string, unknown>): Promise<string>;
+  callTool(id: string, tool: string, args: Record<string, unknown>): Promise<McpCallResult>;
   /** Starts an OAuth 2.1 PKCE flow; the renderer opens `authorizeUrl` in the browser. */
   oauthStart(id: string, input?: OAuthStartInput): Promise<OAuthFlowStart>;
   oauthStatus(id: string): Promise<OAuthStatus>;

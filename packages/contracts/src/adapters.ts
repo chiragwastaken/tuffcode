@@ -217,11 +217,23 @@ export type ExtraToolName =
   | 'diagnostics'
   | 'web_search';
 
+/**
+ * What a server-owned tool returns. A failure is a result the model reads, not a
+ * thrown error: `isError` reaches the provider as a failed tool result. `retryable`
+ * is set only for a transient failure (a spawn, a timeout, a dropped transport), so
+ * the harness can try again; a validation error the model can fix stays false.
+ */
+export interface ExtraToolResult {
+  output: string;
+  isError: boolean;
+  retryable?: boolean;
+}
+
 export type ExtraToolRunner = (
   name: ExtraToolName,
   args: Record<string, unknown>,
   ctx: { cwd: string; threadId?: string },
-) => Promise<string>;
+) => Promise<ExtraToolResult>;
 
 export interface SubagentToolRequest {
   /** Absolute worktree of the parent turn. */

@@ -271,7 +271,7 @@ describe('runTurn', () => {
         maxInFlight = Math.max(maxInFlight, inFlight);
         const output = await gates[index]?.promise;
         inFlight -= 1;
-        return output ?? '';
+        return { output: output ?? '', isError: false };
       },
     };
     const client = new FakeClient([
@@ -369,7 +369,7 @@ describe('runTurn', () => {
         maxInFlight = Math.max(maxInFlight, inFlight);
         await Promise.resolve();
         inFlight -= 1;
-        return 'ran ' + String(args.query ?? args.action);
+        return { output: 'ran ' + String(args.query ?? args.action), isError: false };
       },
     };
     const client = new FakeClient([
@@ -424,7 +424,7 @@ describe('runTurn', () => {
       ...deps,
       extraTool: async (_name, args) => {
         if (args.query === 'boom') throw new Error('memory offline');
-        return 'ok';
+        return { output: 'ok', isError: false };
       },
     };
     const client = new FakeClient([
@@ -494,7 +494,7 @@ describe('runTurn', () => {
       ...deps,
       extraTool: async (name, args, ctx) => {
         calls.push({ name, args, cwd: ctx.cwd });
-        return 'created';
+        return { output: 'created', isError: false };
       },
     };
     const client = new FakeClient([
@@ -559,7 +559,10 @@ describe('runTurn', () => {
       ...deps,
       extraTool: async (name, args, ctx) => {
         calls.push({ name, args, cwd: ctx.cwd });
-        return 'Providers:' + LF + '  prv_a: Local [openai-compatible] models: m1 (default)';
+        return {
+          output: 'Providers:' + LF + '  prv_a: Local [openai-compatible] models: m1 (default)',
+          isError: false,
+        };
       },
     };
     const client = new FakeClient([
@@ -611,7 +614,7 @@ describe('runTurn', () => {
       ...deps,
       extraTool: async (name, args, ctx) => {
         calls.push({ name, args, cwd: ctx.cwd });
-        return 'No results.';
+        return { output: 'No results.', isError: false };
       },
     };
     const client = new FakeClient([
@@ -813,13 +816,53 @@ describe('runTurn', () => {
     });
   });
 
+  it('settles a retrying tool call promptly when the turn is aborted', async () => {
+    const controller = new AbortController();
+    let attempts = 0;
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async () => {
+        attempts += 1;
+        // Stop lands after the first attempt, so the backoff must not hold the turn.
+        controller.abort();
+        return { output: 'MCP server exited with code 1', isError: true, retryable: true };
+      },
+    };
+    const client = new FakeClient([
+      streamOf(
+        multiToolCallPayload([
+          { id: 'call_mcp', name: 'mcp', args: { action: 'call', server: 's', tool: 't' } },
+        ]),
+      ),
+    ]);
+    const startedAt = Date.now();
+    const events = await collect(
+      runTurn({
+        ctx: context({ signal: controller.signal }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: controller.signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(attempts).toBe(1);
+    // Stop wins over the failed attempt, and no second spawn follows.
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ output: '[interrupted]', isError: true });
+    expect(events.at(-1)).toMatchObject({ type: 'turn.finished', reason: 'interrupted' });
+  });
+
   it('offers the extra tools and runs a memory search through the runner', async () => {
     const calls: { name: string; args: Record<string, unknown>; cwd: string }[] = [];
     const withRunner: AdapterDeps = {
       ...deps,
       extraTool: async (name, args, ctx) => {
         calls.push({ name, args, cwd: ctx.cwd });
-        return 'two entries: build uses pnpm';
+        return { output: 'two entries: build uses pnpm', isError: false };
       },
     };
     const client = new FakeClient([
@@ -916,7 +959,10 @@ describe('tool profile', () => {
   ];
 
   it('refuses a tool the profile does not offer and forwards the profile', async () => {
-    const withRunner: AdapterDeps = { ...deps, extraTool: async () => 'ran' };
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async () => ({ output: 'ran', isError: false }),
+    };
     const client = new FakeClient([
       streamOf(
         multiToolCallPayload([
@@ -1136,7 +1182,7 @@ describe('tool profile', () => {
       ...deps,
       extraTool: async () => {
         calls += 1;
-        return 'fetched';
+        return { output: 'fetched', isError: false };
       },
     };
     const client = new FakeClient([

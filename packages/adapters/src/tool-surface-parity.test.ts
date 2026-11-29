@@ -84,7 +84,7 @@ const deps: AdapterDeps = {
   logger,
   env: {},
   resolveCommand: async () => null,
-  extraTool: async () => '',
+  extraTool: async () => ({ output: '', isError: false }),
   spawnSubagent: async () => ({ childId: 'c1', status: 'queued' }),
   subagentControl: async () => '',
 };

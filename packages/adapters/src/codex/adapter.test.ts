@@ -48,7 +48,7 @@ function makeToolDeps(
     logger: options.logger ?? noopLogger,
     resolveCommand: async () => 'C:/fake/codex.exe',
     env: {},
-    extraTool: options.extraTool ?? (async () => 'todo: 1 pending'),
+    extraTool: options.extraTool ?? (async () => ({ output: 'todo: 1 pending', isError: false })),
     ...(options.spawnSubagent === undefined ? {} : { spawnSubagent: options.spawnSubagent }),
   };
 }
@@ -814,7 +814,7 @@ describe('dynamic tools', () => {
   });
 
   it('answers item/tool/call with content items and maps the row', async () => {
-    const extraTool = vi.fn(async () => 'todo: 1 pending');
+    const extraTool = vi.fn(async () => ({ output: 'todo: 1 pending', isError: false }));
     const { fake, session } = await openSession(makeToolDeps({ extraTool }));
     const ctx = makeContext('turn-1', { toolOptions: ALL_TOOL_OPTIONS });
     const { turn, threadFrame } = await startTurn(fake, session, ctx);

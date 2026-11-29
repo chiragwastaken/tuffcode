@@ -433,7 +433,7 @@ describe('createClaudeAdapter', () => {
         ...deps,
         extraTool: async () => {
           calls += 1;
-          return 'fetched';
+          return { output: 'fetched', isError: false };
         },
       },
       {

@@ -284,6 +284,7 @@ describe('extra tool schemas', () => {
     const mcpAction = MCP_TOOL.parameters.properties.action?.description ?? '';
     expect(mcpAction).toContain('list');
     expect(mcpAction).toContain('call');
+    expect(MCP_TOOL.parameters.properties.action?.enum).toEqual(['list', 'call']);
     expect(MCP_TOOL.parameters.properties.arguments?.type).toBe('string');
 
     const memoryAction = MEMORY_TOOL.parameters.properties.action?.description ?? '';

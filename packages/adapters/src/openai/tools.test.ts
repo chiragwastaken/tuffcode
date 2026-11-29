@@ -1165,7 +1165,7 @@ describe('extra tool execution', () => {
     const calls: { name: string; args: Record<string, unknown>; cwd: string }[] = [];
     const runner: ExtraToolRunner = async (name, args, ctx) => {
       calls.push({ name, args, cwd: ctx.cwd });
-      return 'two entries: build uses pnpm';
+      return { output: 'two entries: build uses pnpm', isError: false };
     };
     const result = await executeTool(
       'memory',
@@ -1183,7 +1183,7 @@ describe('extra tool execution', () => {
   });
 
   it('caps the runner output at 64 KiB', async () => {
-    const runner: ExtraToolRunner = async () => 'x'.repeat(70 * 1024);
+    const runner: ExtraToolRunner = async () => ({ output: 'x'.repeat(70 * 1024), isError: false });
     const result = await executeTool(
       'mcp',
       { action: 'list' },
@@ -1231,7 +1231,7 @@ describe('extra tool execution', () => {
     let called = false;
     const runner: ExtraToolRunner = async () => {
       called = true;
-      return 'ok';
+      return { output: 'ok', isError: false };
     };
     const result = await executeTool(
       'memory',
