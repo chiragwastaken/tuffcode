@@ -161,6 +161,34 @@ describe('prompt planning', () => {
     expect(system).toContain(ctx.env.root);
   });
 
+  it('expands a mention into the prompt and leaves the transcript message raw', () => {
+    const ctx = setup();
+    writeFileSync(join(ctx.env.root, 'notes.txt'), 'alpha\nbeta');
+    const message = 'please read @notes.txt and explain it';
+    const thread = ctx.repos.threads.get('thr_p');
+    const project = ctx.repos.projects.get('prj_p');
+    if (thread === undefined || project === undefined) throw new Error('fixture is incomplete');
+
+    const plan = planPrompt(ctx.repos, {
+      thread,
+      project,
+      message,
+      settings: ctx.repos.settings.get(),
+    });
+    const result = preview(ctx, message);
+
+    // preview.preview and the turn runner share planPrompt, so the sections match.
+    expect(result.sections).toEqual(plan.assembly.sections);
+    const mentioned = result.sections.find((entry) => entry.name === 'mentions');
+    expect(mentioned?.text).toContain('## Mentioned files');
+    expect(mentioned?.text).toContain('### notes.txt:1-2');
+    expect(mentioned?.text).toContain('1 | alpha');
+    expect(mentioned?.text).toContain('2 | beta');
+    // Expansion is prompt-only: the last section is exactly what the user typed.
+    expect(result.sections.at(-1)?.text).toBe(message);
+    expect(result.sections.at(-1)?.text).not.toContain('alpha');
+  });
+
   it('previews the project rules section with its token count and file paths', () => {
     const ctx = setup();
     ctx.repos.settings.patch({ customInstructions: 'Prefer pnpm.' });
