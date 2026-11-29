@@ -1,6 +1,6 @@
 import { ClientRequestSchema, methods, type ThreadEventRow } from '@tuffcode/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createAppStore } from '../store/app-store';
+import { createAppStore, isTrimSummaryRow, MAX_EVENTS_PER_THREAD } from '../store/app-store';
 import {
   HEARTBEAT_MS,
   createRpcClient,
@@ -373,7 +373,7 @@ describe('rpc client', () => {
     client.close();
   });
 
-  it('replays 6000 structural events across 30 pages and keeps every row', async () => {
+  it('replays 6000 structural events across 30 pages and bounds the store at the cap', async () => {
     const store = createAppStore();
     const client = createRpcClient({
       url: 'ws://127.0.0.1:9999/ws',
@@ -397,12 +397,13 @@ describe('rpc client', () => {
 
     await expect(pending).resolves.toEqual({ hasMore: false });
     const rows = store.getState().events['thread-1'] ?? [];
-    expect(rows).toHaveLength(pages * pageSize);
-    expect(rows[0]?.seq).toBe(1);
+    // The replay drained every page (asserted on the cursors below), but the store
+    // holds the cap, not the whole drain: structural rows are not exempt.
+    expect(rows).toHaveLength(MAX_EVENTS_PER_THREAD);
+    expect(isTrimSummaryRow(rows[0])).toBe(true);
+    expect(rows[1]?.seq).toBe(1002);
     expect(rows.at(-1)?.seq).toBe(pages * pageSize);
-    // Structural rows are exempt from the 5000-row cap, so all 6000 survive:
-    // this proves replay drained every page, not that trimming kept the tail.
-    expect(rows.every((row) => row.type === 'tool.started')).toBe(true);
+    expect(rows.slice(1).every((row) => row.type === 'tool.started')).toBe(true);
 
     const requests = socket.sent.map((_, index) =>
       ClientRequestSchema.parse(sentFrame(socket, index)),

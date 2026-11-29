@@ -10,6 +10,7 @@
     "smoke:server": "node scripts/smoke-server.mjs",
     "bench:memory": "node scripts/bench-memory.mjs",
     "bench:check": "node scripts/bench-memory.mjs --check --idle 0",
+    "bench:events": "node --expose-gc scripts/bench-events.mjs",
     "mobile:adb": "node scripts/mobile-adb.mjs",
     "build:win": "pnpm --filter @tuffcode/desktop run build:win",
     "build:linux": "pnpm --filter @tuffcode/desktop run build:linux",

@@ -99,6 +99,17 @@ export const AdapterEventSchema = z.discriminatedUnion('type', [
     type: z.literal('notice'),
     message: z.string(),
     tone: z.enum(['info', 'warning']),
+    /**
+     * Set only on the renderer's synthetic row for a range dropped by the event cap;
+     * an adapter notice never carries it. Additive, so a reader that ignores it is
+     * unaffected.
+     */
+    trimmed: z
+      .object({
+        events: z.number().int().nonnegative(),
+        toolCalls: z.number().int().nonnegative(),
+      })
+      .optional(),
   }),
   z.object({
     type: z.literal('session.ended'),
