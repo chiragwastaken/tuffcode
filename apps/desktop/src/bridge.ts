@@ -39,14 +39,28 @@ export interface NotificationShowOptions {
 /** The Electron surface needed to deliver one notification; faked in tests. */
 export interface NotificationDelivery {
   isSupported(): boolean;
-  /** Constructs the notification, wires its click to `route`, and shows it. */
-  show(options: NotificationShowOptions, route: string | undefined): void;
+  /**
+   * Constructs the notification, wires its click to `route`, shows it, and resolves once
+   * the daemon reports `show` or `failed`. The implementation must keep the object alive
+   * until `close` or `click`, because the libnotify action handler dies with it.
+   */
+  show(
+    options: NotificationShowOptions,
+    route: string | undefined,
+  ): Promise<NotificationShowOutcome>;
+}
+
+/** What the daemon said about one notification. */
+export interface NotificationShowOutcome {
+  shown: boolean;
+  error?: string;
 }
 
 /**
- * What actually happened to a test notification. `shown` means the notification was
- * constructed and `show()` returned; it does not mean a banner became visible,
- * because Windows Focus Assist and quiet hours can still suppress it.
+ * What actually happened to a test notification. `shown` means the daemon emitted its
+ * show event; it does not mean the user saw a banner, because Windows Focus Assist and
+ * quiet hours can still suppress it. A missing or failing daemon resolves `shown: false`
+ * with its error.
  */
 export interface NotifyTestResult {
   supported: boolean;
@@ -117,20 +131,25 @@ export function parseNotifyRequest(value: unknown): NotifyRequest | null {
 }
 
 /**
- * Delivers one already-validated notification and reports what happened. The click
+ * Delivers one already-validated notification and reports what the daemon did. The click
  * route is forwarded untouched; only `parseNotifyRequest` may produce one.
  */
-export function deliverNotification(
+export async function deliverNotification(
   request: NotifyRequest,
   delivery: NotificationDelivery,
-): NotifyTestResult {
+): Promise<NotifyTestResult> {
   if (!delivery.isSupported()) return { supported: false, shown: false };
   try {
-    delivery.show(
+    const outcome = await delivery.show(
       { title: request.title, body: request.body, silent: request.silent === true },
       request.route,
     );
-    return { supported: true, shown: true };
+    if (outcome.shown) return { supported: true, shown: true };
+    return {
+      supported: true,
+      shown: false,
+      ...(outcome.error === undefined ? {} : { error: outcome.error }),
+    };
   } catch (error) {
     return {
       supported: true,
@@ -138,6 +157,42 @@ export function deliverNotification(
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+export interface Retainer<T> {
+  /** Keeps `value` alive and returns its id; the oldest entry is evicted past `limit`. */
+  retain(value: T): number;
+  release(id: number): void;
+  size(): number;
+}
+
+/**
+ * Bounded strong references for native-backed objects. Electron binds a notification's
+ * libnotify action handler to the C++ object and disconnects it in the destructor, so a
+ * collected Notification drops its click.
+ */
+export function createRetainer<T>(limit: number): Retainer<T> {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error('the retainer limit must be a positive integer');
+  }
+  const entries = new Map<number, T>();
+  let nextId = 0;
+  return {
+    retain(value) {
+      nextId += 1;
+      entries.set(nextId, value);
+      while (entries.size > limit) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+      return nextId;
+    },
+    release(id) {
+      entries.delete(id);
+    },
+    size: () => entries.size,
+  };
 }
 
 /** Only web links leave the app; file:, javascript: and custom schemes are refused. */
