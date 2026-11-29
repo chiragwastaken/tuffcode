@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { envSecretName, type McpServer, type McpTool } from '@tuffcode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEventBus } from '../events.js';
+import { errorResponse } from '../rpc.js';
 import { createEnvSecrets, type Secrets } from '../secrets/bridge.js';
 import { createTestContext, type TestContext } from '../test-support.js';
 import { MCP_PROTOCOL_VERSION, type McpChild } from './client.js';
@@ -427,6 +428,147 @@ describe('MCP connector auth', () => {
     expect(secrets.values.get(`mcp:${saved.id}`)).toBe('');
   });
 
+  // The message the secrets layer itself produces on a host without the desktop
+  // bridge; the MCP path must carry it through instead of answering `internal error`.
+  const STORAGE_REMEDY =
+    'Tuffcode cannot store keys because it is running without the desktop secret bridge. Start the desktop app to store keys in the OS keyring, or set TUFFCODE_SECRETS_BACKEND=env and put each key in the environment.';
+
+  function lockedSecrets(): Pick<Secrets, 'get' | 'set' | 'backend'> {
+    return {
+      backend: 'safeStorage',
+      get: () => Promise.resolve(null),
+      set: () => Promise.reject(new Error(STORAGE_REMEDY)),
+    };
+  }
+
+  it('leaves no connector row when the credential write fails', async () => {
+    const events: string[] = [];
+    const bus = createEventBus();
+    bus.subscribe((event) => events.push(event.type));
+    const service = createMcpService(ctx.repos, { secrets: lockedSecrets(), bus });
+
+    await expect(
+      service.save({
+        label: 'remote',
+        transport: 'http',
+        url: 'https://mcp.example.com/mcp',
+        authMode: 'bearer',
+        secret: 'token-1',
+        secretPrefix: 'Bearer ',
+      }),
+    ).rejects.toMatchObject({ code: 'internal', message: STORAGE_REMEDY });
+
+    expect(ctx.repos.mcp.list()).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  it('never answers a failed credential write with the bare internal error', async () => {
+    const service = createMcpService(ctx.repos, { secrets: lockedSecrets() });
+
+    const failure = await service
+      .save({
+        label: 'remote',
+        transport: 'http',
+        url: 'https://mcp.example.com/mcp',
+        authMode: 'bearer',
+        secret: 'token-1',
+      })
+      .then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+    // The WS layer turns a plain thrown Error into `internal error`; the service must
+    // raise an RpcError so the secrets layer's own sentence reaches the renderer.
+    const response = errorResponse('r1', failure);
+    expect(response.ok).toBe(false);
+    if (response.ok) throw new Error('expected a failed response');
+    expect(response.error.code).toBe('internal');
+    expect(response.error.message).toBe(STORAGE_REMEDY);
+    expect(response.error.message).not.toBe('internal error');
+    expect(response.error.message).toMatch(/keyring/);
+    expect(response.error.message).toMatch(/Start the desktop app|TUFFCODE_SECRETS_BACKEND/);
+  });
+
+  it('refuses to write a bearer connector that has no credential', async () => {
+    const service = createMcpService(ctx.repos, { secrets: fakeSecrets() });
+
+    await expect(
+      service.save({
+        label: 'remote',
+        transport: 'http',
+        url: 'https://mcp.example.com/mcp',
+        authMode: 'bearer',
+      }),
+    ).rejects.toMatchObject({ code: 'bad-request', message: /needs a credential/ });
+    expect(() =>
+      service.upsert({
+        label: 'remote',
+        transport: 'http',
+        url: 'https://mcp.example.com/mcp',
+        authMode: 'bearer',
+      }),
+    ).toThrow(/needs a credential/);
+    expect(ctx.repos.mcp.list()).toEqual([]);
+  });
+
+  it('keeps the previous credential when an update write fails', async () => {
+    const secrets = fakeSecrets();
+    const working = createMcpService(ctx.repos, { secrets });
+    const saved = await working.save({
+      label: 'remote',
+      transport: 'http',
+      url: 'https://mcp.example.com/mcp',
+      authMode: 'bearer',
+      secret: 'old-token',
+    });
+
+    const locked = createMcpService(ctx.repos, { secrets: lockedSecrets() });
+    await expect(
+      locked.save({
+        id: saved.id,
+        label: saved.label,
+        transport: 'http',
+        url: 'https://mcp.example.com/mcp',
+        authMode: 'bearer',
+        secret: 'new-token',
+      }),
+    ).rejects.toMatchObject({ code: 'internal', message: STORAGE_REMEDY });
+
+    const row = ctx.repos.mcp.get(saved.id);
+    expect(row?.authMode).toBe('bearer');
+    expect(row?.hasSecret).toBe(true);
+    expect(secrets.values.get(`mcp:${saved.id}`)).toBe('old-token');
+  });
+
+  it('completes a row left without a credential when a later write succeeds', async () => {
+    // The shape a pre-fix failed save left behind: bearer with no secretRef.
+    const broken = ctx.repos.mcp.upsert({
+      label: 'remote',
+      transport: 'http',
+      url: 'https://mcp.example.com/mcp',
+      authMode: 'bearer',
+    });
+    expect(broken.hasSecret).toBe(false);
+
+    const secrets = fakeSecrets();
+    const service = createMcpService(ctx.repos, { secrets });
+    const completed = await service.save({
+      id: broken.id,
+      label: broken.label,
+      transport: 'http',
+      url: broken.url ?? '',
+      authMode: 'bearer',
+      secret: 'token-1',
+      secretPrefix: 'Bearer ',
+    });
+
+    expect(completed.hasSecret).toBe(true);
+    expect(completed.authMode).toBe('bearer');
+    expect(ctx.repos.mcp.secretRef(broken.id)).toBe(`mcp:${broken.id}`);
+    expect(secrets.values.get(`mcp:${broken.id}`)).toBe('Bearer token-1');
+  });
+
   it('emits mcp.updated on save and remove', async () => {
     const bus = createEventBus();
     const events: { type: string; payload: unknown }[] = [];
@@ -458,6 +600,7 @@ describe('MCP connector auth', () => {
       needsAuth: false,
       expiresAt: null,
       authorizationServer: null,
+      detail: null,
     });
   });
 

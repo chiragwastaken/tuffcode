@@ -42,6 +42,7 @@ interface OauthStatus {
   needsAuth: boolean;
   expiresAt: string | null;
   authorizationServer: string | null;
+  detail: string | null;
 }
 
 interface RemoveTarget {
@@ -730,7 +731,8 @@ export function McpSection() {
                       ) : null}
                       {server.authMode === 'oauth' && status?.connected !== true ? (
                         <span className="text-2xs text-muted-foreground">
-                          Sign in with the provider to let Tuffcode call this connector.
+                          {status?.detail ??
+                            'Sign in with the provider to let Tuffcode call this connector.'}
                         </span>
                       ) : null}
                     </div>
