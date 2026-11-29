@@ -21,6 +21,9 @@ function approval(origin: string, expiresAt: string) {
   return { origin, approvedAt: new Date(NOW).toISOString(), expiresAt };
 }
 
+const publicLookup = async () => ['93.184.216.34'];
+const lanLookup = async () => ['192.168.1.10'];
+
 describe('origin primitives', () => {
   it('normalizes http(s) origins and refuses other schemes', () => {
     expect(originOf('HTTPS://Example.COM:443/path?q=1')).toBe('https://example.com');
@@ -54,94 +57,174 @@ describe('origin primitives', () => {
 });
 
 describe('decideBrowserOrigin', () => {
-  it('allows a public origin in every mode', () => {
+  it('allows a public origin in every mode', async () => {
     for (const mode of MODES) {
-      expect(
-        decideBrowserOrigin({ url: 'https://example.com/docs', mode, userInitiated: false, settings: settings() }),
-      ).toBe('allow');
+      await expect(
+        decideBrowserOrigin({
+          url: 'https://example.com/docs',
+          mode,
+          userInitiated: false,
+          settings: settings(),
+          resolve: publicLookup,
+        }),
+      ).resolves.toBe('allow');
     }
   });
 
-  it('requires approval for a private origin in every mode except read-only', () => {
+  it('requires approval for a private origin in every mode except read-only', async () => {
     for (const mode of ['ask', 'accept-edits', 'full-auto'] as const) {
-      expect(
-        decideBrowserOrigin({ url: 'http://localhost:5173', mode, userInitiated: false, settings: settings() }),
-      ).toBe('approve');
+      await expect(
+        decideBrowserOrigin({
+          url: 'http://localhost:5173',
+          mode,
+          userInitiated: false,
+          settings: settings(),
+          resolve: publicLookup,
+        }),
+      ).resolves.toBe('approve');
     }
-    expect(
+    await expect(
       decideBrowserOrigin({
         url: 'http://192.168.1.20:8080',
         mode: 'read-only',
         userInitiated: false,
         settings: settings(),
+        resolve: publicLookup,
       }),
-    ).toBe('deny');
+    ).resolves.toBe('deny');
   });
 
-  it('lets the user typed origin through, and only that origin', () => {
-    expect(
+  it('treats a public name that resolves into the LAN as private', async () => {
+    await expect(
+      decideBrowserOrigin({
+        url: 'http://lan.example.com',
+        mode: 'full-auto',
+        userInitiated: false,
+        settings: settings(),
+        resolve: lanLookup,
+      }),
+    ).resolves.toBe('approve');
+    await expect(
+      decideBrowserOrigin({
+        url: 'http://lan.example.com',
+        mode: 'full-auto',
+        userInitiated: false,
+        settings: settings(),
+        resolve: publicLookup,
+      }),
+    ).resolves.toBe('allow');
+    await expect(
+      decideBrowserOrigin({
+        url: 'http://lan.example.com',
+        mode: 'full-auto',
+        userInitiated: false,
+        settings: settings(),
+        resolve: async () => {
+          throw new Error('resolver down');
+        },
+      }),
+    ).resolves.toBe('approve');
+  });
+
+  it('lets the user typed origin through, and only that origin', async () => {
+    await expect(
       decideBrowserOrigin({
         url: 'http://localhost:5173',
         mode: 'full-auto',
         userInitiated: true,
         settings: settings(),
+        resolve: publicLookup,
       }),
-    ).toBe('allow');
-    expect(
+    ).resolves.toBe('allow');
+    await expect(
       decideBrowserOrigin({
         url: 'http://localhost:8080',
         mode: 'full-auto',
         userInitiated: false,
         settings: settings(),
+        resolve: publicLookup,
       }),
-    ).toBe('approve');
+    ).resolves.toBe('approve');
   });
 
-  it('honours the deny list first and the allow list second', () => {
+  it('honours the deny list first and the allow list second', async () => {
     const denied = settings({ deniedOrigins: ['http://localhost:5173'] });
-    expect(
-      decideBrowserOrigin({ url: 'http://localhost:5173', mode: 'full-auto', userInitiated: true, settings: denied }),
-    ).toBe('deny');
+    await expect(
+      decideBrowserOrigin({
+        url: 'http://localhost:5173',
+        mode: 'full-auto',
+        userInitiated: true,
+        settings: denied,
+        resolve: publicLookup,
+      }),
+    ).resolves.toBe('deny');
 
     const both = settings({
       allowedOrigins: ['http://localhost:5173'],
       deniedOrigins: ['http://localhost:5173'],
     });
-    expect(
-      decideBrowserOrigin({ url: 'http://localhost:5173', mode: 'read-only', userInitiated: false, settings: both }),
-    ).toBe('deny');
+    await expect(
+      decideBrowserOrigin({
+        url: 'http://localhost:5173',
+        mode: 'read-only',
+        userInitiated: false,
+        settings: both,
+        resolve: publicLookup,
+      }),
+    ).resolves.toBe('deny');
 
     const allowed = settings({ allowedOrigins: ['http://localhost:5173'] });
-    expect(
-      decideBrowserOrigin({ url: 'http://localhost:5173', mode: 'read-only', userInitiated: false, settings: allowed }),
-    ).toBe('allow');
+    await expect(
+      decideBrowserOrigin({
+        url: 'http://localhost:5173',
+        mode: 'read-only',
+        userInitiated: false,
+        settings: allowed,
+        resolve: publicLookup,
+      }),
+    ).resolves.toBe('allow');
   });
 
-  it('uses a live remembered approval and ignores an expired one', () => {
+  it('uses a live remembered approval and ignores an expired one', async () => {
     const live = settings({
       approvals: [approval('http://localhost:5173', new Date(NOW + 60_000).toISOString())],
     });
-    expect(
-      decideBrowserOrigin({ url: 'http://localhost:5173', mode: 'full-auto', userInitiated: false, settings: live, now: NOW }),
-    ).toBe('allow');
+    await expect(
+      decideBrowserOrigin({
+        url: 'http://localhost:5173',
+        mode: 'full-auto',
+        userInitiated: false,
+        settings: live,
+        now: NOW,
+        resolve: publicLookup,
+      }),
+    ).resolves.toBe('allow');
 
     const expired = settings({
       approvals: [approval('http://localhost:5173', new Date(NOW).toISOString())],
     });
-    expect(
-      decideBrowserOrigin({ url: 'http://localhost:5173', mode: 'full-auto', userInitiated: false, settings: expired, now: NOW }),
-    ).toBe('approve');
+    await expect(
+      decideBrowserOrigin({
+        url: 'http://localhost:5173',
+        mode: 'full-auto',
+        userInitiated: false,
+        settings: expired,
+        now: NOW,
+        resolve: publicLookup,
+      }),
+    ).resolves.toBe('approve');
   });
 
-  it('refuses non-http schemes before any list is consulted', () => {
-    expect(
+  it('refuses non-http schemes before any list is consulted', async () => {
+    await expect(
       decideBrowserOrigin({
         url: 'mailto:dev@example.com',
         mode: 'full-auto',
         userInitiated: true,
         settings: settings({ allowedOrigins: ['mailto:dev@example.com'] }),
+        resolve: publicLookup,
       }),
-    ).toBe('deny');
+    ).resolves.toBe('deny');
   });
 });
 

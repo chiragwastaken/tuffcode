@@ -9,7 +9,6 @@ import {
   BROWSER_VIEW_NAVIGATE_CHANNEL,
   BROWSER_VIEW_OBSCURED_CHANNEL,
   BROWSER_VIEW_APPROVAL_CHANNEL,
-  BROWSER_VIEW_POLICY_CHANNEL,
   BROWSER_VIEW_STATE_CHANNEL,
   CHECK_UPDATES_CHANNEL,
   KEEP_AWAKE_CHANNEL,
@@ -22,7 +21,6 @@ import {
   SET_THEME_CHANNEL,
   parseBrowserApprovalRequest,
   type BrowserApprovalDecision,
-  type BrowserPolicyState,
   type NotifyRequest,
   type NotifyTestResult,
   type PickFileRequest,
@@ -78,8 +76,6 @@ const bridge: TuffcodeBridge = {
         ipcRenderer.removeListener(BROWSER_VIEW_DENIED_CHANNEL, listener);
       };
     },
-    setPolicy: (policy: BrowserPolicyState): void =>
-      ipcRenderer.send(BROWSER_VIEW_POLICY_CHANNEL, policy),
     decideApproval: (
       origin: string,
       decision: BrowserApprovalDecision,

@@ -70,6 +70,7 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
         return;
       }
       setError(null);
+      setDenial(null);
       setDraft(url);
       setHistory((entries) => [...entries.slice(0, index + 1), url]);
       setIndex((value) => value + 1);
@@ -147,16 +148,8 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
     return view.onDenied((reason) => setDenial(reason));
   }, [view]);
 
-  // Main gates navigation with this policy; report it whenever settings change.
-  useEffect(() => {
-    if (view?.setPolicy === undefined || settings === null) return;
-    view.setPolicy({
-      allowedOrigins: settings.browser.allowedOrigins,
-      deniedOrigins: settings.browser.deniedOrigins,
-      approvals: settings.browser.approvals.map(({ origin, expiresAt }) => ({ origin, expiresAt })),
-    });
-  }, [view, settings]);
-
+  // Main reads the policy from the settings store itself, so closing this pane cannot
+  // leave a stale policy behind; the pane only reports approvals and asks for cookies.
   // A pending approval can arrive before this pane mounts, so read the view state too.
   useEffect(() => {
     if (view === undefined) return;
@@ -177,6 +170,7 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
     const request = approval;
     if (request === null) return;
     setApproval(null);
+    setDenial(null);
     view?.decideApproval?.(request.origin, decision, remember);
     if (settings === null) return;
     const browser = settings.browser;

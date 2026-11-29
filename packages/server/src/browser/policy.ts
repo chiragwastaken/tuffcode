@@ -1,12 +1,17 @@
+import { lookup } from 'node:dns/promises';
 import type { BrowserSettings, PermissionMode } from '@tuffcode/contracts';
 import {
   BROWSER_APPROVAL_TTL_MS,
   activeApprovals,
   approvalActive,
-  isPrivateHost,
+  isPrivateDestination,
   originOf,
   type BrowserApproval,
+  type BrowserHostLookup,
 } from '@tuffcode/shared';
+
+const systemLookup: BrowserHostLookup = async (hostname) =>
+  (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address);
 
 export type BrowserOriginDecision = 'allow' | 'deny' | 'approve';
 
@@ -17,24 +22,29 @@ export interface BrowserOriginRequest {
   userInitiated: boolean;
   settings: BrowserSettings;
   now?: number;
+  /** DNS resolver; tests inject one instead of using the system resolver. */
+  resolve?: BrowserHostLookup;
 }
 
 /**
  * The browser's origin boundary. `web_fetch` refuses private hosts; the browser must
  * reach them (dev servers are the point), so the same classification requires an
  * explicit approval instead: even in full-auto, unless the user typed that exact origin
- * in the pane or a remembered approval is still live. The deny list wins over
- * everything, the allow list skips the private check, and read-only denies agent
- * navigation into the private network outright. Public origins need nothing.
+ * in the pane or a remembered approval is still live. A public name that resolves into
+ * the LAN is private too. The deny list wins over everything, the allow list skips the
+ * private check, and read-only denies agent navigation into the private network outright.
  */
-export function decideBrowserOrigin(request: BrowserOriginRequest): BrowserOriginDecision {
+export async function decideBrowserOrigin(
+  request: BrowserOriginRequest,
+): Promise<BrowserOriginDecision> {
   const origin = originOf(request.url);
   if (origin === null) return 'deny';
   if (request.settings.deniedOrigins.includes(origin)) return 'deny';
   if (request.settings.allowedOrigins.includes(origin)) return 'allow';
-  const host = new URL(request.url).hostname;
-  if (!isPrivateHost(host)) return 'allow';
   if (request.userInitiated) return 'allow';
+  const host = new URL(request.url).hostname;
+  const isPrivate = await isPrivateDestination(host, request.resolve ?? systemLookup);
+  if (!isPrivate) return 'allow';
   const now = request.now ?? Date.now();
   if (hasActiveApproval(request.settings, origin, now)) return 'allow';
   return request.mode === 'read-only' ? 'deny' : 'approve';
