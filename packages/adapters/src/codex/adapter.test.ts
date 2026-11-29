@@ -26,11 +26,14 @@ const noopLogger: AdapterLogger = {
   error() {},
 };
 
-function makeDeps(resolved: string | null = 'C:/fake/codex.exe'): AdapterDeps {
+function makeDeps(
+  resolved: string | null = 'C:/fake/codex.exe',
+  env: Record<string, string | undefined> = {},
+): AdapterDeps {
   return {
     logger: noopLogger,
     resolveCommand: async () => resolved,
-    env: {},
+    env,
   };
 }
 
@@ -180,6 +183,47 @@ async function openSession(
   return { fake, session };
 }
 
+/** Answer `initialize` on a fake app-server. */
+async function handshake(fake: FakeChild): Promise<void> {
+  const init = await waitFor(() => fake.writes.find((entry) => entry.method === 'initialize'));
+  fake.stdout.write(
+    frame({
+      id: init.id,
+      result: {
+        userAgent: 'codex/0.0.0',
+        codexHome: 'C:/codex',
+        platformFamily: 'windows',
+        platformOs: 'windows',
+      },
+    }),
+  );
+}
+
+/** Answer `account/read` with the auth facts the running CLI would report. */
+async function answerAccount(fake: FakeChild, result: Record<string, unknown>): Promise<void> {
+  const request = await waitFor(() => fake.writes.find((entry) => entry.method === 'account/read'));
+  fake.stdout.write(frame({ id: request.id, result }));
+}
+
+/** Answer `account/read` as a CLI that predates the method. */
+async function answerAccountUnsupported(fake: FakeChild): Promise<void> {
+  const request = await waitFor(() => fake.writes.find((entry) => entry.method === 'account/read'));
+  fake.stdout.write(frame({ id: request.id, error: { code: -32601, message: 'method not found' } }));
+}
+
+/** Answer `modelProvider/list` with one active provider and its auth mode. */
+async function answerProviders(fake: FakeChild, provider: Record<string, unknown>): Promise<void> {
+  const request = await waitFor(() =>
+    fake.writes.find((entry) => entry.method === 'modelProvider/list'),
+  );
+  fake.stdout.write(
+    frame({
+      id: request.id,
+      result: { defaultProviderId: provider['id'], data: [provider] },
+    }),
+  );
+}
+
 /**
  * Async generators only advance when pulled, so the driver keeps one
  * outstanding `next()` while the test answers requests and emits frames.
@@ -247,23 +291,115 @@ describe('createCodexAdapter', () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it('throws AdapterUnavailableError when codex login status reports signed out', async () => {
-    const loginFake = createFakeChild();
+  it('runs a custom model provider that supplies its own key without a ChatGPT login', async () => {
     const appFake = createFakeChild();
-    const spawn = vi.fn<CodexSpawn>((_command, args) => (args[0] === 'login' ? loginFake.child : appFake.child));
+    const loginFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>((_command, args) =>
+      args[0] === 'login' ? loginFake.child : appFake.child,
+    );
+    const sessionPromise = createCodexAdapter(
+      provider,
+      makeDeps('C:/fake/codex.exe', { NVIDIA_PROXY_KEY: 'dummy' }),
+      { spawn },
+    );
 
+    await handshake(appFake);
+    await answerAccount(appFake, { account: null, userId: null, requiresOpenaiAuth: false });
+    await answerProviders(appFake, {
+      id: 'nvidia',
+      name: 'Local proxy',
+      baseUrl: 'http://127.0.0.1:8899/v1',
+      settings: {
+        type: 'customGateway',
+        auth: { mode: 'environmentVariable', envKey: 'NVIDIA_PROXY_KEY' },
+      },
+    });
+
+    const session = await sessionPromise;
+    expect(session.providerId).toBe('prov_codex');
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(spawn.mock.calls[0]?.[1]).toEqual(['app-server']);
+    await session.dispose();
+  });
+
+  it('refuses a default OpenAI provider with no login and names the remedy', async () => {
+    const appFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>(() => appFake.child);
     const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
-    await waitFor(() => (spawn.mock.calls.length > 0 ? spawn.mock.calls[0] : undefined));
-    expect(spawn.mock.calls[0]?.[1]).toEqual(['login', 'status']);
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccount(appFake, { account: null, userId: null, requiresOpenaiAuth: true });
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(AdapterUnavailableError);
+    expect((error as AdapterUnavailableError).hint).toContain('codex login');
+    expect(appFake.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a custom provider whose key variable is missing and names it', async () => {
+    const appFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>(() => appFake.child);
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccount(appFake, { account: null, userId: null, requiresOpenaiAuth: false });
+    await answerProviders(appFake, {
+      id: 'nvidia',
+      settings: {
+        type: 'customGateway',
+        auth: { mode: 'environmentVariable', envKey: 'MISSING_PROXY_KEY' },
+      },
+    });
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(AdapterUnavailableError);
+    const hint = (error as AdapterUnavailableError).hint;
+    expect(hint).toContain('MISSING_PROXY_KEY');
+    expect(hint).toContain('nvidia');
+    expect(appFake.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to codex login status when the CLI cannot answer account/read', async () => {
+    const appFake = createFakeChild();
+    const loginFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>((_command, args) =>
+      args[0] === 'login' ? loginFake.child : appFake.child,
+    );
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccountUnsupported(appFake);
+    await waitFor(() => spawn.mock.calls.find((call) => call[1][0] === 'login'));
 
     loginFake.stderr.write('Not logged in\n');
     await flush();
     loginFake.exit(1);
 
-    const error = await sessionPromise.catch((reason) => reason);
+    const error = await settled;
     expect(error).toBeInstanceOf(AdapterUnavailableError);
     expect((error as AdapterUnavailableError).hint).toContain('codex login');
-    expect(appFake.writes).toHaveLength(0);
+  });
+
+  it('keeps a logged in CLI running when the account probe is unavailable', async () => {
+    const appFake = createFakeChild();
+    const loginFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>((_command, args) =>
+      args[0] === 'login' ? loginFake.child : appFake.child,
+    );
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+
+    await handshake(appFake);
+    await answerAccountUnsupported(appFake);
+    await waitFor(() => spawn.mock.calls.find((call) => call[1][0] === 'login'));
+
+    loginFake.exit(0);
+
+    const session = await sessionPromise;
+    expect(session.providerId).toBe('prov_codex');
+    await session.dispose();
   });
 
   it('surfaces a handshake failure as provider-unavailable and kills the child', async () => {
