@@ -345,8 +345,10 @@ export function pairingBaseRefusal(
 /**
  * The link a phone opens. A loopback URL is useless to a phone, so the link comes from
  * the configured public address, a concrete bound address, or a private LAN address
- * discovered on this machine. A candidate is only published after the transport and
- * host preflight pass; otherwise the error names the setting that blocks pairing.
+ * discovered on this machine. A bound or discovered candidate is only published after
+ * the transport and host preflight pass, and the refusal names the setting that blocks
+ * pairing. A configured public address is the user's explicit choice and is returned as
+ * given; the claim endpoint still enforces the transport gate on it.
  */
 export function resolvePairingBase(
   remote: RemoteSettings,

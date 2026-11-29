@@ -2,20 +2,23 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
-import { networkInterfaces, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { discoverInterfaces } from '../packages/server/src/interfaces.js';
+import { discoverLanAddress } from '../packages/server/src/remote-policy.js';
 
 /**
  * The pairing flow the way a phone on the same network uses it. The unit tests fake
  * `networkInterfaces`, so this spec is the only place the Host header, the Origin
  * header, the cookie transport gate and the real listener meet a real browser.
  *
- * The harness discovers this machine's address at runtime. When the host has an
- * RFC1918 interface the resolver discovers it; on a host whose only address is public
- * the spec sets `remote.publicUrl` to that address explicitly and records the
- * difference as an annotation, because publishing a public address by discovery is
- * deliberately out of scope.
+ * The address is the product's own pick: `discoverLanAddress` and `discoverInterfaces`
+ * are imported here, so the spec cannot disagree with the resolver about interface
+ * classes, RFC1918 or tie-breaks. When the product finds no RFC1918 address the spec
+ * sets `remote.publicUrl` to a `lan` IPv4 explicitly and records the difference as an
+ * annotation, because publishing a public address by discovery is deliberately out of
+ * scope.
  */
 const repoRoot = process.cwd();
 const serverScript = join(repoRoot, 'scripts', 'mobile-test-server.mjs');
@@ -44,29 +47,21 @@ interface WsClient {
   close(): void;
 }
 
-function isPrivateIpv4(address: string): boolean {
-  const parts = address.split('.').map(Number);
-  if (parts.length !== 4) return false;
-  const [first = 0, second = 0] = parts;
-  return (
-    first === 10 ||
-    (first === 172 && second >= 16 && second <= 31) ||
-    (first === 192 && second === 168)
+/**
+ * The address the phone dials, and whether the resolver has to discover it. Both come
+ * from the product: `discoverLanAddress` is exactly what `resolvePairingBase` publishes
+ * for a wildcard bind, and the fallback is the first `lan` IPv4 the shared classifier
+ * lists. A host with neither cannot exercise the pairing link and the test skips.
+ */
+function pairingHost(): { address: string; discovered: boolean } | undefined {
+  const discovered = discoverLanAddress();
+  if (discovered !== undefined) return { address: discovered, discovered: true };
+  const fallback = discoverInterfaces().find(
+    (candidate) => candidate.family === 'IPv4' && candidate.class === 'lan',
   );
-}
-
-/** The address a phone on the same network would dial, chosen the same way twice. */
-function hostLanAddress(): string | undefined {
-  const privateAddresses: string[] = [];
-  const publicAddresses: string[] = [];
-  for (const addresses of Object.values(networkInterfaces())) {
-    for (const entry of addresses ?? []) {
-      if (entry.internal || entry.family !== 'IPv4') continue;
-      if (isPrivateIpv4(entry.address)) privateAddresses.push(entry.address);
-      else publicAddresses.push(entry.address);
-    }
-  }
-  return privateAddresses.toSorted()[0] ?? publicAddresses.toSorted()[0];
+  return fallback === undefined
+    ? undefined
+    : { address: fallback.address, discovered: false };
 }
 
 function freePort(): Promise<number> {
@@ -208,15 +203,15 @@ async function openPhone(context: BrowserContext, url: string): Promise<{ status
 test('pairs a phone over the LAN and proves the host, cookie and allowlist on the wire', async ({
   browser,
 }) => {
-  const lan = hostLanAddress();
-  test.skip(lan === undefined, 'this host has no non-loopback IPv4 address');
-  if (lan === undefined) return;
-  const discovered = isPrivateIpv4(lan);
+  const host = pairingHost();
+  test.skip(host === undefined, 'this host has no non-loopback IPv4 address');
+  if (host === undefined) return;
+  const { address: lan, discovered } = host;
   test.info().annotations.push({
     type: 'lan-address',
     description: discovered
-      ? `${lan} was discovered from this host's interfaces`
-      : `${lan} was set as remote.publicUrl because this host has no RFC1918 address`,
+      ? `${lan} was discovered by discoverLanAddress from this host's interfaces`
+      : `${lan} was set as remote.publicUrl because discoverLanAddress found no RFC1918 address`,
   });
 
   const port = await freePort();

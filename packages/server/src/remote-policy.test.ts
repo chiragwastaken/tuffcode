@@ -50,6 +50,13 @@ describe('pairing address discovery', () => {
       eth0: [address(LAN)],
     };
     expect(discoverLanAddress(interfaces)).toBe(LAN);
+    expect(
+      resolvePairingBase(
+        remote({ bindHost: '0.0.0.0', allowInsecureLan: true }),
+        undefined,
+        interfaces,
+      ),
+    ).toEqual({ url: `http://${LAN}:4310` });
   });
 
   it('follows the shared interface classes instead of a second list', () => {
