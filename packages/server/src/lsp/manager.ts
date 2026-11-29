@@ -94,8 +94,18 @@ interface ResolvedServer {
 }
 
 interface Waiter {
+  /** The publish must be for this document; one file's publish never settles another. */
+  uri: string;
   minVersion: number | null;
   settle(): void;
+}
+
+/** The cap rejected the request; that is not a start failure and must not disable it. */
+class LspLimitError extends Error {
+  constructor() {
+    super('lsp server limit reached');
+    this.name = 'LspLimitError';
+  }
 }
 
 interface ManagedServer {
@@ -349,7 +359,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
       }
       if (attempt === 0) await delay(CAP_RETRY_MS);
     }
-    throw new Error('lsp server limit reached');
+    throw new LspLimitError();
   }
 
   function handleCrash(server: ManagedServer, reason: string): void {
@@ -392,6 +402,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     if (!store.set(uri, version ?? null, diagnostics)) return;
     // Deleting the current entry during iteration is safe for a Set.
     for (const waiter of server.waiters) {
+      if (waiter.uri !== uri) continue;
       // A publish from before the edit cannot satisfy a waiter that asked for the
       // version the edit just produced.
       if (waiter.minVersion !== null && typeof version === 'number' && version < waiter.minVersion) {
@@ -505,12 +516,13 @@ export function createLspManager(options: LspManagerOptions): LspManager {
 
   async function waitForPublish(
     server: ManagedServer,
+    uri: string,
     minVersion: number,
     signal: AbortSignal | undefined,
   ): Promise<void> {
     if (isAborted(signal)) throw abortError();
     const { promise, resolve: settle, reject } = Promise.withResolvers<void>();
-    const waiter: Waiter = { minVersion, settle };
+    const waiter: Waiter = { uri, minVersion, settle };
     server.waiters.add(waiter);
     const timer = setTimeout(() => {
       if (server.waiters.delete(waiter)) settle();
@@ -542,7 +554,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     server.versions.set(uri, version);
     // Register the waiter before writing: a fast server can publish inside the same
     // tick as the notification.
-    const publish = waitForPublish(server, version, input.signal);
+    const publish = waitForPublish(server, uri, version, input.signal);
     if (server.opened.has(uri)) {
       client.notify('textDocument/didChange', {
         textDocument: { uri, version },
@@ -641,6 +653,13 @@ export function createLspManager(options: LspManagerOptions): LspManager {
         // An abandoned cold start has already been killed; do not keep a dead entry.
         if (server.client === null && server.starting === null) servers.delete(server.key);
         throw error;
+      }
+      if (error instanceof LspLimitError) {
+        // The cap rejected this request; it is not a start failure, so the server is
+        // not disabled and its entry does not linger as failed.
+        servers.delete(server.key);
+        const fallback = await resolveFallback(root, language);
+        return fallback === null ? null : commandDiagnostics(fallback, root, input);
       }
       const reason = error instanceof Error ? error.message : String(error);
       if (server.client === null && server.starting === null && !server.failed) {

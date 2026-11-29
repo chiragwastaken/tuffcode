@@ -544,6 +544,117 @@ describe('createLspManager', () => {
     }
   });
 
+  it('settles a waiter only with a publish for its own document', async () => {
+    const root = await tempWorktree();
+    const fileA = join(await realpath(root), 'a.ts');
+    const fileB = join(await realpath(root), 'b.ts');
+    const script: Script = (message, state) => {
+      const id = message['id'];
+      const params = message['params'] as TextDocumentParams | undefined;
+      const uri = params?.textDocument?.uri ?? '';
+      const version = params?.textDocument?.version ?? 1;
+      switch (message['method']) {
+        case 'initialize':
+          if (typeof id === 'number') {
+            state.stdout.emit('data', frameOf({ jsonrpc: '2.0', id, result: { capabilities: {} } }));
+          }
+          return;
+        case 'textDocument/didOpen':
+        case 'textDocument/didChange':
+          if (uri.endsWith('/a.ts')) {
+            publish(state, uri, version, ['a']);
+            return;
+          }
+          // A publish for the other document arrives first, then b's own.
+          publish(state, uri.replace('/b.ts', '/a.ts'), version, ['a-late']);
+          setTimeout(() => publish(state, uri, version, ['b']), 5);
+          return;
+        case 'shutdown':
+          if (typeof id === 'number') {
+            state.stdout.emit('data', frameOf({ jsonrpc: '2.0', id, result: null }));
+          }
+          return;
+        default:
+          return;
+      }
+    };
+    const { spawn } = createSpawn(script);
+    const manager = createLspManager({
+      resolveCommand: lspOnly,
+      spawn,
+      exitGraceMs: 0,
+      waitMs: 100,
+    });
+
+    const first = await manager.diagnosticsFor({ worktree: root, filePath: fileA, text: 'a' });
+    const second = await manager.diagnosticsFor({ worktree: root, filePath: fileB, text: 'b' });
+
+    expect(first[0]?.message).toBe('a');
+    expect(second[0]?.message).toBe('b');
+    await manager.dispose();
+  });
+
+  it('does not disable a worktree when the server cap rejects the request', async () => {
+    const rootA = await tempWorktree();
+    const rootB = await tempWorktree();
+    const script: Script = (message, state) => {
+      const id = message['id'];
+      const params = message['params'] as TextDocumentParams | undefined;
+      const uri = params?.textDocument?.uri ?? '';
+      const version = params?.textDocument?.version ?? 1;
+      switch (message['method']) {
+        case 'initialize':
+          if (typeof id === 'number') {
+            state.stdout.emit('data', frameOf({ jsonrpc: '2.0', id, result: { capabilities: {} } }));
+          }
+          return;
+        case 'textDocument/didOpen':
+        case 'textDocument/didChange':
+          // a.ts holds the server busy by never publishing; b.ts answers.
+          if (uri.endsWith('/b.ts')) publish(state, uri, version, ['b']);
+          return;
+        case 'shutdown':
+          if (typeof id === 'number') {
+            state.stdout.emit('data', frameOf({ jsonrpc: '2.0', id, result: null }));
+          }
+          return;
+        default:
+          return;
+      }
+    };
+    const { spawn, spawned } = createSpawn(script);
+    const manager = createLspManager({
+      resolveCommand: lspOnly,
+      spawn,
+      exitGraceMs: 0,
+      maxServers: 1,
+      waitMs: 300,
+    });
+
+    const pendingA = manager.diagnosticsFor({
+      worktree: rootA,
+      filePath: join(rootA, 'a.ts'),
+      text: 'a',
+    });
+    await vi.waitFor(() => {
+      expect(spawned).toHaveLength(1);
+    });
+
+    expect(
+      await manager.diagnosticsFor({ worktree: rootB, filePath: join(rootB, 'b.ts'), text: 'b' }),
+    ).toBeNull();
+    await pendingA;
+
+    const retry = await manager.diagnosticsFor({
+      worktree: rootB,
+      filePath: join(rootB, 'b.ts'),
+      text: 'b',
+    });
+    expect(retry?.[0]?.message).toBe('b');
+    expect(spawned).toHaveLength(2);
+    await manager.dispose();
+  });
+
   it('disposes every server and stops answering after dispose', async () => {
     const root = await tempWorktree();
     const filePath = join(root, 'a.ts');
