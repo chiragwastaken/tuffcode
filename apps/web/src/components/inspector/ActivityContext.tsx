@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { compactThread, type CompactRpc } from '../thread/compact';
 import {
   CONTEXT_BAR_TONE_CLASS,
   contextBarTone,
@@ -17,6 +18,33 @@ import { ContextPanel } from './ContextPanel';
 
 /** One hue per prompt segment, cycling through the status palette. */
 const SEGMENT_TONES = ['bg-info', 'bg-warning', 'bg-success', 'bg-primary', 'bg-error', 'bg-muted-foreground'] as const;
+
+/** State the panel lends the compact click; exported so a node test can drive it. */
+export interface CompactSessionHooks {
+  start(): void;
+  finish(): void;
+  notify(text: string): void;
+  fail(message: string): void;
+}
+
+/**
+ * The "Compact session" click. It runs the command and reports the server's own
+ * result instead of claiming success before the server has decided.
+ */
+export async function compactSession(
+  rpc: CompactRpc,
+  threadId: string,
+  hooks: CompactSessionHooks,
+): Promise<void> {
+  hooks.start();
+  try {
+    await compactThread(rpc, threadId, hooks);
+  } catch (error) {
+    hooks.fail(error instanceof Error ? error.message : 'Could not compact the conversation.');
+  } finally {
+    hooks.finish();
+  }
+}
 
 function useContextUsage(threadId: string): ContextUsage | null {
   const rpc = useRpc();
@@ -75,16 +103,13 @@ export function ActivityContext({ threadId, showPrompt }: { threadId: string; sh
   const segments = usage?.segments.filter((segment) => segment.tokens > 0) ?? [];
   const free = usage === null ? 0 : Math.max(0, usage.maxTokens - usage.usedTokens);
 
-  async function compact(): Promise<void> {
-    setCompacting(true);
-    try {
-      await rpc.request('threads.send', { id: threadId, text: '/compact' });
-      toast('Compacting the conversation.');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not compact the conversation.');
-    } finally {
-      setCompacting(false);
-    }
+  async function handleCompact(): Promise<void> {
+    await compactSession(rpc, threadId, {
+      start: () => setCompacting(true),
+      finish: () => setCompacting(false),
+      notify: (text) => toast(text),
+      fail: (message) => toast.error(message),
+    });
   }
 
   const rows: { icon: typeof HardDrive; label: string; value: string; title?: string }[] = [
@@ -169,7 +194,7 @@ export function ActivityContext({ threadId, showPrompt }: { threadId: string; sh
               <ChevronRight className={cn('size-3 transition-transform', promptOpen ? 'rotate-90' : '')} strokeWidth={1.75} />
               Prompt sections
             </button>
-            <Button size="sm" variant="outline" disabled={compacting || thread.status === 'running'} onClick={() => void compact()}>
+            <Button size="sm" variant="outline" disabled={compacting || thread.status === 'running'} onClick={() => void handleCompact()}>
               Compact session
             </Button>
           </div>
