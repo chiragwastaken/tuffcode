@@ -1,10 +1,11 @@
 import { execFileSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isStale } from './build-staleness.mjs';
 
 /**
  * Playwright webServer for the mobile projects. It serves the built web app from a
@@ -20,6 +21,34 @@ const bindHost = process.env.TUFFCODE_MOBILE_BIND ?? '127.0.0.1';
 const publicUrl = process.env.TUFFCODE_MOBILE_PUBLIC_URL ?? `http://127.0.0.1:${port}`;
 const allowInsecureLan = process.env.TUFFCODE_MOBILE_INSECURE === '1';
 const statePath = join(tmpdir(), 'tuffcode-mobile-e2e.json');
+/**
+ * A second state file keyed by the checkout root. Two worktrees running this suite at
+ * once share the temp directory, so the shared file above can be replaced mid-run; the
+ * spec reads this one, and only this checkout's server writes it.
+ */
+const stateKey = createHash('sha256').update(root).digest('hex').slice(0, 12);
+const runStatePath = join(tmpdir(), 'tuffcode-mobile-e2e-' + stateKey + '.json');
+rmSync(runStatePath, { force: true });
+
+/**
+ * Test-only pairing clock and TTL. The server's pairing store reads Date.now when it
+ * is created, so the mutable offset below is what the expiry control moves. The store
+ * has a fixed five minute lifetime and startServer exposes no TTL seam, so the control
+ * advances past that lifetime plus TUFFCODE_MOBILE_PAIR_TTL_MS, the short test TTL.
+ */
+const pairTtlMs = Number(process.env.TUFFCODE_MOBILE_PAIR_TTL_MS ?? '1000');
+if (!Number.isFinite(pairTtlMs) || pairTtlMs < 0) {
+  throw new Error('TUFFCODE_MOBILE_PAIR_TTL_MS must be a non-negative number of milliseconds.');
+}
+const realNow = Date.now;
+let clockOffsetMs = 0;
+Date.now = () => realNow() + clockOffsetMs;
+/**
+ * Mirrors PAIRING_CODE_TTL_MS in packages/contracts/src/remote.ts. The built server
+ * bundle does not export it through the dynamic import this harness uses, and the
+ * store has no TTL seam, so the value is restated here for the expiry control.
+ */
+const PAIRING_CODE_TTL_MS = 5 * 60 * 1000;
 
 const MOCK_MODEL = 'mock-model';
 const FAST_TEXT = 'Hello from the mock provider.';
@@ -33,10 +62,52 @@ const ALLOWED_TEXT = 'The command ran successfully.';
 const CODE_WORD = 'show-code';
 const CODE_TEXT = 'Here is the constant:\n\n```ts\nconst answer = 42;\n```\n';
 
-if (!existsSync(serverEntry)) {
+/**
+ * True when the built renderer predates any source it was built from. A reused worktree
+ * can leave a dist from an older checkout, and serving it makes a passing tail describe
+ * code that was not built.
+ */
+function webBuildStale() {
+  const index = join(webRoot, 'index.html');
+  if (!existsSync(index)) return true;
+  const built = statSync(index).mtimeMs;
+  const sources = [
+    join(root, 'apps', 'web', 'src'),
+    join(root, 'apps', 'web', 'index.html'),
+    join(root, 'apps', 'web', 'package.json'),
+    join(root, 'apps', 'web', 'vite.config.ts'),
+    join(root, 'apps', 'web', 'tsconfig.json'),
+  ];
+  for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    sources.push(join(root, 'packages', entry.name, 'src'));
+    sources.push(join(root, 'packages', entry.name, 'package.json'));
+  }
+  return isStale(built, sources);
+}
+
+/** True when the built server bundle predates any source it was built from. */
+function serverBuildStale() {
+  const bundle = join(root, 'packages', 'server', 'dist', 'server.js');
+  if (!existsSync(bundle)) return true;
+  const built = statSync(bundle).mtimeMs;
+  const sources = [
+    join(root, 'packages', 'server', 'src'),
+    join(root, 'packages', 'server', 'package.json'),
+    join(root, 'scripts', 'build-server.mjs'),
+  ];
+  for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    sources.push(join(root, 'packages', entry.name, 'src'));
+    sources.push(join(root, 'packages', entry.name, 'package.json'));
+  }
+  return isStale(built, sources);
+}
+
+if (serverBuildStale()) {
   execFileSync(pnpm, ['build:server'], { cwd: root, stdio: 'inherit' });
 }
-if (!existsSync(join(webRoot, 'index.html'))) {
+if (webBuildStale()) {
   execFileSync(pnpm, ['--filter', '@tuffcode/web', 'build'], { cwd: root, stdio: 'inherit' });
 }
 
@@ -110,6 +181,15 @@ function lastUserContent(messages) {
 }
 
 const mock = createServer((req, res) => {
+  // Test-only clock control. It moves the server clock past the pairing store's
+  // lifetime plus the test TTL, so a live code is rejected as expired on the next claim.
+  if (req.method === 'POST' && req.url === '/__test/expire-pairing') {
+    const advancedBy = PAIRING_CODE_TTL_MS + pairTtlMs;
+    clockOffsetMs += advancedBy;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ advancedBy, pairTtlMs }));
+    return;
+  }
   let body = "";
   req.on("data", (chunk) => (body += chunk));
   req.on("end", () => {
@@ -128,7 +208,10 @@ const mock = createServer((req, res) => {
       return;
     }
     if (prompt.includes(TOOL_WORD)) {
-      streamToolCall(res, 'call_mobile_bash', 'bash', { command: 'echo tuffcode-ok' });
+      // A marker after the word gives each turn its own tool call and input text, so a
+      // test can find its approval card without relying on timeline order.
+      const marker = /run-bash\s+(\S+)/.exec(prompt)?.[1] ?? 'ok';
+      streamToolCall(res, 'call_mobile_bash_' + marker, 'bash', { command: 'echo tuffcode-' + marker });
       return;
     }
     if (prompt.includes(CODE_WORD)) {
@@ -192,7 +275,7 @@ running.repos.remoteSessions.create({
   createdAt: seededAt.toISOString(),
   expiresAt: new Date(seededAt.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString(),
 });
-writeFileSync(statePath, JSON.stringify({
+const state = JSON.stringify({
   token: running.token,
   port: running.port,
   remotePort: running.remotePort,
@@ -200,7 +283,11 @@ writeFileSync(statePath, JSON.stringify({
   threadId: thread.id,
   baseUrl: publicUrl,
   session: seededToken,
-}), "utf8");
+  // Loopback only: the test-only clock control lives on the mock provider's server.
+  controlUrl: "http://127.0.0.1:" + mockPort,
+});
+writeFileSync(statePath, state, "utf8");
+writeFileSync(runStatePath, state, "utf8");
 console.log("MOBILE_READY " + port);
 let closing = false;
 const shutdown = async () => {

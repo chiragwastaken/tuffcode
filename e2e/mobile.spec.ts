@@ -1,7 +1,8 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
 /**
@@ -9,8 +10,19 @@ import { expect, test, type Page } from '@playwright/test';
  * scripts/mobile-test-server.mjs, which seeds a project, a mock provider and a thread
  * and writes the bearer token to a state file. Nothing here registers the service
  * worker by hand: the app has to do it, which is the point of the test.
+ *
+ * The state file is keyed by the checkout root, so a concurrent suite in another
+ * worktree cannot replace it mid-run. The shared tuffcode-mobile-e2e.json path stays
+ * for external tooling.
  */
-const STATE_PATH = join(tmpdir(), 'tuffcode-mobile-e2e.json');
+function statePath(): string {
+  // The project baseURL is not usable here: Playwright evaluates the config once per
+  // worker, and its freePort() fallback picks a new port each time. rootDir comes from
+  // the config file itself, so every worker agrees with the server's checkout root.
+  const root = dirname(test.info().config.rootDir);
+  const key = createHash('sha256').update(root).digest('hex').slice(0, 12);
+  return join(tmpdir(), 'tuffcode-mobile-e2e-' + key + '.json');
+}
 
 /** The desktop socket uses `ws`, whose client accepts the bearer subprotocol. */
 interface WsClient {
@@ -45,6 +57,8 @@ interface MobileState {
   baseUrl: string;
   /** A pre-seeded session cookie, so turn tests do not spend a pairing claim. */
   session: string;
+  /** Loopback base for the harness's test-only clock control. */
+  controlUrl: string;
 }
 
 /** JSON from the server is unknown; the guard names the boundary once. */
@@ -54,7 +68,7 @@ function asRecord(value: unknown, what: string): Record<string, unknown> {
 }
 
 function state(): MobileState {
-  const value = asRecord(JSON.parse(readFileSync(STATE_PATH, 'utf8')), 'state file');
+  const value = asRecord(JSON.parse(readFileSync(statePath(), 'utf8')), 'state file');
   const text = (key: string): string => {
     const field = value[key];
     if (typeof field !== 'string') throw new Error('state file has no ' + key + ' string');
@@ -73,6 +87,7 @@ function state(): MobileState {
     threadId: text('threadId'),
     baseUrl: text('baseUrl'),
     session: text('session'),
+    controlUrl: text('controlUrl'),
   };
 }
 
@@ -102,6 +117,17 @@ async function createCode(): Promise<string> {
   const code = body.code;
   if (typeof code !== 'string') throw new Error('pair/create returned a non string code');
   return code;
+}
+
+/**
+ * Moves the harness server clock past the pairing store's five minute lifetime plus
+ * TUFFCODE_MOBILE_PAIR_TTL_MS (1000 ms by default), so the next claim of a live code
+ * is rejected as expired. Test-only: the control lives on the mock provider's loopback
+ * port, never on the served origin.
+ */
+async function expirePairingCode(): Promise<void> {
+  const response = await fetch(state().controlUrl + '/__test/expire-pairing', { method: 'POST' });
+  expect(response.status, 'the harness must accept the pairing clock control').toBe(200);
 }
 
 async function claimViaApi(code: string): Promise<{ status: number; cookie: string }> {
@@ -238,16 +264,35 @@ test('shows why a turn failed', async ({ page }) => {
   await expect(page.getByTestId('composer-send')).toBeVisible({ timeout: 20_000 });
 });
 
+test('keeps the turn alive when the phone allows a tool', async ({ page }) => {
+  await openPaired(page);
+  await openThread(page);
+  const input = page.getByTestId('composer-input');
+  await expect(input).toBeEnabled({ timeout: 20_000 });
+  await input.fill('run-bash allow');
+  await page.getByTestId('composer-send').click();
+  // Each turn asks for its own command, so the card is found by its input text rather
+  // than by timeline order (a reloaded thread shows earlier cards with buttons again).
+  const card = page.getByTestId('approval-card').filter({ hasText: 'echo tuffcode-allow' });
+  await expect(card).toHaveCount(1, { timeout: 30_000 });
+  await card.getByTestId('approval-allow').click();
+  await expect(card).toContainText('Allowed');
+  await expect(
+    page.getByTestId('assistant-message').filter({ hasText: 'The command ran successfully.' }).last(),
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId('composer-send')).toBeVisible({ timeout: 20_000 });
+});
+
 test('keeps the turn alive when the phone denies a tool', async ({ page }) => {
   await openPaired(page);
   await openThread(page);
   const input = page.getByTestId('composer-input');
   await expect(input).toBeEnabled({ timeout: 20_000 });
-  await input.fill('run-bash now');
+  await input.fill('run-bash deny');
   await page.getByTestId('composer-send').click();
-  const card = page.getByTestId('approval-card');
-  await expect(card).toBeVisible({ timeout: 30_000 });
-  await page.getByTestId('approval-deny').click();
+  const card = page.getByTestId('approval-card').filter({ hasText: 'echo tuffcode-deny' });
+  await expect(card).toHaveCount(1, { timeout: 30_000 });
+  await card.getByTestId('approval-deny').click();
   await expect(card).toContainText('Denied');
   // The denial becomes a tool result and the turn keeps going, so the next assistant
   // message arrives and the composer is usable again.
@@ -315,6 +360,30 @@ test('reconnects after the network drops', async ({ page, context, browserName }
     .toBe('open');
 });
 
+test('caps WebSocket reconnect attempts during a twenty second outage', async ({
+  page,
+  context,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'WebKit does not cut an open socket offline');
+  await openPaired(page);
+  // The socket that carries the open connection was created before this listener, so
+  // the count is only what the reconnect loop makes during the outage.
+  let created = 0;
+  page.on('websocket', () => {
+    created += 1;
+  });
+  await context.setOffline(true);
+  const outage = Promise.withResolvers<void>();
+  setTimeout(outage.resolve, 20_000);
+  await outage.promise;
+  await context.setOffline(false);
+  // Backoff is 500 ms, 1 s, 2 s, 4 s, 8 s, then 10 s. Even if the open socket dies at
+  // once, twenty seconds allows five attempts and never a tight loop.
+  expect(created, 'reconnect attempts must stay bounded while the network is gone').toBeLessThanOrEqual(5);
+  await expect.poll(async () => statusOf(page), { timeout: 45_000 }).toBe('open');
+});
+
 test('shows signed out after a revoked session and stays there on reload', async ({ page }) => {
   // Pair a device for this test alone. The seeded session is shared by every
   // openPaired test, so revoking it here would break the rest of the run.
@@ -324,21 +393,31 @@ test('shows signed out after a revoked session and stays there on reload', async
   });
   const body = asRecord(await listed.json(), 'session list');
   const sessions = Array.isArray(body['sessions']) ? body['sessions'] : [];
-  const newest = sessions
+  // Revoke every connected session this test paired, never the shared seed. There can
+  // be more than one non-seeded row in a full run, so the page's own cookie must be in
+  // the set rather than guessed from list order.
+  const targets = sessions
     .map((session) => asRecord(session, 'session'))
-    .find((session) => session['deviceName'] !== 'Seeded phone');
-  if (newest === undefined) throw new Error('the paired session was not listed');
-  const id = newest['id'];
-  if (typeof id !== 'string') throw new Error('the paired session has no id');
-  const revoked = await fetch(desktop('/remote/sessions/revoke'), {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${state().token}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({ id }),
-  });
-  expect(await revoked.json()).toEqual({ revoked: 1 });
+    .filter(
+      (session) => session['deviceName'] !== 'Seeded phone' && session['connected'] === true,
+    );
+  if (targets.length === 0) throw new Error('the paired session was not listed');
+  let revokedCount = 0;
+  for (const target of targets) {
+    const id = target['id'];
+    if (typeof id !== 'string') continue;
+    const response = await fetch(desktop('/remote/sessions/revoke'), {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${state().token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ id }),
+    });
+    const result = asRecord(await response.json(), 'revoke result');
+    revokedCount += typeof result['revoked'] === 'number' ? result['revoked'] : 0;
+  }
+  expect(revokedCount).toBeGreaterThanOrEqual(1);
 
   // The socket drops, the client probes /bootstrap, and a 401 replaces the app.
   await expect(page.getByTestId('signed-out')).toBeVisible({ timeout: 20_000 });
@@ -400,6 +479,17 @@ test('refuses a reused pairing code', async () => {
   const code = await createCode();
   expect((await claimViaApi(code)).status).toBe(201);
   expect((await claimViaApi(code)).status).toBe(401);
+});
+
+test('rejects a pairing code after the test TTL expires', async ({ page }) => {
+  const code = await createCode();
+  // The harness gives a code a test-only TTL. The control moves the server clock past
+  // the pairing store's five minute lifetime plus TUFFCODE_MOBILE_PAIR_TTL_MS, so this
+  // code is already expired by the time the phone claims it.
+  await expirePairingCode();
+  await page.goto(served('/pair?code=' + code), { waitUntil: 'domcontentloaded' });
+  await expect(page.getByText('Pairing failed', { exact: true })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText('HTTP 401')).toBeVisible();
 });
 
 test('disabling remote access cuts every paired device', async ({ browser }) => {
