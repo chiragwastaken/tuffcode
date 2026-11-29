@@ -147,6 +147,7 @@ export function Composer({ thread }: ComposerProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [queuedNotice, setQueuedNotice] = useState<{ text: string; since: string } | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const remote = useAppStore((state) => state.bootstrap?.remote === true);
   const [goalInput, setGoalInput] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [encoding, setEncoding] = useState(0);
@@ -410,7 +411,9 @@ export function Composer({ thread }: ComposerProps) {
     if (text.length === 0 && attachments.length === 0) return;
     // Any leading slash token goes through the server; an unknown name comes back
     // as a turn, so ordinary text that happens to start with a slash is not lost.
-    if (text.length > 0 && slashCommandName(text) !== null) {
+    // Slash commands run through commands.run, which a paired device may not call, so
+    // a phone sends the text as an ordinary turn instead of earning a permission error.
+    if (!remote && text.length > 0 && slashCommandName(text) !== null) {
       await runSlash(text);
       return;
     }
