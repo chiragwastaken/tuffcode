@@ -1,14 +1,15 @@
 import { execFile } from 'node:child_process';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { newId, normalizePath, toLongPath } from '@tuffcode/shared';
-import type { IPty, spawn as spawnPty } from 'node-pty';
+import { newId, normalizePath, toLongPath, type Logger } from '@tuffcode/shared';
+import type { IPty, spawn } from 'node-pty';
 import type { Repos } from '../db/repos/index.js';
 import { conflict, notFound, RpcError } from '../errors.js';
+import type { EventBus } from '../events.js';
 import { scrubbedEnv } from '../git/runGit.js';
 import { resolveShell, shellFamily, type ShellExists } from './shell.js';
 
-type PtySpawn = typeof spawnPty;
+type PtySpawn = typeof spawn;
 
 export type PtyLoader = () => PtySpawn;
 
@@ -47,6 +48,10 @@ export interface TerminalServiceOptions {
   loadPty?: PtyLoader;
   /** Receives the one-time degradation warning; the server routes it to `server.warning`. */
   onWarning?: (message: string) => void;
+  /** Test seam: replaces node-pty's `spawn` and skips the lazy backend load. */
+  spawnPty?: typeof spawn;
+  logger: Logger;
+  bus: EventBus;
 }
 
 interface Session extends TerminalSessionInfo {
@@ -135,11 +140,35 @@ function waitForExit(session: Session, timeoutMs = KILL_TIMEOUT_MS): Promise<boo
 }
 
 /**
- * Pids in the session led by `sid`, or null when the system cannot list them.
- * `forkpty` calls `setsid`, so the shell is a session leader and every job it
- * starts shares the session id, including jobs an interactive shell puts in
- * their own process group. Reads `/proc` on Linux; elsewhere asks `ps` for the
- * same id.
+ * Pids in a `ps -A -o pid=,sess=` listing whose session id is `sid`, or null when
+ * the listing does not prove it carries session ids. Darwin's `sess` is a session
+ * pointer printed as bare hex (`%lx`), not an id, and some `ps` formats print 0;
+ * a hex pointer can be all decimal digits, so "some row parses as a number" is not
+ * proof. Only a row whose value is the shell's session id proves the column, and a
+ * pointer never equals a pid. An absent session cannot be told apart from an
+ * unusable column here, so it also answers null and the caller falls back to the
+ * shell's process group. The Linux `/proc` scan can tell those apart and still
+ * returns an empty array for an empty session.
+ */
+export function parseSessionListing(stdout: string, sid: number): number[] | null {
+  const pids: number[] = [];
+  for (const line of stdout.split('\n')) {
+    const [pidText, sessionText] = line.trim().split(/\s+/);
+    if (!/^\d+$/.test(pidText ?? '') || !/^\d+$/.test(sessionText ?? '')) continue;
+    const pid = Number(pidText);
+    // pid 0 would signal this process group, so only real pids are collected.
+    if (pid <= 0 || Number(sessionText) !== sid) continue;
+    pids.push(pid);
+  }
+  return pids.length > 0 ? pids : null;
+}
+
+/**
+ * Pids in the session led by `sid`, or null when the session cannot be listed, or
+ * when a `ps` listing does not prove it carries session ids. `forkpty` calls
+ * `setsid`, so the shell is a session leader and every job it starts shares the
+ * session id, including jobs an interactive shell puts in their own process group.
+ * Reads `/proc` on Linux; elsewhere asks `ps` for the same id.
  */
 async function sessionPids(sid: number): Promise<number[] | null> {
   if (process.platform === 'linux') {
@@ -164,16 +193,7 @@ async function sessionPids(sid: number): Promise<number[] | null> {
   }
   const { promise, resolve } = Promise.withResolvers<number[] | null>();
   execFile('ps', ['-A', '-o', 'pid=,sess='], { timeout: KILL_TIMEOUT_MS }, (error, stdout) => {
-    if (error !== null) {
-      resolve(null);
-      return;
-    }
-    resolve(
-      stdout.split('\n').flatMap((line) => {
-        const [pid, session] = line.trim().split(/\s+/);
-        return Number(session) === sid ? [Number(pid)] : [];
-      }),
-    );
+    resolve(error !== null ? null : parseSessionListing(stdout, sid));
   });
   return promise;
 }
@@ -219,7 +239,7 @@ async function killSessionTree(sid: number): Promise<void> {
  * not enough: a shell can swallow the first hangup or exit without forwarding it,
  * and either way its jobs would outlive the tab.
  */
-async function killSession(session: Session): Promise<void> {
+async function killSession(session: Session): Promise<boolean> {
   session.closing = true;
   const pid = session.pty.pid;
   if (process.platform === 'win32') {
@@ -244,7 +264,36 @@ async function killSession(session: Session): Promise<void> {
       // Already exited.
     }
   }
-  await waitForExit(session);
+  return waitForExit(session);
+}
+
+/**
+ * Records a close that could not confirm the exit. Teardown never throws, so a
+ * surviving child is reported to the log and the diagnostics export instead: the
+ * pid and the pty's session id are what a bug report needs.
+ */
+function reportCloseTimeout(session: Session, logger: Logger, bus: EventBus): void {
+  const pid = session.pty.pid;
+  // forkpty makes the shell a session leader, so its session id is its pid; Windows
+  // has no POSIX session, and a pty without a pid has neither.
+  const sessionId = process.platform === 'win32' || pid <= 0 ? null : pid;
+  logger.warn('terminal close did not observe the exit', {
+    terminalId: session.terminalId,
+    threadId: session.threadId,
+    pid,
+    sessionId,
+  });
+  bus.emit({
+    kind: 'event',
+    type: 'server.warning',
+    payload: {
+      message:
+        sessionId === null
+          ? `terminal ${session.terminalId} did not exit after close (pid ${pid})`
+          : `terminal ${session.terminalId} did not exit after close (pid ${pid}, session ${sessionId})`,
+      code: 'pty.close',
+    },
+  });
 }
 
 /**
@@ -257,6 +306,9 @@ export class TerminalService {
   readonly #shellExists: ShellExists | undefined;
   readonly #loadPty: PtyLoader;
   readonly #onWarning: (message: string) => void;
+  readonly #spawnPty: typeof spawn | undefined;
+  readonly #logger: Logger;
+  readonly #bus: EventBus;
   readonly #sessions = new Map<string, Session>();
   #ptyBackend: PtyBackend | undefined;
 
@@ -266,6 +318,9 @@ export class TerminalService {
     this.#shellExists = options.shellExists;
     this.#loadPty = options.loadPty ?? loadPtyModule;
     this.#onWarning = options.onWarning ?? (() => undefined);
+    this.#spawnPty = options.spawnPty;
+    this.#logger = options.logger;
+    this.#bus = options.bus;
   }
 
   get size(): number {
@@ -314,7 +369,7 @@ export class TerminalService {
   ): { terminalId: string; shellFamily: 'posix' | 'powershell' | 'cmd' } {
     const cwd = terminalCwd(this.#repos, threadId);
     const shell = resolveShell(this.#repos.settings.get().shell, this.#shellExists);
-    const spawnShell = this.#backend();
+    const spawnShell = this.#spawnPty ?? this.#backend();
     const terminalId = newId('term');
     const pty = spawnShell(shell, [], {
       name: 'xterm-256color',
@@ -363,18 +418,30 @@ export class TerminalService {
     this.#session(terminalId).pty.resize(cols, rows);
   }
 
-  /** Forgets the session, then kills the pty and its process tree. */
-  async close(terminalId: string): Promise<void> {
+  /**
+   * Forgets the session, then kills the pty and its process tree. Returns whether
+   * the exit was observed; a close that could not confirm it still completes and is
+   * reported instead of thrown.
+   */
+  async close(terminalId: string): Promise<boolean> {
     const session = this.#session(terminalId);
     this.#sessions.delete(terminalId);
-    await killSession(session);
+    const exited = await killSession(session);
+    if (!exited) reportCloseTimeout(session, this.#logger, this.#bus);
+    return exited;
   }
 
   /** Kills every session; the server calls this on shutdown. */
   async disposeAll(): Promise<void> {
     const sessions = [...this.#sessions.values()];
     this.#sessions.clear();
-    await Promise.all(sessions.map((session) => killSession(session)));
+    await Promise.all(
+      sessions.map(async (session) => {
+        if (!(await killSession(session))) {
+          reportCloseTimeout(session, this.#logger, this.#bus);
+        }
+      }),
+    );
   }
 
   #session(terminalId: string): Session {
