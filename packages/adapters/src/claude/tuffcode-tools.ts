@@ -56,6 +56,7 @@ const PROFILE_TOOL_NAMES = new Set<string>([
   'todo',
   'skill',
   'web_fetch',
+  'browser',
 ]);
 
 /** The built-in Claude tools whose harness counterpart the profile governs. */
@@ -98,6 +99,7 @@ export function classifyTuffcodeTool(
     name === 'todo' ||
     name === 'skill' ||
     name === 'web_fetch' ||
+    name === 'browser' ||
     name === 'memory' ||
     name === 'config' ||
     name === 'mcp'
@@ -320,6 +322,22 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
       run: async (args) => {
         try {
           return text(await runner('web_fetch', defined(args), scope));
+        } catch (error) {
+          return failure(error);
+        }
+      },
+    });
+  }
+
+  if (options.browser && runner !== undefined && wanted('browser')) {
+    specs.push({
+      name: 'browser',
+      description:
+        'Read the built-in browser page: snapshot returns a bounded outline with element refs, console returns recent messages, requests returns recent network requests, url returns the address and title. Read-only.',
+      schema: { action: z.enum(['snapshot', 'console', 'requests', 'url']) },
+      run: async (args) => {
+        try {
+          return text(await runner('browser', defined(args), scope));
         } catch (error) {
           return failure(error);
         }
