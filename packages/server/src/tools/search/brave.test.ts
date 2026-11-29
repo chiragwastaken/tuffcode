@@ -1,3 +1,4 @@
+import { createServer } from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
 import {
   BRAVE_SEARCH_ENDPOINT,
@@ -81,6 +82,46 @@ describe('Brave search provider', () => {
       10,
     );
     await expect(provider.search('q', { limit: 1 }, KEY)).rejects.toThrow(/timed out after 10 ms/);
+  });
+
+  it('times out while the body is still arriving after the headers', async () => {
+    // A real server is needed: the timeout must cover the body stream, not just the
+    // headers. The server sends the headers and a partial body, then stalls.
+    let bodyTimer: NodeJS.Timeout | undefined;
+    const server = createServer((_request, response) => {
+      response.on('error', () => undefined);
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.write('{"web":');
+      bodyTimer = setTimeout(() => {
+        try {
+          response.end('{"results":[]}}');
+        } catch {
+          // The client already aborted.
+        }
+      }, 200);
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+      const address = server.address();
+      if (address === null || typeof address === 'string') throw new Error('no server port');
+      const provider = createBraveProvider(
+        (_input, init) => fetch(`http://127.0.0.1:${String(address.port)}/search`, init),
+        20,
+      );
+      await expect(provider.search('q', { limit: 1 }, KEY)).rejects.toThrow(
+        /timed out after 20 ms/,
+      );
+    } finally {
+      clearTimeout(bodyTimer);
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+    }
   });
 
   it('skips malformed rows', () => {

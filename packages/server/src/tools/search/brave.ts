@@ -74,9 +74,9 @@ export function createBraveProvider(
         url.searchParams.set('freshness', FRESHNESS[options.freshness]);
       }
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      timer.unref?.();
+      // The signal covers the headers and the body. Clearing a timer after fetch
+      // resolved would leave a stalled response.json() unbounded.
+      const signal = AbortSignal.timeout(timeoutMs);
       let response: Response;
       try {
         response = await fetchFn(url.toString(), {
@@ -85,20 +85,25 @@ export function createBraveProvider(
             accept: 'application/json',
             'X-Subscription-Token': key,
           },
-          signal: controller.signal,
+          signal,
         });
       } catch (error) {
-        if (controller.signal.aborted) {
+        if (signal.aborted) {
           throw new Error(`Brave search timed out after ${timeoutMs} ms`, { cause: error });
         }
         throw error;
-      } finally {
-        clearTimeout(timer);
       }
 
       if (!response.ok) throw new SearchProviderError('Brave', response.status);
-      const payload: unknown = await response.json();
-      return parseBravePayload(payload, options.limit);
+      try {
+        const payload: unknown = await response.json();
+        return parseBravePayload(payload, options.limit);
+      } catch (error) {
+        if (signal.aborted) {
+          throw new Error(`Brave search timed out after ${timeoutMs} ms`, { cause: error });
+        }
+        throw error;
+      }
     },
   };
 }
