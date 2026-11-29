@@ -19,6 +19,7 @@ import {
   type PointerEvent,
 } from 'react';
 import { useAppStore } from '../store/app-store';
+import type { RpcClient } from '../rpc/client';
 import { useRpc } from '../rpc/rpc-context';
 import { InspectorPanel } from './inspector/InspectorPanel';
 import {
@@ -74,6 +75,19 @@ function overlayGeometry(): OverlayGeometry | null {
   if (typeof navigator === 'undefined') return null;
   const overlay: unknown = Reflect.get(navigator, 'windowControlsOverlay');
   return isOverlayGeometry(overlay) ? overlay : null;
+}
+
+/**
+ * The Reconnect action. It rebuilds the socket and, when a boot whose hydration failed
+ * left the store empty, retries `loadInitial` once: the old handler reloaded the page,
+ * which re-ran the same load. A healthy reconnect keeps its data and is not re-fetched.
+ */
+export async function reconnectFromShell(
+  rpc: Pick<RpcClient, 'reconnect' | 'request'>,
+): Promise<void> {
+  rpc.reconnect();
+  if (useAppStore.getState().projects.length > 0) return;
+  await useAppStore.getState().loadInitial(rpc).catch(() => undefined);
 }
 
 export function AppShell() {
@@ -411,7 +425,7 @@ export function AppShell() {
                     size="sm"
                     className="mt-1 w-full"
                     data-testid="connection-reconnect"
-                    onClick={() => rpc.reconnect()}
+                    onClick={() => void reconnectFromShell(rpc)}
                   >
                     Reconnect
                   </Button>
