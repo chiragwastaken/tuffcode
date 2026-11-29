@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,11 +73,14 @@ describe('definitionsFor', () => {
 describe('localBin', () => {
   it('finds the workspace binary and returns null when it is absent', async () => {
     const root = await tempWorktree();
-    expect(localBin(root, 'tsc')).toBeNull();
+    expect(localBin(root, 'tsc', 'linux')).toBeNull();
     const bin = join(root, 'node_modules', '.bin');
     await mkdir(bin, { recursive: true });
     await writeFile(join(bin, 'tsc'), '');
-    expect(localBin(root, 'tsc')).toBe(join(bin, 'tsc'));
+    const found = localBin(root, 'tsc', 'linux');
+    if (found === null) throw new Error('the workspace binary was not found');
+    // Windows temp paths come back as short names; compare the resolved forms.
+    expect(realpathSync.native(found)).toBe(realpathSync.native(join(bin, 'tsc')));
   });
 
   it('looks for the .cmd shim on Windows', async () => {
@@ -84,7 +88,9 @@ describe('localBin', () => {
     const bin = join(root, 'node_modules', '.bin');
     await mkdir(bin, { recursive: true });
     await writeFile(join(bin, 'tsc.cmd'), '');
-    expect(localBin(root, 'tsc', 'win32')).toBe(join(bin, 'tsc.cmd'));
+    const found = localBin(root, 'tsc', 'win32');
+    if (found === null) throw new Error('the .cmd shim was not found');
+    expect(realpathSync.native(found)).toBe(realpathSync.native(join(bin, 'tsc.cmd')));
     expect(localBin(root, 'tsc', 'linux')).toBeNull();
   });
 });
