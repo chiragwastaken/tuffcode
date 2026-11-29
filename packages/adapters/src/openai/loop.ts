@@ -2,6 +2,7 @@ import type {
   AdapterDeps,
   AdapterEvent,
   ApprovalChoice,
+  ToolResultImage,
   TurnContext,
   TurnToolOptions,
 } from '@tuffcode/contracts';
@@ -9,6 +10,7 @@ import { TOOL_NAMES, SUBAGENT_TOOL_NAME, type ToolName } from '@tuffcode/prompt'
 import { newId } from '@tuffcode/shared';
 import {
   OpenAIRequestError,
+  type ChatContentPart,
   type ChatMessage,
   type ChatStreamer,
   type OpenAIToolCall,
@@ -36,6 +38,51 @@ import { isExtraToolName } from '../extra-tools.js';
 import { redactToolInput } from '../redact.js';
 
 const LF = String.fromCharCode(10);
+
+/** The note a non-vision model gets instead of an image it cannot see. */
+function skippedImageNotes(images: readonly ToolResultImage[]): string {
+  return images
+    .map(
+      (image, index) =>
+        `[Image skipped: ${image.name ?? `image ${index + 1}`} (${image.mediaType}); this model cannot receive images]`,
+    )
+    .join(LF);
+}
+
+/**
+ * Tool message content. With vision the image rides along as an `image_url` part; without
+ * it the model gets a text note, so it is never told it saw something it did not.
+ */
+function toolMessageContent(
+  result: ToolExecResult,
+  vision: boolean,
+): string | ChatContentPart[] {
+  const images = result.images ?? [];
+  if (images.length === 0) return result.output;
+  if (!vision) return `${result.output}${LF}${LF}${skippedImageNotes(images)}`;
+  const parts: ChatContentPart[] = [{ type: 'text', text: result.output }];
+  for (const image of images) {
+    parts.push({
+      type: 'image_url',
+      image_url: { url: `data:${image.mediaType};base64,${image.data}` },
+    });
+  }
+  return parts;
+}
+
+/**
+ * Images are turn-only: once the turn settles, an image-bearing tool message keeps only
+ * its text, so a later request never resends a screenshot, even on a non-vision turn.
+ */
+function stripToolImages(messages: ChatMessage[]): void {
+  for (const message of messages) {
+    if (message.role !== 'tool' || !Array.isArray(message.content)) continue;
+    message.content = message.content
+      .filter((part) => part.type === 'text')
+      .map((part) => part.text ?? '')
+      .join(LF);
+  }
+}
 
 export interface RunTurnOptions {
   ctx: TurnContext;
@@ -483,7 +530,11 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
         // The model reads results in the order it asked, not the order they finished.
         for (const [index, call] of assistantCalls.entries()) {
           const result = results.get(index) ?? { output: '[interrupted]', isError: true };
-          messages.push({ role: 'tool', tool_call_id: call.id, content: result.output });
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: toolMessageContent(result, ctx.vision),
+          });
         }
       } else {
         for (const [index, call] of assistantCalls.entries()) {
@@ -533,7 +584,11 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
             output: result.output,
             isError: result.isError,
           };
-          messages.push({ role: 'tool', tool_call_id: toolCallId, content: result.output });
+          messages.push({
+            role: 'tool',
+            tool_call_id: toolCallId,
+            content: toolMessageContent(result, ctx.vision),
+          });
         }
       }
 
@@ -553,6 +608,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
     }
   }
 
+  stripToolImages(messages);
   yield { type: 'turn.finished', turnId, reason };
 }
 

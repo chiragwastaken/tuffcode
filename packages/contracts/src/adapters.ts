@@ -59,6 +59,20 @@ export interface TurnAttachment {
   kind: 'file' | 'image';
 }
 
+/**
+ * An image a harness tool produced, carried to the model in the same turn only. It is
+ * never written to SQLite or to a log: a screenshot of a signed-in page is as sensitive
+ * as a secret.
+ */
+export interface ToolResultImage {
+  /** Base64 bytes without a `data:` prefix. */
+  data: string;
+  /** Media type of `data`, for example `image/png`. */
+  mediaType: string;
+  /** Optional label for the text note a non-vision model receives instead. */
+  name?: string;
+}
+
 /** Server tools a turn may offer, decided per turn from capabilities and the thread kind. */
 export interface TurnToolOptions {
   subagent: boolean;
