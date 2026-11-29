@@ -498,6 +498,8 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
       needsAuth.add(flow.serverId);
       closeFlow(flow);
       page(response, 502, failurePage(message));
+      // Settings refetches on `mcp.updated`; without this the row keeps its old hint.
+      deps.onUpdate?.(flow.serverId);
     }
   }
 
@@ -540,6 +542,7 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
   async function refreshBundle(server: McpServer, bundle: OAuthTokenBundle): Promise<boolean> {
     if (bundle.refreshToken === undefined) {
       needsAuth.add(server.id);
+      deps.onUpdate?.(server.id);
       return false;
     }
     const body = new URLSearchParams({
@@ -559,6 +562,7 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
         await response.body?.cancel().catch(() => undefined);
         failures.set(server.id, `the token endpoint answered with status ${response.status}`);
         needsAuth.add(server.id);
+        deps.onUpdate?.(server.id);
         return false;
       }
       const parsed = await readJson(response, 'the token endpoint');
@@ -582,6 +586,7 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
       // take; report the store's own sentence instead of a silent needsAuth flag.
       failures.set(server.id, error instanceof Error ? error.message : String(error));
       needsAuth.add(server.id);
+      deps.onUpdate?.(server.id);
       return false;
     }
   }
@@ -735,9 +740,11 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
 
     disconnect: async (server) => {
       cancelPending(server.id);
+      // Clear the maps only after the store accepts. A rejected clear leaves the
+      // previous bundle and the failure state that `status` reports in place.
+      await writeBundle(server.id, null);
       needsAuth.delete(server.id);
       failures.delete(server.id);
-      await writeBundle(server.id, null);
       deps.onUpdate?.(server.id);
     },
 
