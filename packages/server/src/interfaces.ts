@@ -11,7 +11,17 @@ export interface InterfaceAddress {
 export type InterfaceMap = Readonly<Record<string, readonly InterfaceAddress[] | undefined>>;
 
 const TAILSCALE_NAME = 'tailscale';
-const VIRTUAL_PREFIXES = ['docker', 'veth', 'virbr', 'br-', 'tun'] as const;
+const VIRTUAL_PREFIXES = [
+  'docker',
+  'podman',
+  'veth',
+  'virbr',
+  'br-',
+  'cni',
+  'flannel',
+  'kube',
+  'tun',
+] as const;
 const LOOPBACK_NAMES: Readonly<Record<string, true>> = { lo: true, lo0: true };
 
 function ipv4Octets(address: string): number[] | undefined {
