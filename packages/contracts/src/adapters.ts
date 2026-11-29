@@ -107,6 +107,8 @@ export interface TurnToolOptions {
   webSearch: boolean;
   /** The configured provider id, shown on the approval card for a search. */
   webSearchProvider?: string;
+  /** Read-only page snapshot, console, requests and url; the browser capability gates it. */
+  browser: boolean;
   /** mcp tool and Claude's MCP servers; false when the connectors capability is off. */
   mcp: boolean;
 }
@@ -233,7 +235,8 @@ export type ExtraToolName =
   | 'skill'
   | 'web_fetch'
   | 'diagnostics'
-  | 'web_search';
+  | 'web_search'
+  | 'browser';
 
 /**
  * What a server-owned tool returns. A failure is a result the model reads, not a

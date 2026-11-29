@@ -11,6 +11,7 @@ import {
   CUSTOM_INSTRUCTIONS_HEADING,
   EXTRA_TOOL_NAMES,
   EXTRA_TOOL_SCHEMAS,
+  BROWSER_TOOL,
   MCP_TOOL,
   MEMORY_TOOL,
   PLAN_MODE_PROMPT,
@@ -228,8 +229,8 @@ describe('tool schemas', () => {
 });
 
 describe('extra tool schemas', () => {
-  it('declares mcp, memory, config, todo, skill, web_fetch, diagnostics and web_search in order', () => {
-    expect(EXTRA_TOOL_SCHEMAS).toHaveLength(8);
+  it('declares mcp, memory, config, todo, skill, web_fetch, diagnostics, web_search and browser in order', () => {
+    expect(EXTRA_TOOL_SCHEMAS).toHaveLength(9);
     expect(EXTRA_TOOL_SCHEMAS.map((tool) => tool.name)).toEqual([...EXTRA_TOOL_NAMES]);
     expect(EXTRA_TOOL_NAMES).toEqual([
       'mcp',
@@ -240,10 +241,14 @@ describe('extra tool schemas', () => {
       'web_fetch',
       'diagnostics',
       'web_search',
+      'browser',
     ]);
     expect(EXTRA_TOOL_SCHEMAS[0]).toBe(MCP_TOOL);
     expect(EXTRA_TOOL_SCHEMAS[1]).toBe(MEMORY_TOOL);
     expect(EXTRA_TOOL_SCHEMAS[2]).toBe(CONFIG_TOOL);
+    expect(EXTRA_TOOL_SCHEMAS[6]).toBe(DIAGNOSTICS_TOOL);
+    expect(EXTRA_TOOL_SCHEMAS[7]).toBe(WEB_SEARCH_TOOL);
+    expect(EXTRA_TOOL_SCHEMAS[8]).toBe(BROWSER_TOOL);
     for (const name of EXTRA_TOOL_NAMES) {
       expect(TOOL_NAMES as readonly string[]).not.toContain(name);
     }
@@ -253,9 +258,9 @@ describe('extra tool schemas', () => {
     const serialized = JSON.stringify(EXTRA_TOOL_SCHEMAS);
     const tokens = estimateTokens(serialized);
     console.log(`extra tool schemas: ${tokens} tokens (${serialized.length} chars)`);
-    // Eight schemas since the diagnostics and web_search tools joined; the turn sends
-    // only the ones its capabilities enable.
-    expect(tokens).toBeLessThan(2000);
+    // Nine schemas since the diagnostics, web_search and browser tools joined; the turn
+    // sends only the ones its capabilities enable.
+    expect(tokens).toBeLessThan(3000);
   });
 
   it('keeps every extra schema valid', () => {

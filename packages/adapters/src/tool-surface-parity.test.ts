@@ -28,6 +28,7 @@ const ALL_SERVER_TOOLS: TurnToolOptions = {
   skill: true,
   webFetch: true,
   webSearch: true,
+  browser: true,
   mcp: true,
 };
 

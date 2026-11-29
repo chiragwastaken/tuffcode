@@ -43,8 +43,10 @@ import {
   parsePickFileRequest,
   parseTrayReport,
   type BootstrapInfo,
+  type BrowserConsoleEntry,
   type BrowserHost,
   type BrowserPage,
+  type BrowserRequestEntry,
   type NotificationDelivery,
   type NotificationShowOutcome,
   type NotifyTestResult,
@@ -159,6 +161,36 @@ function createBrowserPage(): BrowserPage {
   const contents = window.webContents;
   // Electron's webContents event overloads differ per name; the bridge only needs the signal.
   const events = contents as unknown as { on(name: string, handler: () => void): void };
+  const consoleEntries: BrowserConsoleEntry[] = [];
+  const requestEntries: BrowserRequestEntry[] = [];
+  // Console levels arrive as an index in older Electron and as a details object in newer.
+  (contents as unknown as { on(name: string, handler: (...args: unknown[]) => void): void }).on(
+    'console-message',
+    (...args: unknown[]) => {
+      const levels = ['verbose', 'info', 'warning', 'error'];
+      let level = 'log';
+      let message = '';
+      if (typeof args[1] === 'number') {
+        level = levels[args[1]] ?? 'log';
+        message = String(args[2] ?? '');
+      } else if (typeof args[0] === 'object' && args[0] !== null) {
+        const details = args[0] as Record<string, unknown>;
+        const raw = details['level'];
+        level = typeof raw === 'number' ? (levels[raw] ?? 'log') : String(raw ?? 'log');
+        message = String(details['message'] ?? '');
+      }
+      consoleEntries.push({ level, text: message.slice(0, 500) });
+      if (consoleEntries.length > 40) consoleEntries.shift();
+    },
+  );
+  contents.session.webRequest.onCompleted({ urls: ['*://*/*'] }, (details) => {
+    requestEntries.push({
+      method: details.method,
+      url: details.url.slice(0, 300),
+      status: details.statusCode,
+    });
+    if (requestEntries.length > 40) requestEntries.shift();
+  });
   return {
     loadURL: (url) => window.loadURL(url),
     getURL: () => contents.getURL(),
@@ -169,6 +201,14 @@ function createBrowserPage(): BrowserPage {
     on: (event, listener) => {
       events.on(event, listener);
     },
+    evaluate: (script) =>
+      (
+        contents as unknown as {
+          executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
+        }
+      ).executeJavaScript(script, true),
+    consoleEntries: () => [...consoleEntries],
+    requestEntries: () => [...requestEntries],
     destroy: () => {
       if (!window.isDestroyed()) window.destroy();
     },

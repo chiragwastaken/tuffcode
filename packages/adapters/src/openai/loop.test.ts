@@ -1052,6 +1052,7 @@ describe('tool profile', () => {
             skill: true,
             webFetch: true,
             webSearch: true,
+            browser: true,
             mcp: true,
           },
           toolProfile: SUBAGENT_TOOL_PROFILES.explorer,

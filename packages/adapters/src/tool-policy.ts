@@ -38,6 +38,7 @@ const NO_SERVER_TOOLS: TurnToolOptions = {
   skill: false,
   webFetch: false,
   webSearch: false,
+  browser: false,
   mcp: false,
   diagnostics: false,
 };
@@ -59,6 +60,7 @@ export function availableToolOptions(deps: AdapterDeps): TurnToolOptions {
     skill: extra,
     webFetch: extra,
     webSearch: extra,
+    browser: extra,
     mcp: extra,
     diagnostics: extra,
   };
@@ -83,6 +85,7 @@ export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToo
     ...(wanted.webSearchProvider === undefined
       ? {}
       : { webSearchProvider: wanted.webSearchProvider }),
+    browser: available.browser && wanted.browser,
     mcp: available.mcp && wanted.mcp,
     diagnostics: available.diagnostics === true && wanted.diagnostics === true,
   };
@@ -108,6 +111,8 @@ export function isServerToolOffered(name: string, options: TurnToolOptions): boo
       return options.diagnostics === true;
     case 'web_search':
       return options.webSearch;
+    case 'browser':
+      return options.browser;
     default:
       return true;
   }

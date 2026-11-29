@@ -202,7 +202,13 @@ describe('turn tool policy', () => {
     const narrowed = {
       ...settings,
       enabledTools: ['read'],
-      capabilities: { ...settings.capabilities, skills: false, connectors: false, todo: false },
+      capabilities: {
+        ...settings.capabilities,
+        skills: false,
+        connectors: false,
+        todo: false,
+        browser: false,
+      },
     };
     const ordinary = turnToolPolicy({ settings: narrowed, council: false });
     expect(ordinary.toolAllowlist).toEqual(['read']);
@@ -210,6 +216,7 @@ describe('turn tool policy', () => {
       skill: false,
       mcp: false,
       todo: false,
+      browser: false,
       subagent: true,
     });
     const council = turnToolPolicy({

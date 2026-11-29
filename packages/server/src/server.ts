@@ -358,6 +358,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       if (service === null) throw new Error('web_search is unavailable');
       return createWebSearchTool(service)(input);
     },
+    browserRead: async (action) => {
+      const result = await browser.call({ method: 'read', action });
+      if (result.method !== 'read') throw new Error('the browser read failed');
+      return result.data;
+    },
     emit: (event) => bus.emit(event),
   });
   // The runner needs adapter deps and the subagent service needs the runner, so the
