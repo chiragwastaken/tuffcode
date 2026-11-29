@@ -33,6 +33,7 @@ import {
   profileAllows,
   resolveToolOptions,
 } from '../tool-policy.js';
+import { executeWithRetry } from '../tool-retry.js';
 import {
   decideCodexAuth,
   type CodexAuthDecision,
@@ -727,7 +728,12 @@ class CodexAdapter implements AdapterSession {
     args: Record<string, unknown>,
     ctx: TurnContext,
   ): Promise<void> {
-    return executeTool(name, args, ctx, this.toolState, this.deps, this.deps.extraTool).then(
+    // The same rule the harness loops use: a result the tool marks retryable is tried
+    // again with backoff, while a refusal or a validation error is answered at once.
+    // The budget is per tool call, so two calls in one turn get ten attempts each.
+    return executeWithRetry(name, () =>
+      executeTool(name, args, ctx, this.toolState, this.deps, this.deps.extraTool),
+    ).then(
       (result) => {
         this.respondDynamicTool(rpcId, result.output, result.isError);
       },

@@ -158,6 +158,25 @@ async function waitFor<T>(probe: () => T | undefined, label = 'condition'): Prom
   throw new Error(`timed out waiting for ${label}`);
 }
 
+/**
+ * Like `waitFor`, but yields to the timer queue. The retry backoff is a real timeout,
+ * and a microtask-only loop would starve it.
+ */
+async function waitForTimer<T>(probe: () => T | undefined, label = 'condition'): Promise<T> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const value = probe();
+    if (value !== undefined) return value;
+    // The package targets ES2023, which has no Promise.withResolvers.
+    let resolve!: () => void;
+    const tick = new Promise<void>((done) => {
+      resolve = done;
+    });
+    setTimeout(resolve, 10);
+    await tick;
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
 async function openSession(
   deps: AdapterDeps = makeDeps(),
 ): Promise<{ fake: FakeChild; session: AdapterSession }> {
@@ -864,6 +883,80 @@ describe('dynamic tools', () => {
       output: expect.stringContaining('todo: 1 pending'),
       isError: false,
     });
+
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('retries a retryable dynamic tool failure twice, then answers the success', async () => {
+    let attempts = 0;
+    const extraTool = vi.fn(async () => {
+      attempts += 1;
+      return attempts <= 2
+        ? { output: 'MCP server exited with code 1', isError: true, retryable: true }
+        : { output: 'todo: 1 pending', isError: false };
+    });
+    const { fake, session } = await openSession(makeToolDeps({ extraTool }));
+    const ctx = makeContext('turn-1', { toolOptions: ALL_TOOL_OPTIONS });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    await answerThreadAndTurn(fake, threadFrame);
+
+    fake.stdout.write(
+      frame({
+        id: 903,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          callId: 'call_12',
+          tool: 'todo',
+          arguments: { op: 'view' },
+        },
+      }),
+    );
+    const response = await waitForTimer(() => fake.writes.find((entry) => entry.id === 903));
+
+    expect(response.result).toEqual({
+      contentItems: [{ type: 'inputText', text: 'todo: 1 pending' }],
+      success: true,
+    });
+    expect(extraTool).toHaveBeenCalledTimes(3);
+    expect(attempts).toBe(3);
+
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('answers a non-retryable tool failure after one attempt', async () => {
+    const extraTool = vi.fn(async () => ({
+      output: 'tool "todo" is refused in read-only mode',
+      isError: true,
+    }));
+    const { fake, session } = await openSession(makeToolDeps({ extraTool }));
+    const ctx = makeContext('turn-1', { toolOptions: ALL_TOOL_OPTIONS });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    await answerThreadAndTurn(fake, threadFrame);
+
+    fake.stdout.write(
+      frame({
+        id: 904,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          callId: 'call_13',
+          tool: 'todo',
+          arguments: { op: 'view' },
+        },
+      }),
+    );
+    const response = await waitFor(() => fake.writes.find((entry) => entry.id === 904));
+
+    expect(response.result).toEqual({
+      errorMessage: 'tool "todo" is refused in read-only mode',
+      success: false,
+    });
+    expect(extraTool).toHaveBeenCalledTimes(1);
 
     await finishTurn(fake, turn);
     await session.dispose();
