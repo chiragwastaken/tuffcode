@@ -1,7 +1,9 @@
 import { WebContentsView, type BrowserWindow } from 'electron';
 import type {
+  BrowserConsoleEntry,
   BrowserPage,
   BrowserPageEvent,
+  BrowserRequestEntry,
   BrowserViewBounds,
   BrowserViewState,
 } from './bridge';
@@ -43,6 +45,36 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
     },
   });
   const contents = view.webContents;
+  const consoleEntries: BrowserConsoleEntry[] = [];
+  const requestEntries: BrowserRequestEntry[] = [];
+  // Console levels arrive as an index in older Electron and as a details object in newer.
+  (contents as unknown as { on(name: string, handler: (...args: unknown[]) => void): void }).on(
+    'console-message',
+    (...args: unknown[]) => {
+      const levels = ['verbose', 'info', 'warning', 'error'];
+      let level = 'log';
+      let message = '';
+      if (typeof args[1] === 'number') {
+        level = levels[args[1]] ?? 'log';
+        message = String(args[2] ?? '');
+      } else if (typeof args[0] === 'object' && args[0] !== null) {
+        const details = args[0] as Record<string, unknown>;
+        const raw = details['level'];
+        level = typeof raw === 'number' ? (levels[raw] ?? 'log') : String(raw ?? 'log');
+        message = String(details['message'] ?? '');
+      }
+      consoleEntries.push({ level, text: message.slice(0, 500) });
+      if (consoleEntries.length > 40) consoleEntries.shift();
+    },
+  );
+  contents.session.webRequest.onCompleted({ urls: ['*://*/*'] }, (details) => {
+    requestEntries.push({
+      method: details.method,
+      url: details.url.slice(0, 300),
+      status: details.statusCode,
+    });
+    if (requestEntries.length > 40) requestEntries.shift();
+  });
   options.window.contentView.addChildView(view);
   view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
   view.setVisible(false);
@@ -97,6 +129,9 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
     canGoBack: () => contents.canGoBack(),
     canGoForward: () => contents.canGoForward(),
     on,
+    evaluate: (script) => contents.executeJavaScript(script, true),
+    consoleEntries: () => [...consoleEntries],
+    requestEntries: () => [...requestEntries],
     destroy: () => {
       if (!disposed) {
         disposed = true;

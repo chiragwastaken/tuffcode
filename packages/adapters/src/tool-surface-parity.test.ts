@@ -31,6 +31,7 @@ const ALL_SERVER_TOOLS: TurnToolOptions = {
   todo: true,
   skill: true,
   webFetch: true,
+  browser: true,
   mcp: true,
 };
 
