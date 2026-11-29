@@ -14,7 +14,7 @@ export interface SecretPort {
 }
 
 export interface SecretBridgeOptions {
-  /** Per-request timeout. Tests lower it; production uses five seconds. */
+  /** Per-request timeout. Tests lower it; production waits longer than main's 15 s. */
   timeoutMs?: number;
 }
 
@@ -29,7 +29,7 @@ export interface Secrets {
   dispose(): void;
 }
 
-const DEFAULT_TIMEOUT_MS = 5_000;
+const DEFAULT_TIMEOUT_MS = 20_000;
 const UNAVAILABLE = 'secret storage unavailable';
 
 /**
