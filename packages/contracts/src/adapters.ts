@@ -67,6 +67,8 @@ export interface TurnToolOptions {
   todo: boolean;
   skill: boolean;
   webFetch: boolean;
+  /** Read-only page snapshot, console, requests and url; the browser capability gates it. */
+  browser: boolean;
   /** mcp tool and Claude's MCP servers; false when the connectors capability is off. */
   mcp: boolean;
 }
@@ -141,7 +143,14 @@ export interface AdapterDeps {
 }
 
 /** Server-owned harness tools: the adapter only shapes the schema and permission. */
-export type ExtraToolName = 'mcp' | 'memory' | 'config' | 'todo' | 'skill' | 'web_fetch';
+export type ExtraToolName =
+  | 'mcp'
+  | 'memory'
+  | 'config'
+  | 'todo'
+  | 'skill'
+  | 'web_fetch'
+  | 'browser';
 
 export type ExtraToolRunner = (
   name: ExtraToolName,

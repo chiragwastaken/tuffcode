@@ -31,6 +31,7 @@ const ALL_SERVER_TOOLS: TurnToolOptions = {
   todo: true,
   skill: true,
   webFetch: true,
+  browser: true,
   mcp: true,
 };
 
@@ -42,6 +43,7 @@ const SERVER_TOOLS: Record<string, true> = {
   config: true,
   mcp: true,
   web_fetch: true,
+  browser: true,
   subagent: true,
 };
 

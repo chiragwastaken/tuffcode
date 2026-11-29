@@ -6,11 +6,14 @@ export {
   EXTRA_TOOL_SCHEMAS,
   MCP_TOOL,
   MEMORY_TOOL,
+  BROWSER_ACTIONS,
+  BROWSER_TOOL,
   SKILL_TOOL,
   TODO_TOOL,
   WEB_FETCH_TOOL,
 } from './tools';
 export type {
+  BrowserAction,
   ExtraToolName,
   ExtraToolSchema,
   ToolName,

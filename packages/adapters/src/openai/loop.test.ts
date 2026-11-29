@@ -775,6 +775,7 @@ describe('tool profile', () => {
             todo: true,
             skill: true,
             webFetch: true,
+            browser: true,
             mcp: true,
           },
           toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
