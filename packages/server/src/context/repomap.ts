@@ -85,28 +85,70 @@ function loadGrammar(extension: string): Grammar | null {
 }
 
 interface SourceLine {
-  /** The line with strings blanked and comments removed, for matching and brace counting. */
+  /** The line with strings and regexes blanked and comments removed, for matching. */
   readonly code: string;
-  /** The line with strings intact and comments removed, for the printed signature. */
+  /** The line with literals intact and comments removed, for the printed signature. */
   readonly raw: string;
 }
 
+/** Words after which a slash starts a regular expression rather than a division. */
+const REGEX_PREFIX_KEYWORDS: Readonly<Record<string, true>> = {
+  return: true,
+  typeof: true,
+  instanceof: true,
+  in: true,
+  of: true,
+  new: true,
+  delete: true,
+  void: true,
+  throw: true,
+  case: true,
+  do: true,
+  else: true,
+  yield: true,
+  await: true,
+};
+
+/** A slash starts a regex only where a value may begin, never after a value. */
+function regexAllowed(code: string, afterValue: boolean): boolean {
+  if (afterValue) return false;
+  const trimmed = code.trimEnd();
+  if (trimmed.length === 0) return true;
+  const last = trimmed[trimmed.length - 1] ?? '';
+  // `<` is deliberately absent: `</div>` in TSX is a closing tag, not a regex.
+  if ('([{,;:=!&|?+-*%^~>'.includes(last)) return true;
+  if (last === ')' || last === ']' || last === '}') return false;
+  const word = /([A-Za-z_$][\w$]*)$/.exec(trimmed)?.[1];
+  return word !== undefined && REGEX_PREFIX_KEYWORDS[word] === true;
+}
+
 /**
- * Splits source into lines with comments removed and string contents blanked. The state
- * machine keeps a `/*` or `//` inside a string from starting a comment; an unterminated
- * block comment or string throws so the file is skipped rather than silently truncated.
+ * Splits source into lines with comments removed, string and regex contents blanked, and
+ * template interpolations parsed as code so a backtick inside an interpolation comment
+ * does not close the template. Unterminated block comments, strings, regexes and
+ * interpolations throw, so the file is counted in `skipped` instead of silently truncated.
  */
 function stripComments(text: string): SourceLine[] {
   const lines: SourceLine[] = [];
   let code = '';
   let raw = '';
   let state: 'code' | 'single' | 'double' | 'template' | 'line' | 'block' = 'code';
+  const interpolations: number[] = [];
+  let afterValue = false;
+
+  const pushLine = (): void => {
+    lines.push({ code, raw });
+    code = '';
+    raw = '';
+    afterValue = false;
+  };
 
   for (let index = 0; index < text.length; index += 1) {
     const character = text[index] ?? '';
     const next = text[index + 1];
 
     if (state === 'code') {
+      const insideInterpolation = interpolations.length > 0;
       if (character === '/' && next === '/') {
         state = 'line';
         index += 1;
@@ -117,29 +159,85 @@ function stripComments(text: string): SourceLine[] {
         index += 1;
         continue;
       }
+      // Regex detection inside a template interpolation is skipped: its code is blanked,
+      // so a division there would look like a regex prefix and swallow the line.
+      if (
+        !insideInterpolation &&
+        character === '/' &&
+        next !== undefined &&
+        next !== '>' &&
+        next !== '\n' &&
+        regexAllowed(code, afterValue)
+      ) {
+        raw += character;
+        let inClass = false;
+        let closed = false;
+        index += 1;
+        while (index < text.length) {
+          const current = text[index] ?? '';
+          if (current === '\n') throw new Error('unterminated regular expression');
+          if (current === '\\') {
+            raw += current;
+            const escaped = text[index + 1];
+            if (escaped !== undefined) {
+              raw += escaped;
+              index += 1;
+            }
+            index += 1;
+            continue;
+          }
+          raw += current;
+          if (current === '[') inClass = true;
+          else if (current === ']') inClass = false;
+          else if (current === '/' && !inClass) {
+            closed = true;
+            break;
+          }
+          index += 1;
+        }
+        if (!closed) throw new Error('unterminated regular expression');
+        while (index + 1 < text.length && /[a-z]/i.test(text[index + 1] ?? '')) {
+          index += 1;
+          raw += text[index];
+        }
+        code += insideInterpolation ? ' ' : ')';
+        afterValue = true;
+        continue;
+      }
       if (character === "'" || character === '"' || character === '`') {
         state = character === "'" ? 'single' : character === '"' ? 'double' : 'template';
         code += ' ';
         raw += character;
         continue;
       }
-      if (character === '\n') {
-        lines.push({ code, raw });
-        code = '';
-        raw = '';
+      if (insideInterpolation && (character === '{' || character === '}')) {
+        const depth = interpolations[interpolations.length - 1] ?? 0;
+        if (character === '}' && depth === 0) {
+          interpolations.pop();
+          state = 'template';
+        } else if (character === '{') {
+          interpolations[interpolations.length - 1] = depth + 1;
+        } else {
+          interpolations[interpolations.length - 1] = depth - 1;
+        }
+        code += ' ';
+        raw += character;
         continue;
       }
-      code += character;
+      if (character === '\n') {
+        pushLine();
+        continue;
+      }
+      code += insideInterpolation ? ' ' : character;
       raw += character;
+      if (!/\s/.test(character)) afterValue = false;
       continue;
     }
 
     if (state === 'line') {
       if (character === '\n') {
         state = 'code';
-        lines.push({ code, raw });
-        code = '';
-        raw = '';
+        pushLine();
       }
       continue;
     }
@@ -150,15 +248,39 @@ function stripComments(text: string): SourceLine[] {
         index += 1;
         continue;
       }
-      if (character === '\n') {
-        lines.push({ code, raw });
-        code = '';
-        raw = '';
-      }
+      if (character === '\n') pushLine();
       continue;
     }
 
-    // Inside a string: keep the text for the signature, blank it for the matcher.
+    if (state === 'template') {
+      raw += character;
+      if (character === '\\') {
+        const escaped = text[index + 1];
+        if (escaped !== undefined) {
+          raw += escaped;
+          index += 1;
+        }
+        continue;
+      }
+      if (character === '`') {
+        state = 'code';
+        code += ' ';
+        afterValue = true;
+        continue;
+      }
+      if (character === '$' && next === '{') {
+        raw += next ?? '';
+        index += 1;
+        interpolations.push(0);
+        state = 'code';
+        code += ' ';
+        continue;
+      }
+      if (character === '\n') pushLine();
+      continue;
+    }
+
+    // Single or double quoted string: a newline here means the literal never closed.
     raw += character;
     if (character === '\\') {
       const escaped = text[index + 1];
@@ -168,25 +290,28 @@ function stripComments(text: string): SourceLine[] {
       }
       continue;
     }
-    if (
-      (state === 'single' && character === "'") ||
-      (state === 'double' && character === '"') ||
-      (state === 'template' && character === '`')
-    ) {
+    if (character === '\n') {
+      // JSX text can contain an apostrophe (`It's`), so a newline ends the guess rather
+      // than failing the file; only a string still open at EOF is counted as skipped.
       state = 'code';
+      pushLine();
       continue;
     }
-    if (character === '\n') {
-      if (state !== 'template') state = 'code';
-      lines.push({ code, raw });
-      code = '';
-      raw = '';
+    if (
+      (state === 'single' && character === "'") ||
+      (state === 'double' && character === '"')
+    ) {
+      state = 'code';
+      afterValue = true;
     }
   }
 
   if (state === 'block') throw new Error('unterminated block comment');
-  if (state !== 'code' && state !== 'line') throw new Error('unterminated string');
-  lines.push({ code, raw });
+  if (state === 'single' || state === 'double' || state === 'template') {
+    throw new Error('unterminated string');
+  }
+  if (interpolations.length > 0) throw new Error('unterminated template interpolation');
+  pushLine();
   return lines;
 }
 
@@ -383,6 +508,14 @@ function renderDefinitions(definitions: readonly RepoMapDefinition[]): string {
   }
   const lines: string[] = [];
   for (const [path, list] of byFile) {
+    // Selection keeps the ranking; presentation keeps source order, so a class sits
+    // above its members instead of a method floating near the top of the file.
+    list.sort(
+      (left, right) =>
+        left.line - right.line ||
+        left.depth - right.depth ||
+        (left.name === right.name ? 0 : left.name < right.name ? -1 : 1),
+    );
     lines.push(`${path}:`);
     for (const definition of list) {
       lines.push(`${INDENT.repeat(definition.depth + 1)}${definition.signature}`);

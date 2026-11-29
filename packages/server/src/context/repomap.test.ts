@@ -245,4 +245,101 @@ describe('buildRepoMap', () => {
     expect(new Set(headers).size).toBe(headers.length);
     expect(map.text.match(/^src\/mixed\.ts:$/gm)).toHaveLength(1);
   });
+
+  it('parses a template interpolation with a backtick inside its comment', async () => {
+    const root = repo({
+      'src/template.ts': [
+        'const label = `a ${1 /* ` */} b`;',
+        'export function afterTemplate() {}',
+        'export class Templated {',
+        '  render(): void {}',
+        '}',
+      ].join('\n'),
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('function afterTemplate');
+    expect(map.text).toContain('class Templated');
+    expect(map.text).toContain('render(');
+    expect(map.skipped).toBe(0);
+  });
+
+  it('does not start a comment at a slash inside a regex literal', async () => {
+    const root = repo({
+      'src/regex.ts': [
+        'export class Guard {',
+        '  on = true;',
+        "  text = 'x';",
+        '  check(): boolean {',
+        '    if (this.on) { return /\\/\\//.test(this.text); }',
+        '  }',
+        '  next(): void {}',
+        '}',
+      ].join('\n'),
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('next(');
+    expect(map.skipped).toBe(0);
+  });
+
+  it('prints a class before its members when ranking puts members first', async () => {
+    const root = repo({
+      'src/client.ts': [
+        'export class Client {',
+        '  headers: Record<string, string> = {};',
+        '  constructor() {}',
+        '  stream(): void {}',
+        '}',
+      ].join('\n'),
+    });
+
+    const map = await buildRepoMap({ cwd: root, query: 'stream headers constructor' });
+    const classIndex = map.text.indexOf('class Client');
+    const constructorIndex = map.text.indexOf('constructor(');
+    const streamIndex = map.text.indexOf('stream(');
+
+    expect(classIndex).toBeGreaterThanOrEqual(0);
+    expect(classIndex).toBeLessThan(constructorIndex);
+    expect(constructorIndex).toBeLessThan(streamIndex);
+    const lines = map.text.split('\n');
+    expect(lines.find((line) => line.includes('class Client'))?.startsWith('  ')).toBe(true);
+    expect(lines.find((line) => line.trimStart().startsWith('stream('))?.startsWith('    ')).toBe(
+      true,
+    );
+  });
+
+  it('skips a file whose string never closes before EOF', async () => {
+    const root = repo({
+      'src/broken.ts': "export function broken() {}\nconst text = 'never closes",
+      'src/ok.ts': 'export function ok() {}\n',
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('function ok');
+    expect(map.text).not.toContain('broken.ts');
+    expect(map.skipped).toBe(1);
+  });
+
+  it('parses TSX with closing tags and JSX text', async () => {
+    const root = repo({
+      'src/view.tsx': [
+        'export class View {',
+        '  render(): JSX.Element {',
+        "    return <div className=\"box\">It's fine</div>;",
+        '  }',
+        '  after(): void {}',
+        '}',
+      ].join('\n'),
+    });
+
+    const map = await buildRepoMap({ cwd: root });
+
+    expect(map.text).toContain('class View');
+    expect(map.text).toContain('after(');
+    expect(map.skipped).toBe(0);
+  });
 });
