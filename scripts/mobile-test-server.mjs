@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isStale } from './build-staleness.mjs';
 
 /**
  * Playwright webServer for the mobile projects. It serves the built web app from a
@@ -61,18 +62,6 @@ const ALLOWED_TEXT = 'The command ran successfully.';
 const CODE_WORD = 'show-code';
 const CODE_TEXT = 'Here is the constant:\n\n```ts\nconst answer = 42;\n```\n';
 
-/** Newest mtime under a file or directory, ignoring build output and dependencies. */
-function newestMtime(target) {
-  const stat = statSync(target);
-  if (stat.isFile()) return stat.mtimeMs;
-  let newest = 0;
-  for (const entry of readdirSync(target, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.vite') continue;
-    newest = Math.max(newest, newestMtime(join(target, entry.name)));
-  }
-  return newest;
-}
-
 /**
  * True when the built renderer predates any source it was built from. A reused worktree
  * can leave a dist from an older checkout, and serving it makes a passing tail describe
@@ -94,7 +83,7 @@ function webBuildStale() {
     sources.push(join(root, 'packages', entry.name, 'src'));
     sources.push(join(root, 'packages', entry.name, 'package.json'));
   }
-  return sources.some((source) => existsSync(source) && newestMtime(source) > built);
+  return isStale(built, sources);
 }
 
 /** True when the built server bundle predates any source it was built from. */
@@ -112,7 +101,7 @@ function serverBuildStale() {
     sources.push(join(root, 'packages', entry.name, 'src'));
     sources.push(join(root, 'packages', entry.name, 'package.json'));
   }
-  return sources.some((source) => existsSync(source) && newestMtime(source) > built);
+  return isStale(built, sources);
 }
 
 if (serverBuildStale()) {
