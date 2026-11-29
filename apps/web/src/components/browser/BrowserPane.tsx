@@ -1,12 +1,13 @@
 import { EmptyState, IconButton, Input } from '@tuffcode/ui';
-import { ArrowLeft, ArrowRight, ExternalLink, Globe, RotateCw } from 'lucide-react';
-import { useCallback, useRef, useState, type FormEvent } from 'react';
+import { ArrowLeft, ArrowRight, ExternalLink, Globe, RotateCw, Wrench } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 
 /**
- * A lightweight browser tab for previews and docs: an http(s) URL in a sandboxed
- * iframe (no popups, no top navigation), with back, forward, reload and open
- * externally. Sites that refuse to be framed render blank; the external button is the
- * way out, and the hint below the bar says so instead of pretending.
+ * The Browser dock. On the desktop the page is a native `WebContentsView` owned by the
+ * main process, so a site that refuses framing (`X-Frame-Options: DENY`) still loads;
+ * the pane only reports its bounds and whether an overlay covers it. In a browser tab
+ * and on a paired phone there is no `browserView` surface, so the same component keeps
+ * the sandboxed iframe fallback.
  */
 export function normalizeBrowserUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -25,19 +26,28 @@ export function normalizeBrowserUrl(raw: string): string | null {
   }
 }
 
+/**
+ * Anything that paints over the dock. A native view floats above renderer content, so
+ * it must hide while a dialog, menu or the command palette is open.
+ */
+const OVERLAY_SELECTOR =
+  '[role="dialog"], [role="menu"], [data-testid="command-palette"], [data-radix-popper-content-wrapper]';
+
 export interface BrowserPaneProps {
   initialUrl?: string;
 }
 
 export function BrowserPane({ initialUrl }: BrowserPaneProps) {
+  const view = window.tuffcode?.browserView;
   const [history, setHistory] = useState<string[]>(() =>
     initialUrl === undefined ? [] : [initialUrl],
   );
   const [index, setIndex] = useState(initialUrl === undefined ? -1 : 0);
   const [draft, setDraft] = useState(initialUrl ?? '');
   const [error, setError] = useState<string | null>(null);
+  const [denial, setDenial] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
-  const frameRef = useRef<HTMLIFrameElement>(null);
+  const surfaceRef = useRef<HTMLDivElement>(null);
   const current = index >= 0 ? (history[index] ?? null) : null;
 
   const navigate = useCallback(
@@ -51,8 +61,9 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
       setDraft(url);
       setHistory((entries) => [...entries.slice(0, index + 1), url]);
       setIndex((value) => value + 1);
+      view?.navigate(url);
     },
-    [index],
+    [index, view],
   );
 
   function submit(event: FormEvent): void {
@@ -66,7 +77,63 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
     if (url === undefined) return;
     setIndex(next);
     setDraft(url);
+    view?.navigate(url);
   }
+
+  function reload(): void {
+    if (view !== undefined) {
+      if (current !== null) view.navigate(current);
+      return;
+    }
+    setReloadKey((value) => value + 1);
+  }
+
+  // The renderer reports CSS pixels, which are DIPs; main converts once before
+  // applying them. Resize, dock drag and zoom all surface as a new rect.
+  useEffect(() => {
+    if (view === undefined || current === null) return;
+    const surface = surfaceRef.current;
+    if (surface === null) return;
+    const report = (): void => {
+      const rect = surface.getBoundingClientRect();
+      view.setBounds({ x: rect.left, y: rect.top, width: rect.width, height: rect.height });
+    };
+    report();
+    const observer = new ResizeObserver(report);
+    observer.observe(surface);
+    window.addEventListener('resize', report);
+    window.addEventListener('scroll', report, true);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', report);
+      window.removeEventListener('scroll', report, true);
+      view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+    };
+  }, [view, current]);
+
+  useEffect(() => {
+    if (view === undefined) return;
+    const update = (): void => {
+      view.setObscured(document.querySelector(OVERLAY_SELECTOR) !== null);
+    };
+    update();
+    const observer = new MutationObserver(update);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['role', 'data-testid', 'data-state'],
+    });
+    return () => {
+      observer.disconnect();
+      view.setObscured(false);
+    };
+  }, [view]);
+
+  useEffect(() => {
+    if (view === undefined) return;
+    return view.onDenied((reason) => setDenial(reason));
+  }, [view]);
 
   return (
     <div data-testid="browser-pane" className="flex h-full min-h-0 flex-col">
@@ -84,7 +151,7 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
           label="Reload"
           size="sm"
           disabled={current === null}
-          onClick={() => setReloadKey((value) => value + 1)}
+          onClick={reload}
         />
         <Input
           value={draft}
@@ -95,6 +162,15 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
           className="h-7 flex-1 text-xs"
           data-testid="browser-address"
         />
+        {view === undefined ? null : (
+          <IconButton
+            icon={Wrench}
+            label="Browser DevTools"
+            size="sm"
+            data-testid="browser-devtools"
+            onClick={() => view.openDevTools()}
+          />
+        )}
         <IconButton
           icon={ExternalLink}
           label="Open in your browser"
@@ -106,15 +182,19 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
         />
       </form>
       {error !== null ? <p className="px-3 py-1 text-2xs text-error-foreground">{error}</p> : null}
+      {denial !== null ? (
+        <p data-testid="browser-denied" className="px-3 py-1 text-2xs text-warning-foreground">
+          {denial}
+        </p>
+      ) : null}
       {current === null ? (
         <div className="flex flex-1 items-center justify-center p-6">
           <EmptyState icon={Globe} title="Browse the web" description="Type a URL to open a site. Local dev servers work too." />
         </div>
-      ) : (
+      ) : view === undefined ? (
         <>
           <iframe
             key={`${current}#${reloadKey}`}
-            ref={frameRef}
             src={current}
             title="Browser"
             data-testid="browser-frame"
@@ -124,6 +204,14 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
           />
           <p className="shrink-0 border-t border-border px-3 py-1 text-2xs text-muted-foreground">
             A blank page usually means the site does not allow embedding. Open it in your browser instead.
+          </p>
+        </>
+      ) : (
+        <>
+          {/* The native view paints over this placeholder; it is only the bounds source. */}
+          <div ref={surfaceRef} data-testid="browser-view-surface" className="min-h-0 flex-1" />
+          <p className="shrink-0 border-t border-border px-3 py-1 text-2xs text-muted-foreground">
+            Rendered by the native browser view. Pop-ups and permission prompts are blocked.
           </p>
         </>
       )}

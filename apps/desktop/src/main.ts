@@ -34,25 +34,32 @@ import {
   WINDOW_CLOSE_CHANNEL,
   WINDOW_MINIMIZE_CHANNEL,
   WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
+  BROWSER_VIEW_BOUNDS_CHANNEL,
+  BROWSER_VIEW_DENIED_CHANNEL,
+  BROWSER_VIEW_DEVTOOLS_CHANNEL,
+  BROWSER_VIEW_NAVIGATE_CHANNEL,
+  BROWSER_VIEW_OBSCURED_CHANNEL,
+  BROWSER_VIEW_STATE_CHANNEL,
   attachBrowserBridge,
   attachSecretBridge,
   createRetainer,
   deliverNotification,
   isExternalUrl,
   isTheme,
+  parseBrowserViewBounds,
   parseNotifyRequest,
   parsePickFileRequest,
   parseTrayReport,
   type BootstrapInfo,
-  type BrowserConsoleEntry,
   type BrowserHost,
   type BrowserPage,
-  type BrowserRequestEntry,
+  type BrowserViewState,
   type NotificationDelivery,
   type NotificationShowOutcome,
   type NotifyTestResult,
   type UpdateCheckOutcome,
 } from './bridge';
+import { createBrowserView, type BrowserViewHost } from './browser-view';
 import { acquireSingleInstanceLock, isUpdaterRelaunch } from './instance-lock';
 import { createMainLogger } from './logger';
 import {
@@ -92,6 +99,7 @@ const logger = createMainLogger();
 
 let mainWindow: BrowserWindow | null = null;
 let browserHost: BrowserHost | null = null;
+let browserViewHost: BrowserViewHost | null = null;
 let server: RunningServer | null = null;
 let bootstrap: BootstrapInfo | null = null;
 
@@ -100,6 +108,8 @@ const shutdown = createShutdownController({
   getServer: () => server,
   // The bridge drives pages for the server child, so it is torn down with it.
   stopServer: (running) => {
+    browserViewHost?.dispose();
+    browserViewHost = null;
     browserHost?.dispose();
     browserHost = null;
     return stopServer(running, logger);
@@ -149,72 +159,43 @@ function linuxWindowIcon(): string | undefined {
   return candidates.find((path) => existsSync(path));
 }
 
-/** The hidden page the browser bridge drives until the view slice (#67) owns one. */
+/**
+ * The page the browser bridge (#151) drives: the same WebContentsView the dock shows,
+ * so the agent and the user share one page and one partition.
+ */
 function createBrowserPage(): BrowserPage {
-  const window = new BrowserWindow({
-    show: false,
-    webPreferences: {
-      sandbox: true,
-      contextIsolation: true,
-      nodeIntegration: false,
-      webSecurity: true,
-    },
-  });
-  const contents = window.webContents;
-  // Electron's webContents event overloads differ per name; the bridge only needs the signal.
-  const events = contents as unknown as { on(name: string, handler: () => void): void };
-  const consoleEntries: BrowserConsoleEntry[] = [];
-  const requestEntries: BrowserRequestEntry[] = [];
-  // Console levels arrive as an index in older Electron and as a details object in newer.
-  (contents as unknown as { on(name: string, handler: (...args: unknown[]) => void): void }).on(
-    'console-message',
-    (...args: unknown[]) => {
-      const levels = ['verbose', 'info', 'warning', 'error'];
-      let level = 'log';
-      let message = '';
-      if (typeof args[1] === 'number') {
-        level = levels[args[1]] ?? 'log';
-        message = String(args[2] ?? '');
-      } else if (typeof args[0] === 'object' && args[0] !== null) {
-        const details = args[0] as Record<string, unknown>;
-        const raw = details['level'];
-        level = typeof raw === 'number' ? (levels[raw] ?? 'log') : String(raw ?? 'log');
-        message = String(details['message'] ?? '');
-      }
-      consoleEntries.push({ level, text: message.slice(0, 500) });
-      if (consoleEntries.length > 40) consoleEntries.shift();
-    },
-  );
-  contents.session.webRequest.onCompleted({ urls: ['*://*/*'] }, (details) => {
-    requestEntries.push({
-      method: details.method,
-      url: details.url.slice(0, 300),
-      status: details.statusCode,
+  const host = browserView();
+  if (host === null) throw new Error('the browser view needs a window');
+  return host.page();
+}
+
+/**
+ * The dock's native view, created on first use. It paints above renderer content, so
+ * the pane reports bounds and overlay state; main only applies them.
+ */
+function browserView(): BrowserViewHost | null {
+  if (mainWindow === null || mainWindow.isDestroyed()) return null;
+  if (browserViewHost === null) {
+    const window = mainWindow;
+    browserViewHost = createBrowserView({
+      window,
+      logger,
+      onDenied: (reason) => {
+        if (!window.isDestroyed()) window.webContents.send(BROWSER_VIEW_DENIED_CHANNEL, reason);
+      },
     });
-    if (requestEntries.length > 40) requestEntries.shift();
-  });
-  return {
-    loadURL: (url) => window.loadURL(url),
-    getURL: () => contents.getURL(),
-    getTitle: () => contents.getTitle(),
-    isLoading: () => contents.isLoading(),
-    canGoBack: () => contents.canGoBack(),
-    canGoForward: () => contents.canGoForward(),
-    on: (event, listener) => {
-      events.on(event, listener);
-    },
-    evaluate: (script) =>
-      (
-        contents as unknown as {
-          executeJavaScript(code: string, userGesture?: boolean): Promise<unknown>;
-        }
-      ).executeJavaScript(script, true),
-    consoleEntries: () => [...consoleEntries],
-    requestEntries: () => [...requestEntries],
-    destroy: () => {
-      if (!window.isDestroyed()) window.destroy();
-    },
-  };
+    window.once('closed', () => {
+      browserViewHost?.dispose();
+      browserViewHost = null;
+    });
+  }
+  return browserViewHost;
+}
+
+/** Only the app's own renderer may move or hide the native view. */
+function isTrustedBrowserSender(sender: Electron.WebContents): boolean {
+  const window = mainWindow;
+  return window !== null && !window.isDestroyed() && sender === window.webContents;
 }
 
 function createWindow(theme: ResolvedTheme): BrowserWindow {
@@ -465,6 +446,35 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle(CHECK_UPDATES_CHANNEL, (): Promise<UpdateCheckOutcome> => checkNow());
+
+  ipcMain.on(BROWSER_VIEW_NAVIGATE_CHANNEL, (event, raw: unknown) => {
+    if (!isTrustedBrowserSender(event.sender)) return;
+    if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return;
+    const host = browserView();
+    void host?.page().loadURL(raw).catch(() => undefined);
+  });
+
+  ipcMain.on(BROWSER_VIEW_BOUNDS_CHANNEL, (event, raw: unknown) => {
+    if (!isTrustedBrowserSender(event.sender)) return;
+    const bounds = parseBrowserViewBounds(raw);
+    if (bounds === null) return;
+    browserView()?.setBounds(bounds);
+  });
+
+  ipcMain.on(BROWSER_VIEW_OBSCURED_CHANNEL, (event, raw: unknown) => {
+    if (!isTrustedBrowserSender(event.sender)) return;
+    browserView()?.setObscured(raw === true);
+  });
+
+  ipcMain.on(BROWSER_VIEW_DEVTOOLS_CHANNEL, (event) => {
+    if (!isTrustedBrowserSender(event.sender)) return;
+    browserView()?.openDevTools();
+  });
+
+  ipcMain.handle(BROWSER_VIEW_STATE_CHANNEL, (event): BrowserViewState | null => {
+    if (!isTrustedBrowserSender(event.sender)) return null;
+    return browserView()?.state() ?? null;
+  });
 
   ipcMain.handle(PICK_FOLDER_CHANNEL, async (event): Promise<string | null> => {
     const options: OpenDialogOptions = {

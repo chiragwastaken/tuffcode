@@ -87,6 +87,33 @@ export interface PickFileRequest {
   extensions: string[];
 }
 
+export interface BrowserViewBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** What the main process reports about the native view; no page content. */
+export interface BrowserViewState {
+  visible: boolean;
+  obscured: boolean;
+  bounds: BrowserViewBounds | null;
+  /** The last denied window.open or permission request, for the pane's banner. */
+  denial: string | null;
+}
+
+/** The renderer surface for the native browser view (desktop preload only). */
+export interface BrowserViewBridge {
+  navigate(url: string): void;
+  setBounds(bounds: BrowserViewBounds): void;
+  /** True while an app overlay covers the dock, so the native view hides. */
+  setObscured(obscured: boolean): void;
+  openDevTools(): void;
+  getState(): Promise<BrowserViewState | null>;
+  onDenied(callback: (denial: string) => void): () => void;
+}
+
 /** The only surface exposed to the renderer through the preload bridge (spec section 10). */
 export interface TuffcodeBridge {
   getBootstrap(): Promise<BootstrapInfo>;
@@ -115,6 +142,8 @@ export interface TuffcodeBridge {
   reportTrayState(report: TrayReport): void;
   /** Main asks the renderer to interrupt every running turn. */
   onTrayStopAll(callback: (threadIds: string[]) => void): () => void;
+  /** Absent in a browser tab and on a paired phone; the pane falls back to an iframe. */
+  browserView?: BrowserViewBridge;
 }
 
 export const BOOTSTRAP_CHANNEL = 'bootstrap:get';
@@ -133,6 +162,12 @@ export const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'window:toggle-maximize';
 export const WINDOW_CLOSE_CHANNEL = 'window:close';
 export const TRAY_STATE_CHANNEL = 'tray:state';
 export const TRAY_STOP_ALL_CHANNEL = 'tray:stop-all';
+export const BROWSER_VIEW_NAVIGATE_CHANNEL = 'browser-view:navigate';
+export const BROWSER_VIEW_BOUNDS_CHANNEL = 'browser-view:bounds';
+export const BROWSER_VIEW_OBSCURED_CHANNEL = 'browser-view:obscured';
+export const BROWSER_VIEW_DEVTOOLS_CHANNEL = 'browser-view:devtools';
+export const BROWSER_VIEW_STATE_CHANNEL = 'browser-view:state';
+export const BROWSER_VIEW_DENIED_CHANNEL = 'browser-view:denied';
 
 /** Menu action prefix for a notification click: the renderer navigates to the rest. */
 export const NAVIGATE_ACTION_PREFIX = 'navigate:';
@@ -565,6 +600,34 @@ export interface BrowserHost {
 
 const UNSUPPORTED_CALL_ERROR = 'Unsupported browser call.';
 const BROWSER_CALL_FAILED_ERROR = 'The browser call failed.';
+
+/** Bounds arrive from the renderer as CSS pixels, which are DIPs; round once here. */
+export function parseBrowserViewBounds(value: unknown): BrowserViewBounds | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const x = record['x'];
+  const y = record['y'];
+  const width = record['width'];
+  const height = record['height'];
+  if (
+    typeof x !== 'number' ||
+    typeof y !== 'number' ||
+    typeof width !== 'number' ||
+    typeof height !== 'number' ||
+    !Number.isFinite(x) ||
+    !Number.isFinite(y) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height)
+  ) {
+    return null;
+  }
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.max(0, Math.round(width)),
+    height: Math.max(0, Math.round(height)),
+  };
+}
 
 /**
  * A bounded outline of the page, run inside the renderer. It returns roles and short

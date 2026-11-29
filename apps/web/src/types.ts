@@ -63,6 +63,31 @@ export interface TrayReport {
   awaitingApproval: boolean;
 }
 
+export interface BrowserViewBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** What the desktop reports about the native browser view; no page content. */
+export interface BrowserViewState {
+  visible: boolean;
+  obscured: boolean;
+  bounds: BrowserViewBounds | null;
+  denial: string | null;
+}
+
+/** Absent in a browser tab and on a paired phone, where the pane keeps the iframe. */
+export interface BrowserViewBridge {
+  navigate(url: string): void;
+  setBounds(bounds: BrowserViewBounds): void;
+  setObscured(obscured: boolean): void;
+  openDevTools(): void;
+  getState(): Promise<BrowserViewState | null>;
+  onDenied(callback: (denial: string) => void): () => void;
+}
+
 export interface TuffcodeBridge {
   /** Present only on the shim main.tsx installs in a served page, so bootstrap
    * resolution can tell a browser from the Electron preload. */
@@ -91,4 +116,6 @@ export interface TuffcodeBridge {
   onTrayStopAll?(callback: (threadIds: string[]) => void): () => void;
   /** Absent in a browser test harness and in a preload older than this build. */
   getPathForFile?(file: File): string;
+  /** The native browser dock; absent outside the desktop, so the pane falls back. */
+  browserView?: BrowserViewBridge;
 }
