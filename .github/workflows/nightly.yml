@@ -351,8 +351,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Separate directories keep the two SHA256SUMS files apart; each job
-      # writes one covering its own artifacts.
+      # Each job writes its own checksum file, SHA256SUMS-linux or
+      # SHA256SUMS-windows, and separate directories keep the names unique.
       - name: Download both artifact sets
         uses: actions/download-artifact@v4
         with:
