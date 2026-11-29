@@ -1,13 +1,20 @@
-import { createBraveProvider, type SearchFetch } from './brave';
+import { createBraveProvider } from './brave';
 import { cacheKey, createSearchCache, type SearchCache } from './cache';
-import type { SearchFreshness, SearchOptions, SearchProvider, SearchResult } from './types';
+import { createExaProvider } from './exa';
+import type {
+  SearchFetch,
+  SearchFreshness,
+  SearchOptions,
+  SearchProvider,
+  SearchResult,
+} from './types';
 
 export const DEFAULT_SEARCH_LIMIT = 5;
 export const MAX_SEARCH_LIMIT = 20;
 
 const FRESHNESS: readonly SearchFreshness[] = ['day', 'week', 'month', 'year'];
 
-/** Provider id to implementation. One provider per PR; the registry allows future ones. */
+/** Provider id to implementation. The server ships Brave and Exa; the map allows more. */
 export class SearchProviderRegistry {
   readonly #providers = new Map<string, SearchProvider>();
 
@@ -63,7 +70,9 @@ export function normalizeSearchOptions(options: Partial<SearchOptions> = {}): Se
 }
 
 export function createDefaultSearchRegistry(fetchFn?: SearchFetch): SearchProviderRegistry {
-  return new SearchProviderRegistry().register(createBraveProvider(fetchFn));
+  return new SearchProviderRegistry()
+    .register(createBraveProvider(fetchFn))
+    .register(createExaProvider(fetchFn));
 }
 
 /**

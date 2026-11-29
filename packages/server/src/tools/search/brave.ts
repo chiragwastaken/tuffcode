@@ -1,5 +1,6 @@
 import {
   SearchProviderError,
+  type SearchFetch,
   type SearchFreshness,
   type SearchOptions,
   type SearchProvider,
@@ -17,8 +18,6 @@ const FRESHNESS: Record<SearchFreshness, string> = {
   month: 'pm',
   year: 'py',
 };
-
-export type SearchFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
 interface BraveRow {
   title?: unknown;

@@ -701,6 +701,22 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
       ],
     },
   },
+  'search.status': {
+    params: {},
+    result: { provider: 'brave', keyConfigured: true, source: 'stored' },
+  },
+  'search.setKey': {
+    params: { provider: 'brave', key: 'brave-key' },
+    result: { provider: 'brave', keyConfigured: true, source: 'stored' },
+  },
+  'search.clearKey': {
+    params: { provider: 'brave' },
+    result: { provider: 'brave', keyConfigured: false, source: null },
+  },
+  'search.test': {
+    params: {},
+    result: { ok: true, hits: 3, detail: '3 hits from brave.' },
+  },
   'settings.get': { params: {}, result: DEFAULT_SETTINGS },
   'settings.set': {
     params: { patch: { theme: 'light', brainEnabled: false } },
@@ -961,6 +977,10 @@ const expectedMethods: RpcMethod[] = [
   'providers.test',
   'providers.upsert',
   'remote.interfaces',
+  'search.clearKey',
+  'search.setKey',
+  'search.status',
+  'search.test',
   'settings.get',
   'settings.set',
   'skills.list',
@@ -1071,8 +1091,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 103 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(103);
+  it('exposes exactly 107 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(107);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);
@@ -1763,6 +1783,7 @@ describe('settings', () => {
         webSearch: true,
         browser: true,
       },
+      searchProvider: 'brave',
       notifications: {
         turnFinished: true,
         approvalNeeded: true,

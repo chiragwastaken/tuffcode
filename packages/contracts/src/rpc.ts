@@ -49,7 +49,13 @@ import {
 import { ServerEventSchema, ThreadEventRowSchema, type ServerEvent } from './events.js';
 import { PeerSchema } from './peers.js';
 import { BindCandidateListSchema, PairingCodeSchema } from './remote.js';
-import { SettingsPatchSchema, SettingsSchema } from './settings.js';
+import {
+  SearchProviderIdSchema,
+  SearchStatusSchema,
+  SearchTestResultSchema,
+  SettingsPatchSchema,
+  SettingsSchema,
+} from './settings.js';
 
 export const PROTOCOL_VERSION = 1;
 
@@ -668,6 +674,25 @@ export const methods = {
   'remote.interfaces': {
     params: EmptyObjectSchema,
     result: BindCandidateListSchema,
+  },
+  'search.status': {
+    params: EmptyObjectSchema,
+    result: SearchStatusSchema,
+  },
+  'search.setKey': {
+    params: z.object({
+      provider: SearchProviderIdSchema,
+      key: z.string().min(1).max(4096),
+    }),
+    result: SearchStatusSchema,
+  },
+  'search.clearKey': {
+    params: z.object({ provider: SearchProviderIdSchema }),
+    result: SearchStatusSchema,
+  },
+  'search.test': {
+    params: EmptyObjectSchema,
+    result: SearchTestResultSchema,
   },
   'prompt.preview': {
     params: z.object({
