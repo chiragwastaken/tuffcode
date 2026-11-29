@@ -294,7 +294,8 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     const errors = diagnostics.filter((diagnostic) => diagnostic.severity === 1).length;
     const entry = files.get(path) ?? { errors: 0, warnings: 0, sources: new Set<string>() };
     entry.errors = errors;
-    entry.warnings = diagnostics.length - errors;
+    // Only severity 2 is a warning; info and hint must not inflate the count.
+    entry.warnings = diagnostics.filter((diagnostic) => diagnostic.severity === 2).length;
     entry.sources.add(source);
     files.set(path, entry);
     if (summaryTimer === null) {
@@ -759,7 +760,15 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     touch(server);
     try {
       await enforceCap(server);
-      return await lspDiagnostics(server, input);
+      const diagnostics = await lspDiagnostics(server, input);
+      // Record the result the tool sees, so a provider merged in later is counted too.
+      recordSummaryPath(
+        root,
+        input.filePath,
+        diagnostics,
+        resolved.definition.id === 'typescript-language-server' ? 'typescript' : 'tsc',
+      );
+      return diagnostics;
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
         // An abandoned cold start has already been killed; do not keep a dead entry.
