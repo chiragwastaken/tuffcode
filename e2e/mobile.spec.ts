@@ -330,15 +330,20 @@ test('pairs a second device and revoke cuts only that one', async ({ browser }) 
   try {
     const one = await first.newPage();
     const two = await second.newPage();
-    await openPaired(one);
+    // Both devices are paired by this test, so it never depends on the harness's shared
+    // seeded session, which a revoked-session test can invalidate for the rest of a run.
+    await pair(one);
     await pair(two);
 
     const listed = await fetch(desktop('/remote/sessions'), {
       headers: { authorization: `Bearer ${state().token}` },
     });
     const sessions = (await listed.json()) as { sessions: { id: string; connected: boolean }[] };
-    expect(sessions.sessions.filter((session) => session.connected)).toHaveLength(2);
-    const newest = sessions.sessions[0];
+    const connected = sessions.sessions.filter((session) => session.connected);
+    expect(connected).toHaveLength(2);
+    // Revoked rows from earlier tests stay in the list, so the newest *connected*
+    // session is the second device this test just paired.
+    const newest = connected[0];
     if (newest === undefined) throw new Error('no paired sessions were listed');
 
     const revoked = await fetch(desktop('/remote/sessions/revoke'), {
@@ -370,7 +375,9 @@ test('disabling remote access cuts every paired device', async ({ browser }) => 
   try {
     const one = await first.newPage();
     const two = await second.newPage();
-    await openPaired(one);
+    // Pair both devices here instead of reusing the seeded session: a revoked-session
+    // test elsewhere in the run must not be able to kill the cookie this test opens.
+    await pair(one);
     await pair(two);
 
     const socket = desktopSocket();
