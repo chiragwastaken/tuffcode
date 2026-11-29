@@ -1,7 +1,13 @@
-import { EmptyState, IconButton, Input } from '@tuffcode/ui';
+import { EmptyState, IconButton, Input, buttonVariants } from '@tuffcode/ui';
 import { ArrowLeft, ArrowRight, ExternalLink, Globe, RotateCw, Wrench } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useRpc } from '../../rpc/rpc-context';
+import { useAppStore } from '../../store/app-store';
+import type { BrowserApprovalRequest } from '../../types';
 import { browserPaneMode } from './browser-mode';
+
+/** Mirrors BROWSER_APPROVAL_TTL_MS in @tuffcode/shared; the renderer only patches settings. */
+const APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
  * The Browser dock. On the desktop the page is a native `WebContentsView` owned by the
@@ -49,9 +55,12 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
   const [draft, setDraft] = useState(initialUrl ?? '');
   const [error, setError] = useState<string | null>(null);
   const [denial, setDenial] = useState<string | null>(null);
+  const [approval, setApproval] = useState<BrowserApprovalRequest | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const current = index >= 0 ? (history[index] ?? null) : null;
+  const settings = useAppStore((state) => state.settings);
+  const rpc = useRpc();
 
   const navigate = useCallback(
     (raw: string) => {
@@ -138,6 +147,72 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
     return view.onDenied((reason) => setDenial(reason));
   }, [view]);
 
+  // Main gates navigation with this policy; report it whenever settings change.
+  useEffect(() => {
+    if (view?.setPolicy === undefined || settings === null) return;
+    view.setPolicy({
+      allowedOrigins: settings.browser.allowedOrigins,
+      deniedOrigins: settings.browser.deniedOrigins,
+      approvals: settings.browser.approvals.map(({ origin, expiresAt }) => ({ origin, expiresAt })),
+    });
+  }, [view, settings]);
+
+  // A pending approval can arrive before this pane mounts, so read the view state too.
+  useEffect(() => {
+    if (view === undefined) return;
+    const unsubscribe = view.onApproval?.((request) => setApproval(request));
+    void view
+      .getState()
+      .then((state) => {
+        if (state?.approval !== null && state?.approval !== undefined) setApproval(state.approval);
+      })
+      .catch(() => undefined);
+    return () => unsubscribe?.();
+  }, [view]);
+
+  async function answerApproval(
+    decision: 'allow' | 'deny',
+    remember: boolean,
+  ): Promise<void> {
+    const request = approval;
+    if (request === null) return;
+    setApproval(null);
+    view?.decideApproval?.(request.origin, decision, remember);
+    if (settings === null) return;
+    const browser = settings.browser;
+    if (decision === 'deny') {
+      if (!browser.deniedOrigins.includes(request.origin)) {
+        await rpc
+          .request('settings.set', {
+            patch: {
+              browser: { ...browser, deniedOrigins: [...browser.deniedOrigins, request.origin] },
+            },
+          })
+          .catch(() => undefined);
+      }
+      return;
+    }
+    if (!remember) return;
+    const now = new Date();
+    await rpc
+      .request('settings.set', {
+        patch: {
+          browser: {
+            ...browser,
+            approvals: [
+              ...browser.approvals.filter((entry) => entry.origin !== request.origin),
+              {
+                origin: request.origin,
+                approvedAt: now.toISOString(),
+                expiresAt: new Date(now.getTime() + APPROVAL_TTL_MS).toISOString(),
+              },
+            ],
+          },
+        },
+      })
+      .catch(() => undefined);
+  }
+
   return (
     <div data-testid="browser-pane" className="flex h-full min-h-0 flex-col">
       <form onSubmit={submit} className="flex shrink-0 items-center gap-1 border-b border-border p-2">
@@ -190,6 +265,43 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
           {denial}
         </p>
       ) : null}
+      {approval !== null ? (
+        <div
+          data-testid="browser-approval"
+          className="shrink-0 border-b border-border bg-muted/40 px-3 py-2 text-xs"
+        >
+          <p className="text-foreground">
+            Private address <span className="font-mono">{approval.origin}</span>. Allow the browser
+            to open it?
+          </p>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <button
+              type="button"
+              data-testid="browser-approval-allow"
+              className={buttonVariants({ variant: 'secondary', size: 'sm' })}
+              onClick={() => void answerApproval('allow', false)}
+            >
+              Allow once
+            </button>
+            <button
+              type="button"
+              data-testid="browser-approval-remember"
+              className={buttonVariants({ variant: 'primary', size: 'sm' })}
+              onClick={() => void answerApproval('allow', true)}
+            >
+              Allow and remember
+            </button>
+            <button
+              type="button"
+              data-testid="browser-approval-deny"
+              className={buttonVariants({ variant: 'outline', size: 'sm' })}
+              onClick={() => void answerApproval('deny', false)}
+            >
+              Deny
+            </button>
+          </div>
+        </div>
+      ) : null}
       {current === null ? (
         <div className="flex flex-1 items-center justify-center p-6">
           <EmptyState icon={Globe} title="Browse the web" description="Type a URL to open a site. Local dev servers work too." />
@@ -214,7 +326,8 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
           {/* The native view paints over this placeholder; it is only the bounds source. */}
           <div ref={surfaceRef} data-testid="browser-view-surface" className="min-h-0 flex-1" />
           <p className="shrink-0 border-t border-border px-3 py-1 text-2xs text-muted-foreground">
-            Rendered by the native browser view. Pop-ups and permission prompts are blocked.
+            Rendered by the native browser view. The agent can read this page; downloads, pop-ups
+            and permission prompts are blocked.
           </p>
         </>
       )}

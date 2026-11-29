@@ -117,7 +117,30 @@ export interface BrowserViewState {
   bounds: BrowserViewBounds | null;
   /** The last denied window.open or permission request, for the pane's banner. */
   denial: string | null;
+  /** A private navigation waiting on the approval card, if any. */
+  approval: BrowserApprovalRequest | null;
 }
+
+/** One remembered browser-origin approval; expiry is an ISO timestamp. */
+export interface BrowserPolicyApproval {
+  origin: string;
+  expiresAt: string;
+}
+
+/** The renderer's browser policy report: allow and deny lists plus remembered approvals. */
+export interface BrowserPolicyState {
+  allowedOrigins: string[];
+  deniedOrigins: string[];
+  approvals: BrowserPolicyApproval[];
+}
+
+/** A private navigation waiting on the pane's approval card. */
+export interface BrowserApprovalRequest {
+  origin: string;
+  url: string;
+}
+
+export type BrowserApprovalDecision = 'allow' | 'deny';
 
 /** The renderer surface for the native browser view (desktop preload only). */
 export interface BrowserViewBridge {
@@ -128,6 +151,14 @@ export interface BrowserViewBridge {
   openDevTools(): void;
   getState(): Promise<BrowserViewState | null>;
   onDenied(callback: (denial: string) => void): () => void;
+  /** The pane reports the settings' browser policy so main can gate navigation. */
+  setPolicy(policy: BrowserPolicyState): void;
+  /** The pane answers an approval card; `remember` keeps it until it expires. */
+  decideApproval(origin: string, decision: BrowserApprovalDecision, remember: boolean): void;
+  /** Empties cookies in the dedicated browser partition. */
+  clearCookies(): Promise<void>;
+  /** Fires when a private navigation needs the approval card. */
+  onApproval(callback: (request: BrowserApprovalRequest) => void): () => void;
 }
 
 /** The only surface exposed to the renderer through the preload bridge (spec section 10). */
@@ -184,6 +215,10 @@ export const BROWSER_VIEW_OBSCURED_CHANNEL = 'browser-view:obscured';
 export const BROWSER_VIEW_DEVTOOLS_CHANNEL = 'browser-view:devtools';
 export const BROWSER_VIEW_STATE_CHANNEL = 'browser-view:state';
 export const BROWSER_VIEW_DENIED_CHANNEL = 'browser-view:denied';
+export const BROWSER_VIEW_POLICY_CHANNEL = 'browser-view:policy';
+export const BROWSER_VIEW_DECIDE_CHANNEL = 'browser-view:decide';
+export const BROWSER_VIEW_CLEAR_COOKIES_CHANNEL = 'browser-view:clear-cookies';
+export const BROWSER_VIEW_APPROVAL_CHANNEL = 'browser-view:approval';
 
 /** Menu action prefix for a notification click: the renderer navigates to the rest. */
 export const NAVIGATE_ACTION_PREFIX = 'navigate:';
@@ -651,6 +686,73 @@ export function parseBrowserViewBounds(value: unknown): BrowserViewBounds | null
     width: Math.max(0, Math.round(width)),
     height: Math.max(0, Math.round(height)),
   };
+}
+
+const BROWSER_ORIGIN = /^https?:\/\/[^\s/]{1,300}$/i;
+const MAX_BROWSER_ORIGINS = 200;
+
+function parseOriginList(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length > MAX_BROWSER_ORIGINS) return null;
+  const origins: string[] = [];
+  for (const entry of value) {
+    if (typeof entry !== 'string' || !BROWSER_ORIGIN.test(entry)) return null;
+    origins.push(entry.toLowerCase());
+  }
+  return origins;
+}
+
+/** Validates the pane's browser policy report; unknown fields are dropped. */
+export function parseBrowserPolicy(value: unknown): BrowserPolicyState | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const allowedOrigins = parseOriginList(record['allowedOrigins']);
+  const deniedOrigins = parseOriginList(record['deniedOrigins']);
+  const rawApprovals = record['approvals'];
+  if (
+    allowedOrigins === null ||
+    deniedOrigins === null ||
+    !Array.isArray(rawApprovals) ||
+    rawApprovals.length > MAX_BROWSER_ORIGINS
+  ) {
+    return null;
+  }
+  const approvals: BrowserPolicyApproval[] = [];
+  for (const entry of rawApprovals) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return null;
+    const approval = entry as Record<string, unknown>;
+    const origin = approval['origin'];
+    const expiresAt = approval['expiresAt'];
+    if (typeof origin !== 'string' || !BROWSER_ORIGIN.test(origin)) return null;
+    if (typeof expiresAt !== 'string' || !Number.isFinite(Date.parse(expiresAt))) return null;
+    approvals.push({ origin: origin.toLowerCase(), expiresAt });
+  }
+  return { allowedOrigins, deniedOrigins, approvals };
+}
+
+/** Validates one approval-card answer from the pane. */
+export function parseBrowserDecision(value: unknown): {
+  origin: string;
+  decision: BrowserApprovalDecision;
+  remember: boolean;
+} | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const origin = record['origin'];
+  const decision = record['decision'];
+  if (typeof origin !== 'string' || !BROWSER_ORIGIN.test(origin)) return null;
+  if (decision !== 'allow' && decision !== 'deny') return null;
+  return { origin: origin.toLowerCase(), decision, remember: record['remember'] === true };
+}
+
+/** Validates the main-to-renderer approval event before the preload hands it to the pane. */
+export function parseBrowserApprovalRequest(value: unknown): BrowserApprovalRequest | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const origin = record['origin'];
+  const url = record['url'];
+  if (typeof origin !== 'string' || !BROWSER_ORIGIN.test(origin)) return null;
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return null;
+  return { origin: origin.toLowerCase(), url };
 }
 
 /**

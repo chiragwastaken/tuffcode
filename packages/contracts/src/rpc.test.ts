@@ -1882,6 +1882,11 @@ describe('settings', () => {
         allowedOrigins: [],
         allowInsecureLan: false,
       },
+      browser: {
+        allowedOrigins: [],
+        deniedOrigins: [],
+        approvals: [],
+      },
     });
     expect(SettingsSchema.parse({})).toEqual(DEFAULT_SETTINGS);
     expect(SettingsSchema.parse(DEFAULT_SETTINGS)).toEqual(DEFAULT_SETTINGS);

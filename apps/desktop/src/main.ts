@@ -35,10 +35,14 @@ import {
   WINDOW_MINIMIZE_CHANNEL,
   WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
   BROWSER_VIEW_BOUNDS_CHANNEL,
+  BROWSER_VIEW_CLEAR_COOKIES_CHANNEL,
+  BROWSER_VIEW_DECIDE_CHANNEL,
   BROWSER_VIEW_DENIED_CHANNEL,
   BROWSER_VIEW_DEVTOOLS_CHANNEL,
   BROWSER_VIEW_NAVIGATE_CHANNEL,
   BROWSER_VIEW_OBSCURED_CHANNEL,
+  BROWSER_VIEW_APPROVAL_CHANNEL,
+  BROWSER_VIEW_POLICY_CHANNEL,
   BROWSER_VIEW_STATE_CHANNEL,
   attachBrowserBridge,
   attachSecretBridge,
@@ -47,6 +51,8 @@ import {
   deliverNotification,
   isExternalUrl,
   isTheme,
+  parseBrowserDecision,
+  parseBrowserPolicy,
   parseBrowserViewBounds,
   parseNotifyRequest,
   parsePickFileRequest,
@@ -186,6 +192,11 @@ function browserView(): BrowserViewHost | null {
       logger,
       onDenied: (reason) => {
         if (!window.isDestroyed()) window.webContents.send(BROWSER_VIEW_DENIED_CHANNEL, reason);
+      },
+      onApproval: (request) => {
+        if (!window.isDestroyed()) {
+          window.webContents.send(BROWSER_VIEW_APPROVAL_CHANNEL, request);
+        }
       },
     });
     window.once('closed', () => {
@@ -455,8 +466,31 @@ function registerIpcHandlers(): void {
   ipcMain.on(BROWSER_VIEW_NAVIGATE_CHANNEL, (event, raw: unknown) => {
     if (!isTrustedBrowserSender(event.sender)) return;
     if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return;
-    const host = browserView();
-    void host?.page().loadURL(raw).catch(() => undefined);
+    // The pane's URL bar is the user typing the origin, so a private address is allowed.
+    void browserView()
+      ?.navigateAsUser(raw)
+      .catch(() => undefined);
+  });
+
+  ipcMain.on(BROWSER_VIEW_POLICY_CHANNEL, (event, raw: unknown) => {
+    if (!isTrustedBrowserSender(event.sender)) return;
+    const policy = parseBrowserPolicy(raw);
+    if (policy === null) return;
+    browserView()?.setPolicy(policy);
+  });
+
+  ipcMain.on(BROWSER_VIEW_DECIDE_CHANNEL, (event, raw: unknown) => {
+    if (!isTrustedBrowserSender(event.sender)) return;
+    const decision = parseBrowserDecision(raw);
+    if (decision === null) return;
+    void browserView()
+      ?.decideApproval(decision.origin, decision.decision, decision.remember)
+      .catch(() => undefined);
+  });
+
+  ipcMain.handle(BROWSER_VIEW_CLEAR_COOKIES_CHANNEL, async (event): Promise<void> => {
+    if (!isTrustedBrowserSender(event.sender)) return;
+    await browserView()?.clearCookies();
   });
 
   ipcMain.on(BROWSER_VIEW_BOUNDS_CHANNEL, (event, raw: unknown) => {
