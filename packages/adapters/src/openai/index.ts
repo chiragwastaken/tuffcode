@@ -9,6 +9,7 @@ import {
 } from '@tuffcode/contracts';
 import { newId } from '@tuffcode/shared';
 import { planAttachments } from '../attachments.js';
+import { RetryBudget } from '../retry.js';
 import { availableToolOptions } from '../tool-policy.js';
 import {
   OpenAIClient,
@@ -70,7 +71,11 @@ class OpenAIChatAdapter implements AdapterSession {
     if (ctx.signal.aborted) controller.abort();
     else ctx.signal.addEventListener('abort', onAbort, { once: true });
 
-    const turnCtx: TurnContext = { ...ctx, signal: controller.signal };
+    const turnCtx: TurnContext = {
+      ...ctx,
+      signal: controller.signal,
+      retryBudget: ctx.retryBudget ?? new RetryBudget(),
+    };
     const turnId = ctx.turnId;
     this.model = ctx.model;
     this.messages.push({ role: 'user', content: await userContent(text, ctx) });
