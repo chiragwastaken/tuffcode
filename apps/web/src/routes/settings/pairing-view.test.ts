@@ -12,8 +12,6 @@ import {
   pairingBudgetAfterCreate,
   pairingCreateWaitMs,
   pairingErrorMessage,
-  pairingQr,
-  type PairingQr,
   RemoteRequestError,
 } from './pairing-view';
 
@@ -28,14 +26,37 @@ function pairing(overrides: Partial<PairCreateResult> = {}): PairCreateResult {
   };
 }
 
-/** Rasterizes the module matrix and lets an independent decoder read the payload. */
-function decode(qr: PairingQr): string | null {
+interface RenderedQr {
+  size: number;
+  path: string;
+  modules: boolean[][];
+}
+
+/** Reads the symbol the card actually emitted: its viewBox size and its single path. */
+function renderedQr(html: string): RenderedQr {
+  const viewBox = /viewBox="0 0 (\d+) (\d+)"/.exec(html);
+  const path = /<path d="([^"]+)"/.exec(html);
+  if (viewBox === null || path === null) throw new Error('the card rendered no QR');
+  const size = Number(viewBox[1]);
+  const modules = Array.from({ length: size }, () => Array<boolean>(size).fill(false));
+  for (const run of path[1]!.matchAll(/M(\d+) (\d+)h(\d+)v1H(\d+)z/g)) {
+    const x = Number(run[1]);
+    const y = Number(run[2]);
+    const width = Number(run[3]);
+    for (let offset = 0; offset < width; offset += 1) modules[y]![x + offset] = true;
+  }
+  return { size, path: path[1]!, modules };
+}
+
+/** Rasterizes that emitted matrix and lets an independent decoder read the payload. */
+function decodeRendered(html: string): string | null {
+  const { size, modules } = renderedQr(html);
   const scale = 4;
-  const width = qr.size * scale;
+  const width = size * scale;
   const pixels = new Uint8ClampedArray(width * width * 4).fill(255);
-  for (let y = 0; y < qr.size; y += 1) {
-    for (let x = 0; x < qr.size; x += 1) {
-      if (qr.modules[y]?.[x] !== true) continue;
+  for (let y = 0; y < size; y += 1) {
+    for (let x = 0; x < size; x += 1) {
+      if (modules[y]?.[x] !== true) continue;
       for (let dy = 0; dy < scale; dy += 1) {
         for (let dx = 0; dx < scale; dx += 1) {
           const offset = ((y * scale + dy) * width + x * scale + dx) * 4;
@@ -66,27 +87,49 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('pairingQr', () => {
-  it('encodes the absolute pairing URL, not the bare code', () => {
+describe('PairingCard QR', () => {
+  it('encodes the absolute pairing URL in the rendered card', () => {
     const created = pairing();
+    const html = cardHtml(created, START);
 
-    const decoded = decode(pairingQr(created.url));
+    const decoded = decodeRendered(html);
 
     expect(decoded).toBe(created.url);
     expect(decoded).not.toBe(created.code);
     expect(decoded).toContain('/pair?code=');
   });
 
-  it('keeps a quiet zone and changes the symbol when the code changes', () => {
-    const first = pairingQr(pairing().url);
-    const second = pairingQr(
-      pairing({ code: 'WXYZ6789', url: 'http://192.168.1.20:4310/pair?code=WXYZ6789' }).url,
-    );
+  it('keeps a quiet zone, sizes from the matrix, and changes the symbol with the code', () => {
+    const created = pairing();
+    const html = cardHtml(created, START);
+    const first = renderedQr(html);
+    const secondPairing = pairing({
+      code: 'WXYZ6789',
+      url: 'http://192.168.1.20:4310/pair?code=WXYZ6789',
+    });
+    const secondHtml = cardHtml(secondPairing, START);
+    const second = renderedQr(secondHtml);
 
     expect(first.modules[0]?.every((dark) => !dark)).toBe(true);
     expect(first.modules[first.size - 1]?.every((dark) => !dark)).toBe(true);
     expect(first.path).not.toBe(second.path);
-    expect(decode(second)).toBe('http://192.168.1.20:4310/pair?code=WXYZ6789');
+    expect(html).toContain(`width="${first.size * 4}"`);
+    expect(html).toContain(`height="${first.size * 4}"`);
+    expect(decodeRendered(secondHtml)).toBe(secondPairing.url);
+  });
+
+  it('falls back to text when the address cannot fit a QR symbol', () => {
+    const longUrl = `http://192.168.1.20:4310/pair?code=${'A'.repeat(3_000)}`;
+    const created = pairing({ url: longUrl });
+
+    const html = cardHtml(created, START);
+
+    expect(html).not.toContain('<svg');
+    expect(html).not.toContain('Pairing QR code');
+    expect(html).toContain(longUrl);
+    expect(html).toContain(created.code);
+    expect(html).toContain('too long to show as a QR code');
+    expect(html).toContain('Copy link');
   });
 });
 
@@ -146,7 +189,7 @@ describe('pairing refresh', () => {
     expect(before).not.toContain(second.code);
     expect(after).toContain(second.code);
     expect(after).not.toContain(first.code);
-    expect(pairingQr(first.url).path).not.toBe(pairingQr(second.url).path);
+    expect(renderedQr(before).path).not.toBe(renderedQr(after).path);
   });
 
   it('holds the Refresh button until the fixed window frees a slot', () => {

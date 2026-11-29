@@ -1,5 +1,5 @@
 import type { PairCreateResult } from '@tuffcode/contracts';
-import { encode } from 'uqr';
+import { encode, type QrCodeGenerateResult } from 'uqr';
 
 /**
  * Mirrors `PAIRING_CREATE_LIMIT` and `RATE_WINDOW_MS` in `packages/server/src/http.ts`.
@@ -30,16 +30,22 @@ export interface PairingQr {
   size: number;
   /** One SVG path covering every dark module, in module units. */
   path: string;
-  /** Module matrix with the quiet zone, so a decoder can check the payload. */
-  modules: readonly (readonly boolean[])[];
 }
 
 /**
  * Encodes the absolute pairing URL, never the bare code: the claim page only reads
- * `/pair` plus a `code` query (`apps/web/src/pairing.ts`).
+ * `/pair` plus a `code` query (`apps/web/src/pairing.ts`). Returns null when the
+ * address is longer than the largest QR symbol, so a misconfigured address degrades
+ * to the text and Copy link instead of throwing through the settings route.
  */
-export function pairingQr(url: string): PairingQr {
-  const { data, size } = encode(url, { ecc: 'M', border: 4 });
+export function pairingQr(url: string): PairingQr | null {
+  let encoded: QrCodeGenerateResult;
+  try {
+    encoded = encode(url, { ecc: 'M', border: 4 });
+  } catch {
+    return null;
+  }
+  const { data, size } = encoded;
   const runs: string[] = [];
   for (let y = 0; y < size; y += 1) {
     const row = data[y] ?? [];
@@ -54,7 +60,7 @@ export function pairingQr(url: string): PairingQr {
       runs.push(`M${start} ${y}h${x - start}v1H${start}z`);
     }
   }
-  return { size, path: runs.join(''), modules: data };
+  return { size, path: runs.join('') };
 }
 
 export function pairingRemainingMs(expiresAt: string, nowMs: number): number {
