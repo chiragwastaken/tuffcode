@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type {
   PermissionOption,
@@ -273,18 +274,22 @@ describe('stop reasons and prompts', () => {
   });
 
   it('builds text and resource link prompt blocks', () => {
+    // `TurnAttachment.path` is an absolute path inside the worktree, so the fixture has
+    // to be absolute under the host's rules; `C:/work` is only absolute on win32.
+    const workDir = process.platform === 'win32' ? 'C:\\work' : '/work';
+    const workUrl = process.platform === 'win32' ? 'file:///C:/work' : 'file:///work';
     const blocks = buildPromptBlocks('hello', [
-      { path: 'C:/work/a.txt', kind: 'file' },
-      { path: 'C:/work/b.png', kind: 'image', mimeType: 'image/png' },
+      { path: join(workDir, 'a.txt'), kind: 'file' },
+      { path: join(workDir, 'b.png'), kind: 'image', mimeType: 'image/png' },
     ]);
 
     expect(blocks).toEqual([
       { type: 'text', text: 'hello' },
-      { type: 'resource_link', name: 'a.txt', uri: 'file:///C:/work/a.txt' },
+      { type: 'resource_link', name: 'a.txt', uri: `${workUrl}/a.txt` },
       {
         type: 'resource_link',
         name: 'b.png',
-        uri: 'file:///C:/work/b.png',
+        uri: `${workUrl}/b.png`,
         mimeType: 'image/png',
       },
     ]);
