@@ -214,11 +214,8 @@ export type ExtraToolName =
   | 'todo'
   | 'skill'
   | 'web_fetch'
-<<<<<<< HEAD
-  | 'diagnostics';
-=======
+  | 'diagnostics'
   | 'web_search';
->>>>>>> c9a7a09 (feat(search): add the web_search tool with a provider-gated surface)
 
 export type ExtraToolRunner = (
   name: ExtraToolName,

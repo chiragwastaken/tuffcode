@@ -1120,6 +1120,14 @@ describe('classifyExtraTool', () => {
     expect(
       approvalInputFor('web_search', { query: 'brave api quota' }, { webSearchProvider: 'brave' }),
     ).toEqual({ provider: 'brave', query: 'brave api quota' });
+    // A model-supplied provider must not relabel the card: the server's value wins.
+    expect(
+      approvalInputFor(
+        'web_search',
+        { query: 'x', provider: 'exa' },
+        { webSearchProvider: 'brave' },
+      ),
+    ).toEqual({ query: 'x', provider: 'brave' });
     expect(approvalInputFor('web_search', { query: 'q' }, {})).toEqual({ query: 'q' });
     expect(approvalInputFor('bash', { command: 'ls' }, { webSearchProvider: 'brave' })).toEqual({
       command: 'ls',

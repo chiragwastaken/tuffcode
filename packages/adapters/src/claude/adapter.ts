@@ -15,7 +15,7 @@ import {
 } from '@tuffcode/contracts';
 import { TOOL_NAMES, type ToolName } from '@tuffcode/prompt';
 import { newId } from '@tuffcode/shared';
-import { classifyExtraTool, classifyTool } from '../openai/tools.js';
+import { approvalInputFor, classifyExtraTool, classifyTool } from '../openai/tools.js';
 import { redactToolInput } from '../redact.js';
 import {
   availableToolOptions,
@@ -443,7 +443,9 @@ class ClaudeAdapter implements AdapterSession {
       approvalId,
       toolCallId,
       name: toolName,
-      input: redactToolInput(approvalInputFor(toolName, input, toolOptions ?? {})),
+      input: redactToolInput(
+        approvalInputFor(claudeHarnessToolName(toolName) ?? toolName, input, toolOptions ?? {}),
+      ),
     });
     this.deps.logger.debug('claude approval requested', { approvalId, toolName });
 

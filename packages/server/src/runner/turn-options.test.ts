@@ -28,7 +28,15 @@ const ISO = '2026-11-25T10:00:00.000Z';
 class EchoAdapter implements AdapterSession {
   readonly id = 'sess_echo';
   readonly capabilities = { tools: true, approvals: true, resume: false, models: false };
-  readonly serverTools = { subagent: true, extra: true, todo: true, skill: true, webFetch: true, mcp: true };
+  readonly serverTools = {
+    subagent: true,
+    extra: true,
+    todo: true,
+    skill: true,
+    webFetch: true,
+    webSearch: true,
+    mcp: true,
+  };
   readonly contexts: TurnContext[] = [];
   constructor(readonly providerId: string) {}
   async *send(_text: string, ctx: TurnContext): AsyncIterable<AdapterEvent> {

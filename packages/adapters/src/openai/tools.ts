@@ -204,22 +204,16 @@ const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
-<<<<<<< HEAD
   diagnostics: [],
-=======
   web_search: [],
->>>>>>> c9a7a09 (feat(search): add the web_search tool with a provider-gated surface)
 };
 
 /** Tools without an `action` argument; their key argument names what they do. */
 const ACTIONLESS_EXTRA_TOOLS: Partial<Record<ExtraToolName, true>> = {
   skill: true,
   web_fetch: true,
-<<<<<<< HEAD
   diagnostics: true,
-=======
   web_search: true,
->>>>>>> c9a7a09 (feat(search): add the web_search tool with a provider-gated surface)
 };
 
 /**
@@ -240,16 +234,11 @@ export function classifyExtraTool(
     return EXTRA_TOOL_ACTIONS.todo.includes(op) ? 'allow' : 'deny';
   }
   if (name === 'skill') return 'allow';
-<<<<<<< HEAD
   // Reading diagnostics touches nothing in the repository or the network.
   if (name === 'diagnostics') return 'allow';
-  if (name === 'web_fetch') {
-    // A fetch reaches the network and leaves the repository, so ask until full-auto.
-=======
   if (name === 'web_fetch' || name === 'web_search') {
     // A fetch or a search reaches the network and leaves the repository, so ask until
     // full-auto. A search also sends the query to a third party.
->>>>>>> c9a7a09 (feat(search): add the web_search tool with a provider-gated surface)
     if (mode === 'read-only') return 'deny';
     return mode === 'ask' || mode === 'accept-edits' ? 'approve' : 'allow';
   }
@@ -288,7 +277,8 @@ export function approvalInputFor(
 ): Record<string, unknown> | null {
   if (args === null) return null;
   if (name === 'web_search' && options.webSearchProvider !== undefined) {
-    return { provider: options.webSearchProvider, ...args };
+    // The server's provider wins: a model-supplied `provider` must not relabel the card.
+    return { ...args, provider: options.webSearchProvider };
   }
   return args;
 }

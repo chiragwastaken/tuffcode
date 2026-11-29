@@ -428,7 +428,15 @@ describe('rpc registry', () => {
       id: 'sess_rpc',
       providerId: 'prv_test',
       capabilities: { tools: true, approvals: true, resume: false, models: false },
-      serverTools: { subagent: true, extra: true, todo: true, skill: true, webFetch: true, mcp: true },
+      serverTools: {
+        subagent: true,
+        extra: true,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        webSearch: true,
+        mcp: true,
+      },
       send: () => ({
         [Symbol.asyncIterator]: () => ({
           next: async () => {

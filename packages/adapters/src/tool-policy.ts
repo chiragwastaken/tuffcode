@@ -104,13 +104,10 @@ export function isServerToolOffered(name: string, options: TurnToolOptions): boo
       return options.skill;
     case 'web_fetch':
       return options.webFetch;
-<<<<<<< HEAD
     case 'diagnostics':
       return options.diagnostics === true;
-=======
     case 'web_search':
       return options.webSearch;
->>>>>>> c9a7a09 (feat(search): add the web_search tool with a provider-gated surface)
     default:
       return true;
   }

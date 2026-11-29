@@ -255,7 +255,7 @@ describe('extra tool schemas', () => {
     console.log(`extra tool schemas: ${tokens} tokens (${serialized.length} chars)`);
     // Eight schemas since the diagnostics and web_search tools joined; the turn sends
     // only the ones its capabilities enable.
-    expect(tokens).toBeLessThan(1700);
+    expect(tokens).toBeLessThan(2000);
   });
 
   it('keeps every extra schema valid', () => {
