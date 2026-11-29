@@ -1173,7 +1173,7 @@ export function Composer({ thread }: ComposerProps) {
                         data-testid="composer-send-now"
                         size="sm"
                         variant="outline"
-                        disabled={stopping}
+                        disabled={stopping || (pendingSteers.length === 0 && queuedNotice === null)}
                         onClick={() => void sendNow()}
                       >
                         Send now
