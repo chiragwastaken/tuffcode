@@ -13,6 +13,7 @@ import {
   resolveBootstrap,
   type ResolvedBootstrap,
 } from './bootstrap';
+import { invalidateProviderModels } from './components/models/use-provider-models';
 import { applyAppearance, applyTheme } from './components/settings/appearance';
 import { createRpcClient, type RpcClient } from './rpc/client';
 import { RpcProvider } from './rpc/rpc-context';
@@ -48,6 +49,9 @@ function wireClient(client: RpcClient): void {
       applyAppearance(event.payload);
     } else if (event.type === 'providers.updated') {
       useAppStore.setState({ providers: event.payload });
+      // A saved provider, the config tool, or `/reload` can change the stored model
+      // rows. An open picker must not keep the list it cached before that.
+      void invalidateProviderModels(client);
     }
   });
 }
