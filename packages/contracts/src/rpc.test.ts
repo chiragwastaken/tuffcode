@@ -466,6 +466,7 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     },
     result: { turnId: 'turn-1' },
   },
+  'threads.sendNow': { params: { id: 't1' }, result: { turnId: 'turn-1' } },
   'threads.interrupt': { params: { id: 't1' }, result: {} },
   'threads.steer': {
     params: { id: 't1', turnId: 'turn-1', text: 'also check the docs' },
@@ -887,6 +888,7 @@ const expectedMethods: RpcMethod[] = [
   'threads.list',
   'threads.search',
   'threads.send',
+  'threads.sendNow',
   'threads.steer',
   'threads.steerCancel',
   'threads.update',
@@ -973,8 +975,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 97 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(97);
+  it('exposes exactly 98 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(98);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);
