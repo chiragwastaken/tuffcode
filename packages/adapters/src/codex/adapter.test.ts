@@ -361,6 +361,30 @@ describe('createCodexAdapter', () => {
     expect(appFake.kill).toHaveBeenCalledTimes(1);
   });
 
+  it('refuses a custom provider whose env_key is empty', async () => {
+    const appFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>(() => appFake.child);
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccount(appFake, { account: null, userId: null, requiresOpenaiAuth: false });
+    await answerProviders(appFake, {
+      id: 'nvidia',
+      settings: {
+        type: 'customGateway',
+        auth: { mode: 'environmentVariable', envKey: '' },
+      },
+    });
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(AdapterUnavailableError);
+    const hint = (error as AdapterUnavailableError).hint;
+    expect(hint).toContain('names no variable');
+    expect(hint).toContain('nvidia');
+    expect(appFake.kill).toHaveBeenCalledTimes(1);
+  });
+
   it('falls back to codex login status when the CLI cannot answer account/read', async () => {
     const appFake = createFakeChild();
     const loginFake = createFakeChild();
@@ -381,6 +405,29 @@ describe('createCodexAdapter', () => {
     const error = await settled;
     expect(error).toBeInstanceOf(AdapterUnavailableError);
     expect((error as AdapterUnavailableError).hint).toContain('codex login');
+  });
+
+  it('refuses when the login fallback cannot classify the CLI', async () => {
+    const appFake = createFakeChild();
+    const loginFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>((_command, args) =>
+      args[0] === 'login' ? loginFake.child : appFake.child,
+    );
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccountUnsupported(appFake);
+    await waitFor(() => spawn.mock.calls.find((call) => call[1][0] === 'login'));
+
+    loginFake.stderr.write('login status unavailable\n');
+    await flush();
+    loginFake.exit(2);
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(AdapterUnavailableError);
+    expect((error as AdapterUnavailableError).hint).toContain('codex login status');
+    expect(appFake.kill).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a logged in CLI running when the account probe is unavailable', async () => {

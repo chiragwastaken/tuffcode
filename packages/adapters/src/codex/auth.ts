@@ -30,8 +30,9 @@ export const CODEX_LOGIN_REMEDY =
 /**
  * Decide whether the CLI can authenticate a turn from what it reports about the
  * active provider. A provider that supplies its own endpoint and key is not
- * gated on a ChatGPT login; a provider that needs OpenAI auth still is, and a
- * provider whose key variable is missing is refused by name.
+ * gated on a ChatGPT login; a provider that needs OpenAI auth still is. Every
+ * other outcome blocks, so a mode or key this adapter does not understand is
+ * refused instead of being trusted.
  */
 export function decideCodexAuth(
   report: CodexAuthReport,
@@ -42,16 +43,51 @@ export function decideCodexAuth(
   }
 
   const provider = report.provider;
-  if (provider !== null && provider.mode === 'environmentVariable' && provider.envKey !== null) {
-    const value = env[provider.envKey];
-    if (value === undefined || value.trim().length === 0) {
+  if (provider === null) return { state: 'ready' };
+
+  switch (provider.mode) {
+    case 'none':
+    case 'externallyConfigured':
+      return { state: 'ready' };
+    case 'environmentVariable':
+      return environmentKeyDecision(provider, env);
+    default: {
+      const mode = provider.mode === null ? 'not reported' : `"${provider.mode}"`;
       return {
         state: 'blocked',
         message:
           `Codex CLI cannot authenticate model provider "${provider.id}": ` +
-          `${provider.envKey} is not set. Set ${provider.envKey} in the environment that launches Codex.`,
+          `its auth mode is ${mode} and this adapter does not trust it. ` +
+          'Run `codex login` or configure a provider with a known auth mode.',
       };
     }
+  }
+}
+
+/** A provider that reads its key from the environment is ready only when that variable holds a value. */
+function environmentKeyDecision(
+  provider: CodexProviderAuth,
+  env: NodeJS.ProcessEnv,
+): CodexAuthDecision {
+  const envKey = provider.envKey;
+  if (envKey === null) {
+    return {
+      state: 'blocked',
+      message:
+        `Codex CLI cannot authenticate model provider "${provider.id}": ` +
+        'its environmentVariable auth mode names no variable. Set `env_key` on the provider in the Codex config.',
+    };
+  }
+
+  // Only an own string property counts, so an inherited name such as `__proto__` cannot be read.
+  const value = Object.prototype.hasOwnProperty.call(env, envKey) ? env[envKey] : undefined;
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    return {
+      state: 'blocked',
+      message:
+        `Codex CLI cannot authenticate model provider "${provider.id}": ` +
+        `${envKey} is not set. Set ${envKey} in the environment that launches Codex.`,
+    };
   }
 
   return { state: 'ready' };

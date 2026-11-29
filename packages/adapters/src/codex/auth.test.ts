@@ -83,6 +83,60 @@ describe('decideCodexAuth', () => {
     expect(decision.state).toBe('blocked');
   });
 
+  it('refuses an environmentVariable provider that names no variable', () => {
+    const decision = decideCodexAuth(
+      report({
+        requiresOpenaiAuth: false,
+        provider: { id: 'nvidia', mode: 'environmentVariable', envKey: null },
+      }),
+      env,
+    );
+
+    expect(decision.state).toBe('blocked');
+    const message = decision.state === 'blocked' ? decision.message : '';
+    expect(message).toContain('nvidia');
+    expect(message).toContain('names no variable');
+  });
+
+  it('refuses an inherited variable name such as __proto__ without reading it', () => {
+    const decision = decideCodexAuth(
+      report({
+        requiresOpenaiAuth: false,
+        provider: { id: 'nvidia', mode: 'environmentVariable', envKey: '__proto__' },
+      }),
+      {},
+    );
+
+    expect(decision.state).toBe('blocked');
+    expect(decision.state === 'blocked' ? decision.message : '').toContain('__proto__');
+  });
+
+  it('refuses an unknown auth mode and names it', () => {
+    const decision = decideCodexAuth(
+      report({
+        requiresOpenaiAuth: false,
+        provider: { id: 'vendor', mode: 'oauth2', envKey: null },
+      }),
+      env,
+    );
+
+    expect(decision.state).toBe('blocked');
+    expect(decision.state === 'blocked' ? decision.message : '').toContain('oauth2');
+  });
+
+  it('refuses a provider whose auth mode was not reported', () => {
+    const decision = decideCodexAuth(
+      report({
+        requiresOpenaiAuth: false,
+        provider: { id: 'vendor', mode: null, envKey: null },
+      }),
+      env,
+    );
+
+    expect(decision.state).toBe('blocked');
+    expect(decision.state === 'blocked' ? decision.message : '').toContain('not reported');
+  });
+
   it('does not invent a refusal when the provider list is unavailable', () => {
     expect(decideCodexAuth(report({ requiresOpenaiAuth: false }), env)).toEqual({ state: 'ready' });
   });

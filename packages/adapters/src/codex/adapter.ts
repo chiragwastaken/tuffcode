@@ -865,7 +865,9 @@ export async function createCodexAdapter(
  * Decide whether the CLI can authenticate a turn. The app-server resolves
  * `model_provider` itself, so a provider with its own base URL and key is not
  * gated on a ChatGPT login. A CLI too old to answer `account/read` falls back
- * to the `codex login status` probe.
+ * to the `codex login status` probe, and an unclassified probe blocks: the
+ * handshake has already succeeded by the time this runs, so there is no later
+ * step that could catch it.
  */
 async function authDecision(
   adapter: CodexAdapter,
@@ -877,9 +879,19 @@ async function authDecision(
   if (report !== null) return decideCodexAuth(report, env);
 
   const login = await probeLogin(spawnChild, command, env);
-  return login === 'unauthenticated'
-    ? { state: 'blocked', message: 'Codex CLI is not logged in. Run `codex login`.' }
-    : { state: 'ready' };
+  switch (login) {
+    case 'authenticated':
+      return { state: 'ready' };
+    case 'unauthenticated':
+      return { state: 'blocked', message: 'Codex CLI is not logged in. Run `codex login`.' };
+    default:
+      return {
+        state: 'blocked',
+        message:
+          'Codex CLI did not report its login state. Run `codex login status` to check it, ' +
+          'then run `codex login` if it reports signed out.',
+      };
+  }
 }
 
 function mergeEnv(extra: Record<string, string | undefined>): NodeJS.ProcessEnv {
@@ -894,7 +906,7 @@ function mergeEnv(extra: Record<string, string | undefined>): NodeJS.ProcessEnv 
  * Fallback for a CLI that cannot answer `account/read`: probe
  * `codex login status`. Exit code 0 means authenticated; the verified
  * "Not logged in" stderr line means unauthenticated. Anything else (spawn
- * failure, timeout) is unknown and left to the app-server handshake.
+ * failure, timeout, unrecognized stderr) is unknown and blocks the gate.
  */
 async function probeLogin(
   spawnChild: CodexSpawn,
