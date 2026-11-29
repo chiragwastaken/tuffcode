@@ -1,0 +1,85 @@
+import type { MetaIndex, ModelPrice } from '../providers/models-dev.js';
+
+export type CostSource = 'reported' | 'estimated' | 'unknown';
+
+/** The five token counts persisted per turn. Cache and reasoning are optional. */
+export interface UsageCounts {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
+  reasoningOutputTokens?: number;
+}
+
+export interface CostEstimate {
+  /** Null when the price is unknown. Never 0 for an unknown model. */
+  usd: number | null;
+  source: CostSource;
+}
+
+export interface CacheSavings {
+  /** Null when the price is unknown. */
+  usd: number | null;
+  source: 'estimated' | 'unknown';
+}
+
+const PER_MILLION = 1_000_000;
+
+/**
+ * Exact id, then the bare id (the last path segment), then the bare id without a routing
+ * tag such as `:free`. Returns null when no entry carries a price.
+ */
+export function resolvePrice(index: MetaIndex, modelId: string): ModelPrice | null {
+  const exact = modelId.trim().toLowerCase();
+  if (exact.length === 0) return null;
+  const bare = exact.split('/').at(-1) ?? exact;
+  const tagStripped = bare.replace(/:[^/:]+$/, '');
+  for (const candidate of [exact, bare, tagStripped]) {
+    if (candidate.length === 0) continue;
+    const price = index[candidate]?.p;
+    if (price !== undefined) return price;
+  }
+  return null;
+}
+
+/**
+ * Estimates USD from the five counts. `inputTokens` is the full input count, so the
+ * cached part is charged at the cache-read price and the remainder at the input price.
+ * A reported adapter cost wins and is returned as-is, never added to the estimate.
+ * An unknown price yields `{ usd: null, source: 'unknown' }`, not zero.
+ */
+export function estimateCost(
+  index: MetaIndex,
+  modelId: string,
+  usage: UsageCounts,
+  reportedUsd?: number | null,
+): CostEstimate {
+  if (typeof reportedUsd === 'number' && Number.isFinite(reportedUsd) && reportedUsd >= 0) {
+    return { usd: reportedUsd, source: 'reported' };
+  }
+  const price = resolvePrice(index, modelId);
+  if (price === null) return { usd: null, source: 'unknown' };
+
+  const cached = usage.cachedInputTokens ?? 0;
+  const uncachedInput = Math.max(0, usage.inputTokens - cached);
+  const output = usage.outputTokens + (usage.reasoningOutputTokens ?? 0);
+  const usd =
+    (uncachedInput * price.input +
+      cached * price.cacheRead +
+      (usage.cacheWriteInputTokens ?? 0) * price.cacheWrite +
+      output * price.output) /
+    PER_MILLION;
+  return { usd, source: 'estimated' };
+}
+
+/**
+ * USD saved by reading the cached input at the cache price instead of the full input
+ * price. An unknown price yields null rather than a zero saving.
+ */
+export function cacheSavings(index: MetaIndex, modelId: string, usage: UsageCounts): CacheSavings {
+  const price = resolvePrice(index, modelId);
+  if (price === null) return { usd: null, source: 'unknown' };
+  const cached = usage.cachedInputTokens ?? 0;
+  const savedPerToken = Math.max(0, price.input - price.cacheRead);
+  return { usd: (cached * savedPerToken) / PER_MILLION, source: 'estimated' };
+}
