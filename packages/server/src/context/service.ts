@@ -52,7 +52,11 @@ export function measureContext(
           ? { ...section, tokens: section.tokens + extraImages }
           : section,
       );
-  const messages = all.filter((message) => message.id !== options.excludeMessageId);
+  // A compact digest is a `system` row the timeline shows. The model never receives
+  // it, so the estimate must not charge for it either.
+  const messages = all.filter(
+    (message) => message.id !== options.excludeMessageId && message.role !== 'system',
+  );
   const harnessHistory = harnessToolOutputs(
     repos.events.since(thread.id, 0, HARNESS_HISTORY_EVENT_LIMIT),
   );

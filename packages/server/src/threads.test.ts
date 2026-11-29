@@ -315,4 +315,67 @@ describe('threads service', () => {
     expect(result.removed).toBe(1);
     expect(await readStoredAttachment(id)).toBeNull();
   });
+
+  it('leaves the digest row a reload reads and never touches the event log', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    for (let index = 0; index < COMPACT_KEEP_MESSAGES + 3; index += 1) {
+      const turnId = `turn_${index}`;
+      ctx.repos.messages.add({
+        id: `msg_${turnId}_user`,
+        threadId: thread.id,
+        role: 'user',
+        content: `prompt ${index}`,
+        createdAt: new Date(base + index * 2).toISOString(),
+      });
+      ctx.repos.messages.add({
+        id: `msg_${turnId}_assistant`,
+        threadId: thread.id,
+        role: 'assistant',
+        content: `answer ${index}`,
+        createdAt: new Date(base + index * 2 + 1).toISOString(),
+      });
+      ctx.repos.events.append(
+        thread.id,
+        'turn.finished',
+        { type: 'turn.finished', turnId, reason: 'complete' },
+        new Date(base + index * 2 + 1).toISOString(),
+      );
+    }
+    const eventsBefore = ctx.repos.events.since(thread.id, 0, 100);
+
+    const result = await compactThread(ctx.repos, thread.id);
+
+    expect(result.removed).toBe(14);
+    const rows = ctx.repos.messages.list(thread.id);
+    // A reload calls messages.list again, so the digest has to be a stored row.
+    expect(rows).toHaveLength(COMPACT_KEEP_MESSAGES + 1);
+    const digest = rows.find((message) => message.role === 'system');
+    expect(digest?.content).toContain('Compacted 14 earlier messages.');
+    expect(digest?.content).toContain('- user: prompt 0');
+    expect(rows.filter((message) => message.role === 'user').map((message) => message.content)).toEqual([
+      'prompt 7',
+      'prompt 8',
+      'prompt 9',
+      'prompt 10',
+    ]);
+    // The renderer hides the folded turns; the log itself stays append-only.
+    expect(ctx.repos.events.since(thread.id, 0, 100)).toEqual(eventsBefore);
+  });
+
+  it('treats an empty or short thread as a no-op', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+
+    expect(await compactThread(ctx.repos, thread.id)).toEqual({ removed: 0, kept: 0 });
+
+    ctx.repos.messages.add({
+      id: 'msg_turn_1_user',
+      threadId: thread.id,
+      role: 'user',
+      content: 'only message',
+      createdAt: new Date().toISOString(),
+    });
+    expect(await compactThread(ctx.repos, thread.id)).toEqual({ removed: 0, kept: 1 });
+    expect(ctx.repos.messages.list(thread.id).map((message) => message.role)).toEqual(['user']);
+  });
 });

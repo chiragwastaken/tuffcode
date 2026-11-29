@@ -47,7 +47,7 @@ function message(overrides: Partial<LocalUserMessage> = {}): LocalUserMessage {
 
 function persisted(
   id: string,
-  role: 'user' | 'assistant',
+  role: 'user' | 'assistant' | 'system',
   content: string,
   createdAt: string,
   threadId = 'thread-1',
@@ -648,6 +648,95 @@ describe('turn ordering', () => {
       'tool',
       'Answer',
     ]);
+  });
+});
+
+describe('compacted transcript', () => {
+  const digest = [
+    'Compacted 3 earlier messages.',
+    '- user: first prompt',
+    '- assistant: first answer',
+    '- user: second prompt',
+  ].join('\n');
+
+  /**
+   * The rows a compact leaves behind: one system digest, the retained tail, and the
+   * untouched event log. The cut lands between turn-2's prompt and its answer, which
+   * is exactly how `compactThread` slices the rows.
+   */
+  function compactedSnapshot() {
+    return {
+      messages: [
+        persisted('msg_turn-2_assistant', 'assistant', 'second answer', '2026-01-01T00:00:06.000Z'),
+        persisted('msg_turn-3_user', 'user', 'third prompt', '2026-01-01T00:00:07.000Z'),
+        persisted('msg_turn-3_assistant', 'assistant', 'third answer', '2026-01-01T00:00:08.000Z'),
+        persisted('msg_compact_1', 'system', digest, '2026-01-01T00:00:09.000Z'),
+      ],
+      events: [
+        event(1, { type: 'turn.started', turnId: 'turn-1' }, '2026-01-01T00:00:01.000Z'),
+        event(
+          2,
+          {
+            type: 'tool.started',
+            turnId: 'turn-1',
+            toolCallId: 'c1',
+            name: 'read_file',
+            input: { path: 'a.ts' },
+          },
+          '2026-01-01T00:00:02.000Z',
+        ),
+        event(
+          3,
+          { type: 'tool.finished', turnId: 'turn-1', toolCallId: 'c1', output: 'ok', isError: false },
+          '2026-01-01T00:00:02.500Z',
+        ),
+        event(4, { type: 'text.delta', turnId: 'turn-1', text: 'first answer' }, '2026-01-01T00:00:03.000Z'),
+        event(5, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }, '2026-01-01T00:00:04.000Z'),
+        event(6, { type: 'text.delta', turnId: 'turn-2', text: 'second answer' }, '2026-01-01T00:00:05.000Z'),
+        event(7, { type: 'turn.finished', turnId: 'turn-2', reason: 'complete' }, '2026-01-01T00:00:06.000Z'),
+        event(8, { type: 'text.delta', turnId: 'turn-3', text: 'third answer' }, '2026-01-01T00:00:07.500Z'),
+        event(9, { type: 'turn.finished', turnId: 'turn-3', reason: 'complete' }, '2026-01-01T00:00:08.500Z'),
+      ],
+    };
+  }
+
+  it('shows the digest above the kept rows and hides every folded turn', () => {
+    const snapshot = compactedSnapshot();
+    const items = groupTimeline({ ...snapshot, userMessages: [], approvals: {} });
+
+    expect(items.map((item) => item.kind)).toEqual(['summary', 'user', 'assistant']);
+    const summary = items[0];
+    if (summary?.kind !== 'summary') throw new Error('Expected a summary row.');
+    expect(summary.text).toBe(digest);
+
+    // A folded turn keeps its events, so its answer and tools must not survive the
+    // loss of its prompt. The digest sits first even though it was written last.
+    const turns = items.flatMap((item) =>
+      'turnId' in item && item.turnId !== null ? [item.turnId] : [],
+    );
+    expect([...new Set(turns)]).toEqual(['turn-3']);
+    expect(items.some((item) => item.kind === 'tool' || item.kind === 'tool-group')).toBe(false);
+
+    const blocks = foldTurnSteps(groupTurnBlocks(items));
+    expect(blocks.map((block) => block.kind)).toEqual(['summary', 'user', 'final']);
+  });
+
+  it('renders the same transcript from the serialized rows a reload reads', () => {
+    const snapshot = compactedSnapshot();
+    const live = groupTimeline({ ...snapshot, userMessages: [], approvals: {} });
+
+    // A reload replays the stored messages and every event from seq 0 with no local
+    // echoes, so the digest has to come from the database rows alone.
+    const reloaded = JSON.parse(JSON.stringify(snapshot)) as typeof snapshot;
+    const again = groupTimeline({
+      events: reloaded.events,
+      messages: reloaded.messages,
+      userMessages: [],
+      approvals: {},
+    });
+
+    expect(again).toEqual(live);
+    expect(again[0]?.kind).toBe('summary');
   });
 });
 

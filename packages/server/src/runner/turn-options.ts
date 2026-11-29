@@ -208,6 +208,10 @@ function collapse(text: string): string {
  * first, because their lines are tiny and a lost child id costs a whole report; the
  * oldest children are dropped only when the children alone exceed the budget. Returns
  * null when there is nothing to replay.
+ *
+ * `tool` rows are raw output the digest would truncate into noise, and `system` rows
+ * are the compact digest, which is a display summary rather than a prompt, so neither
+ * is replayed to the model.
  */
 export function buildHandoffDigest(
   messages: readonly Message[],
@@ -228,7 +232,7 @@ export function buildHandoffDigest(
   const lines: string[] = [];
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
-    if (message === undefined || message.role === 'tool') continue;
+    if (message === undefined || message.role === 'tool' || message.role === 'system') continue;
     const text = collapse(message.content);
     if (text.length === 0) continue;
     const line = `- ${message.role}: ${text}`;

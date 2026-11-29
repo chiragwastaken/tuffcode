@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   FilePenLine,
+  History,
   Info,
   Pencil,
   RotateCcw,
@@ -30,7 +31,13 @@ import {
 import { useActionPorts } from '../menu/action-context';
 import { useContextMenuTrigger } from '../menu/Menu';
 import { SubagentGroupRow, SubagentRow } from '../subagents/SubagentRows';
-import { type AssistantItem, type NoticeItem, type ToolItem, type UserItem } from './grouping';
+import {
+  type AssistantItem,
+  type NoticeItem,
+  type SummaryItem,
+  type ToolItem,
+  type UserItem,
+} from './grouping';
 import { MessageActions } from './message-actions';
 import {
   blockCopyText,
@@ -927,5 +934,18 @@ export function SubagentGroupRowBlock({ block }: { block: SubagentGroupBlock }) 
       onOpen={actions.open}
       onStop={actions.stop}
     />
+/** The compact digest: what a folded stretch of the transcript became. */
+export function SummaryRow({ item }: { item: SummaryItem }) {
+  return (
+    <div
+      data-testid="compact-summary"
+      className="flex items-start gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs leading-5 text-muted-foreground"
+    >
+      <History aria-hidden="true" strokeWidth={1.75} className="mt-0.5 size-3.5 shrink-0" />
+      <div className="min-w-0">
+        <p className="font-medium text-foreground">Compacted history</p>
+        <p className="mt-0.5 whitespace-pre-line break-words">{item.text}</p>
+      </div>
+    </div>
   );
 }

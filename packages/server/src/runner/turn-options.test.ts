@@ -81,6 +81,18 @@ describe('handoff digest', () => {
     expect(digest.length).toBeLessThan(1000);
   });
 
+  it('never replays the compact digest row, which is a display summary', () => {
+    const digest =
+      buildHandoffDigest([
+        message('user', 'earlier prompt', 0),
+        message('system', 'Compacted 2 earlier messages.', 1),
+        message('assistant', 'earlier answer', 2),
+      ]) ?? '';
+    expect(digest).toContain('earlier prompt');
+    expect(digest).toContain('earlier answer');
+    expect(digest).not.toContain('Compacted');
+  });
+
   it('keeps one line per child so a compaction cannot lose a report', () => {
     const messages = Array.from({ length: 40 }, (_, index) =>
       message(

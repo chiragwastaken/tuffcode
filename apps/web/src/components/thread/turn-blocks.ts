@@ -3,6 +3,7 @@ import {
   type ApprovalItem,
   type NoticeItem,
   type SubagentItem,
+  type SummaryItem,
   type TimelineItem,
   type ToolItem,
   type UserItem,
@@ -78,6 +79,13 @@ export interface SubagentGroupBlock {
   children: SubagentItem[];
 }
 
+/** The digest a compact wrote, rendered above the rows it kept. */
+export interface SummaryBlock {
+  kind: 'summary';
+  key: string;
+  item: SummaryItem;
+}
+
 /**
  * The pre-answer work of one finished turn: every reasoning, prose and tool block
  * that came before the answer, folded under one disclosure row. Only those kinds
@@ -104,6 +112,7 @@ export type TimelineBlock =
   | NoticeBlock
   | SubagentBlock
   | SubagentGroupBlock
+  | SummaryBlock
   | StepsBlock;
 
 /** Milliseconds between two ISO timestamps, or null when either is unusable. */
@@ -449,6 +458,10 @@ export function groupTurnBlocks(items: readonly TimelineItem[]): TimelineBlock[]
       }
       case 'subagent-group': {
         blocks.push({ kind: 'subagent-group', key: item.key, children: item.children });
+        break;
+      }
+      case 'summary': {
+        blocks.push({ kind: 'summary', key: item.key, item });
         break;
       }
     }

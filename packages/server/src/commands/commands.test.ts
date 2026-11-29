@@ -422,6 +422,26 @@ describe('commands.run', () => {
     expect(harness.disposed).toEqual([]);
   });
 
+  it('reports a short thread as nothing to compact instead of failing', async () => {
+    const empty = await harness.run('/compact');
+    expect(empty.kind).toBe('text');
+    if (empty.kind === 'text') expect(empty.text).toContain('Nothing to compact');
+
+    ctx.repos.messages.add({
+      id: 'msg_turn_1_user',
+      threadId: harness.threadId,
+      role: 'user',
+      content: 'one message',
+      createdAt: new Date().toISOString(),
+    });
+    const short = await harness.run('/compact');
+    expect(short.kind).toBe('text');
+    if (short.kind === 'text') expect(short.text).toContain('Nothing to compact');
+    expect(ctx.repos.messages.list(harness.threadId).map((message) => message.role)).toEqual([
+      'user',
+    ]);
+  });
+
   it('lists commands and skills for /help and explains one command', async () => {
     writeCommand(harness.repo, 'deploy.md', commandFile('deploy', 'Deploy the app', '[env]'));
     const all = await harness.run('/help');
