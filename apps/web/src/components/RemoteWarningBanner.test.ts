@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
-  clearRemoteWarningOnSettingsChange,
+  applyRemoteSettingsChange,
+  clearRemoteWarningOnOpen,
+  dismissRemoteWarning,
   getRemoteWarningState,
   INITIAL_REMOTE_WARNING_STATE,
   publishRemoteWarning,
@@ -118,20 +120,58 @@ describe('replayed warnings and clearing', () => {
     );
   });
 
-  it('clears the published banner when the remote settings change, not otherwise', () => {
+  const BASE = {
+    enabled: true,
+    bindHost: '0.0.0.0',
+    port: 4310,
+    publicUrl: '',
+    allowedOrigins: [],
+    allowInsecureLan: false,
+  };
+
+  it('does not clear a live bind failure when a non-listener field changes', () => {
     publishRemoteWarning({ code: 'remote-bind-failed', message: BIND });
-    const same = { enabled: true, bindHost: '0.0.0.0', port: 4310 };
-    clearRemoteWarningOnSettingsChange(
-      same as never,
-      { enabled: true, bindHost: '0.0.0.0', port: 4310 } as never,
-    );
+
+    applyRemoteSettingsChange(BASE, { ...BASE, publicUrl: 'https://box.ts.net' });
     expect(getRemoteWarningState().warning).not.toBeNull();
 
-    clearRemoteWarningOnSettingsChange(
-      same as never,
-      { enabled: true, bindHost: '0.0.0.0', port: 4311 } as never,
-    );
+    applyRemoteSettingsChange(BASE, { ...BASE, allowedOrigins: ['http://192.168.1.20:4310'] });
+    expect(getRemoteWarningState().warning).not.toBeNull();
+
+    applyRemoteSettingsChange(BASE, { ...BASE, allowInsecureLan: true });
+    expect(getRemoteWarningState().warning).not.toBeNull();
+  });
+
+  it('clears a live bind failure when the listener rebinds', () => {
+    publishRemoteWarning({ code: 'remote-bind-failed', message: BIND });
+    applyRemoteSettingsChange(BASE, { ...BASE, port: 4311 });
     expect(getRemoteWarningState().warning).toBeNull();
+
+    publishRemoteWarning({ code: 'remote-bind-failed', message: BIND });
+    applyRemoteSettingsChange(BASE, { ...BASE, enabled: false });
+    expect(getRemoteWarningState().warning).toBeNull();
+  });
+
+  it('clears a firewall hint when publicUrl changes, and nothing else', () => {
+    publishRemoteWarning({ code: 'remote-firewall-hint', message: 'hint' });
+
+    applyRemoteSettingsChange(BASE, { ...BASE, allowInsecureLan: true });
+    expect(getRemoteWarningState().warning?.code).toBe('remote-firewall-hint');
+
+    applyRemoteSettingsChange(BASE, { ...BASE, publicUrl: 'https://box.ts.net' });
+    expect(getRemoteWarningState().warning).toBeNull();
+  });
+
+  it('clears a non-dismissed warning on socket open and leaves a dismissed one', () => {
+    publishRemoteWarning({ code: 'remote-bind-failed', message: BIND });
+    clearRemoteWarningOnOpen();
+    expect(getRemoteWarningState().warning).toBeNull();
+
+    publishRemoteWarning({ code: 'remote-bind-failed', message: BIND });
+    dismissRemoteWarning();
+    clearRemoteWarningOnOpen();
+    expect(getRemoteWarningState().warning).not.toBeNull();
+    expect(getRemoteWarningState().dismissed).toBe(true);
   });
 
   it('hides the banner on a paired phone but keeps it on the desktop', () => {

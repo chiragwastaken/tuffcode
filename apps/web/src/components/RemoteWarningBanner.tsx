@@ -1,4 +1,9 @@
-import type { RemoteSettings, ServerEvent } from '@tuffcode/contracts';
+import {
+  remoteHintChanged,
+  remoteListenerChanged,
+  type RemoteSettings,
+  type ServerEvent,
+} from '@tuffcode/contracts';
 import { Button } from '@tuffcode/ui';
 import { useSyncExternalStore } from 'react';
 import { useAppStore } from '../store/app-store';
@@ -84,16 +89,32 @@ export function clearRemoteWarning(): void {
 }
 
 /**
- * A settings event that changes the remote object means the listener was reconfigured,
- * so a banner about the old configuration is stale. A failed reconfigure emits its own
- * `remote-reconfigure-failed` frame, so clearing here cannot hide a real failure.
+ * A socket opened. The replay that follows decides the outcome: a still-live warning
+ * re-arms it, and an empty ring leaves it cleared. A dismissed warning is left alone so
+ * the replay's identical frame cannot undo the dismissal.
  */
-export function clearRemoteWarningOnSettingsChange(
+export function clearRemoteWarningOnOpen(): void {
+  if (state.warning === null || state.dismissed) return;
+  publish(INITIAL_REMOTE_WARNING_STATE);
+}
+
+/**
+ * A settings event. Only the fields that actually rebind the listener clear a failure;
+ * `publicUrl`, `allowedOrigins` and `allowInsecureLan` leave a live bind failure alone.
+ * A failed rebind emits its own `remote-reconfigure-failed`, so clearing cannot hide one.
+ * The firewall hint is about the address phones use, so only a `publicUrl` change clears it.
+ */
+export function applyRemoteSettingsChange(
   previous: RemoteSettings | undefined,
-  next: RemoteSettings | undefined,
+  next: RemoteSettings,
 ): void {
-  if (JSON.stringify(previous) === JSON.stringify(next)) return;
-  clearRemoteWarning();
+  if (remoteListenerChanged(previous, next)) {
+    if (state.warning !== null) publish(INITIAL_REMOTE_WARNING_STATE);
+    return;
+  }
+  if (remoteHintChanged(previous, next) && state.warning?.code === 'remote-firewall-hint') {
+    publish(INITIAL_REMOTE_WARNING_STATE);
+  }
 }
 
 /**

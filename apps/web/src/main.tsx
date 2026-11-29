@@ -14,7 +14,8 @@ import {
   type ResolvedBootstrap,
 } from './bootstrap';
 import {
-  clearRemoteWarningOnSettingsChange,
+  applyRemoteSettingsChange,
+  clearRemoteWarningOnOpen,
   publishRemoteWarning,
   RemoteWarningBanner,
 } from './components/RemoteWarningBanner';
@@ -41,6 +42,9 @@ function ThemedToaster() {
 function wireClient(client: RpcClient): void {
   client.onStatus((status) => {
     useAppStore.getState().setConnection(status);
+    // The replay frames follow the open, so clearing here lets them decide the outcome
+    // instead of leaving a warning from a previous server on screen.
+    if (status === 'open') clearRemoteWarningOnOpen();
   });
 
   client.onEvent((event) => {
@@ -52,9 +56,9 @@ function wireClient(client: RpcClient): void {
       state.setSettings(event.payload);
       applyTheme(event.payload.theme);
       applyAppearance(event.payload);
-      // A listener that was reconfigured or turned off resolves the old failure, and a
-      // failed reconfigure emits its own fresh warning, so clearing cannot hide one.
-      clearRemoteWarningOnSettingsChange(previousRemote, event.payload.remote);
+      // Only a rebind or a publicUrl change can make the banner stale; the shared
+      // predicates are the same ones the server rebinds on.
+      applyRemoteSettingsChange(previousRemote, event.payload.remote);
     } else if (event.type === 'providers.updated') {
       useAppStore.setState({ providers: event.payload });
     } else if (event.type === 'server.warning') {

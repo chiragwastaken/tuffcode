@@ -669,6 +669,56 @@ describe('websocket transport', () => {
     expect(desktopCodes.slice(-4)).toEqual([...desktopOnly, 'other']);
   });
 
+  it('does not broadcast the desktop listener warnings to a paired phone live', async () => {
+    const server = await boot(true);
+    const token = await pairDevice(server);
+    const desktopOnly = [
+      'remote-bind-failed',
+      'remote-reconfigure-failed',
+      'remote-firewall-hint',
+    ];
+
+    const phone = await openSocketWithHeaders(remoteSocketUrl(server), {
+      cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    sockets.push(phone);
+    const phoneFrames: Frame[] = [];
+    phone.on('message', (data) => phoneFrames.push(parseFrame(data)));
+    const desktop = await openCollecting(`ws://127.0.0.1:${server.port}/ws`, [
+      `tuffcode.bearer.${server.token}`,
+    ]);
+    sockets.push(desktop.socket);
+
+    // Drain the handshake replay so only live frames are left in the collectors.
+    expect((await rpc(phone, 'live-phone-1', 'app.health', {})).ok).toBe(true);
+    expect((await rpc(desktop.socket, 'live-desktop-1', 'app.health', {})).ok).toBe(true);
+    phoneFrames.length = 0;
+    desktop.frames.length = 0;
+
+    for (const code of desktopOnly) {
+      server.bus.emit({
+        kind: 'event',
+        type: 'server.warning',
+        payload: { message: `${code} live`, code },
+      });
+    }
+    server.bus.emit({
+      kind: 'event',
+      type: 'server.warning',
+      payload: { message: 'a live warning that is not desktop-only', code: 'other' },
+    });
+
+    expect((await rpc(phone, 'live-phone-2', 'app.health', {})).ok).toBe(true);
+    expect((await rpc(desktop.socket, 'live-desktop-2', 'app.health', {})).ok).toBe(true);
+
+    const codes = (frames: Frame[]) =>
+      frames
+        .filter((frame) => frame.type === 'server.warning')
+        .map((frame) => (frame.payload as { code?: string }).code);
+    expect(codes(phoneFrames)).toEqual(['other']);
+    expect(codes(desktop.frames)).toEqual([...desktopOnly, 'other']);
+  });
+
   it('broadcasts server events to connected clients', async () => {
     const server = await boot();
     const socket = await openSocket(`ws://127.0.0.1:${server.port}/ws`, [
