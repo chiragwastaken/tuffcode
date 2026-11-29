@@ -60,6 +60,23 @@ jobs:
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         run: pnpm --filter @tuffcode/desktop run build:win
 
+      # A release must not ship an unsigned installer when signing is
+      # configured. Without CSC_LINK an unsigned build is the expected state, so
+      # the check only fires when the secret is present. Same check as the
+      # nightly's installer step.
+      - name: Assert the installer is signed when signing is configured
+        shell: pwsh
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+        run: |
+          $installer = Get-ChildItem apps/desktop/dist/Tuffcode-Setup-*.exe | Select-Object -First 1
+          if (-not $installer) { throw "no Tuffcode-Setup-*.exe in apps/desktop/dist" }
+          $status = (Get-AuthenticodeSignature -FilePath $installer.FullName).Status
+          Write-Host "installer $($installer.Name) signature $status, CSC_LINK configured: $([bool]$env:CSC_LINK)"
+          if ($env:CSC_LINK -and $status -ne 'Valid') {
+            throw "CSC_LINK is set but the installer signature status is $status"
+          }
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -257,6 +274,14 @@ jobs:
             awk '/^[[:space:]]*- url:/{ url = $3 } /^[[:space:]]+sha512:/{ if (url != "") { print url, $2; url = "" } }' "$1"
           }
 
+          # An entry whose sha512 line is absent entirely never reaches pairs(),
+          # so it would be neither counted nor rejected. Counting the url lines
+          # is what makes "every entry is checked" true: a manifest that names
+          # two files but verifies one has to fail.
+          declared() {
+            awk '/^[[:space:]]*- url:/{ n++ } END { print n + 0 }' "$1"
+          }
+
           verify_manifest() {
             manifest=$1
             if [ ! -f "$manifest" ]; then
@@ -286,6 +311,11 @@ jobs:
                 return 1
               fi
             done < <(pairs "$manifest")
+            declared_count=$(declared "$manifest")
+            if [ "$declared_count" -ne "$count" ]; then
+              echo "::error::$manifest lists $declared_count file(s) but only $count were verified"
+              return 1
+            fi
             if [ "$count" -eq 0 ]; then
               echo "::error::$manifest lists no files"
               return 1
