@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { newId, normalizePath, toLongPath } from '@tuffcode/shared';
 import { spawn, type IPty } from 'node-pty';
 import type { Repos } from '../db/repos/index.js';
@@ -37,6 +37,8 @@ interface Session extends TerminalSessionInfo {
 }
 
 const KILL_TIMEOUT_MS = 2_000;
+/** How long a POSIX shell gets to act on SIGHUP before its session is killed. */
+const HANGUP_GRACE_MS = 500;
 const SHELL_EXIT_NOTICE = '\r\n[tuffcode] shell exited before producing output\r\n';
 
 /**
@@ -97,33 +99,130 @@ function runTaskkill(pid: number): Promise<void> {
   });
 }
 
-/** Resolves when the pty reports its exit, bounded so shutdown cannot hang. */
-function waitForExit(session: Session): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, KILL_TIMEOUT_MS);
-    timer.unref();
-    void session.exited.then(() => {
-      clearTimeout(timer);
-      resolve();
-    });
+/**
+ * Resolves true when the pty reports its exit, or false once `timeoutMs` passes
+ * without one, so shutdown stays bounded when a child refuses to die.
+ */
+function waitForExit(session: Session, timeoutMs = KILL_TIMEOUT_MS): Promise<boolean> {
+  const { promise, resolve } = Promise.withResolvers<boolean>();
+  const timer = setTimeout(() => resolve(false), timeoutMs);
+  timer.unref();
+  void session.exited.then(() => {
+    clearTimeout(timer);
+    resolve(true);
   });
+  return promise;
 }
 
 /**
- * Sweeps the process tree with `taskkill /T /F` while the shell pid still exists,
- * then closes the pty. Killing the pty first would destroy the tree root before
- * taskkill could find it, so grandchildren (watchers, dev servers) would survive.
- * node-pty defers `kill` until the shell is ready, so the wait for the real exit
- * keeps `close` honest even when the tab closes before the first prompt.
+ * Pids in the session led by `sid`, or null when the system cannot list them.
+ * `forkpty` calls `setsid`, so the shell is a session leader and every job it
+ * starts shares the session id, including jobs an interactive shell puts in
+ * their own process group. Reads `/proc` on Linux; elsewhere asks `ps` for the
+ * same id.
+ */
+async function sessionPids(sid: number): Promise<number[] | null> {
+  if (process.platform === 'linux') {
+    let entries: string[];
+    try {
+      entries = readdirSync('/proc');
+    } catch {
+      return null;
+    }
+    const pids: number[] = [];
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) continue;
+      try {
+        const stat = readFileSync(`/proc/${entry}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        if (fields[3] === String(sid)) pids.push(Number(entry));
+      } catch {
+        // The process exited between the listing and the read.
+      }
+    }
+    return pids;
+  }
+  const { promise, resolve } = Promise.withResolvers<number[] | null>();
+  execFile('ps', ['-A', '-o', 'pid=,sess='], { timeout: KILL_TIMEOUT_MS }, (error, stdout) => {
+    if (error !== null) {
+      resolve(null);
+      return;
+    }
+    resolve(
+      stdout.split('\n').flatMap((line) => {
+        const [pid, session] = line.trim().split(/\s+/);
+        return Number(session) === sid ? [Number(pid)] : [];
+      }),
+    );
+  });
+  return promise;
+}
+
+/**
+ * Force-kills the shell and every process in its pty session. Neither the shell
+ * pid nor its process group is the whole tree: an interactive shell gives each
+ * job its own group, and a shell that exits does not always hang up its jobs.
+ * A job can also fork between the scan and the signal, so the sweep runs twice
+ * and the second scan sees that child. When the session cannot be listed, the
+ * shell's process group is signalled instead, which still takes the shell and
+ * its foreground pipeline down.
+ */
+async function killSessionTree(sid: number): Promise<void> {
+  let listed = false;
+  for (let pass = 0; pass < 2; pass += 1) {
+    const pids = await sessionPids(sid);
+    if (pids === null) break;
+    listed = true;
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already exited.
+      }
+    }
+  }
+  if (!listed) {
+    try {
+      process.kill(-sid, 'SIGKILL');
+    } catch {
+      // No process group left to signal.
+    }
+  }
+}
+
+/**
+ * Closes a pty and ends its process tree. Windows sweeps the tree with
+ * `taskkill /T /F` while the shell pid still exists, then closes the pty:
+ * killing the pty first would destroy the tree root before taskkill could find
+ * it. On POSIX the shell gets a moment to hang up its jobs on SIGHUP, then the
+ * pty's whole session is killed and the shell's exit is awaited. SIGHUP alone is
+ * not enough: a shell can swallow the first hangup or exit without forwarding it,
+ * and either way its jobs would outlive the tab.
  */
 async function killSession(session: Session): Promise<void> {
   session.closing = true;
   const pid = session.pty.pid;
-  if (process.platform === 'win32' && pid > 0) await runTaskkill(pid);
-  try {
-    session.pty.kill();
-  } catch {
-    // Already exited.
+  if (process.platform === 'win32') {
+    if (pid > 0) await runTaskkill(pid);
+    try {
+      session.pty.kill();
+    } catch {
+      // Already exited.
+    }
+  } else if (pid > 0) {
+    try {
+      process.kill(pid, 'SIGHUP');
+    } catch {
+      // Already exited.
+    }
+    await waitForExit(session, HANGUP_GRACE_MS);
+    await killSessionTree(pid);
+  } else {
+    try {
+      session.pty.kill();
+    } catch {
+      // Already exited.
+    }
   }
   await waitForExit(session);
 }

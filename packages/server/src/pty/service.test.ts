@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Thread } from '@tuffcode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -330,6 +330,45 @@ describe('TerminalService', () => {
     'round-trips a token through the resolved POSIX shell',
     async () => {
       await roundTrip('thr_posix', resolveShell(null));
+    },
+    ROUND_TRIP_TIMEOUT_MS,
+  );
+
+  it.runIf(!isWindows)(
+    'kills a background job when the shell ignores the hangup',
+    async () => {
+      const worktree = join(ctx.env.root, 'wt-session-kill');
+      mkdirSync(worktree, { recursive: true });
+      addThread(ctx, 'thr_session_kill', worktree);
+      // A shell that survives SIGHUP and puts its job in its own process group,
+      // the shape of a dev server. Neither the shell pid nor its group holds the
+      // whole tree: only the pty's session does, so close must sweep the session.
+      const shell = join(ctx.env.root, 'hup-ignoring-shell');
+      writeFileSync(
+        shell,
+        "#!/bin/sh\nset -m\ntrap '' HUP\nsleep 300 &\necho child=$!\nwhile :; do sleep 0.1; done\n",
+      );
+      chmodSync(shell, 0o755);
+      ctx.repos.settings.patch({ shell });
+
+      const { terminalId } = service.open('thr_session_kill', 80, 24);
+      const match = await waitForOutput(() => {
+        const joined = events.map((event) => event.data).join('');
+        return /child=(\d+)/.exec(joined);
+      });
+      const childPid = Number(match[1]);
+      expect(processAlive(childPid)).toBe(true);
+
+      await service.close(terminalId);
+      try {
+        await waitForProcessGone(childPid);
+      } finally {
+        try {
+          process.kill(childPid, 'SIGKILL');
+        } catch {
+          // Already gone, which is the expected outcome.
+        }
+      }
     },
     ROUND_TRIP_TIMEOUT_MS,
   );
