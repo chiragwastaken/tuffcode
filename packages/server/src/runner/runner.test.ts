@@ -19,6 +19,7 @@ import { createSecretBridge } from '../secrets/bridge.js';
 import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
 import { clearThread, COMPACT_KEEP_MESSAGES, compactThread } from '../threads.js';
 import { createRunner, INTERRUPTED_MARKER, recordTurnStart, type Runner } from './runner.js';
+import { HANDOFF_SUMMARY_HEADING } from './turn-options.js';
 
 const ISO = '2026-11-24T10:00:00.000Z';
 
@@ -769,7 +770,7 @@ describe('thread runner', () => {
     await ended;
   });
 
-  it('keeps the compact digest out of the next turn prompt', async () => {
+  it('replays the compact digest to the model on the next turn', async () => {
     const f = setup();
     const base = Date.parse(ISO);
     for (let index = 0; index < COMPACT_KEEP_MESSAGES + 2; index += 1) {
@@ -787,15 +788,19 @@ describe('thread runner', () => {
       true,
     );
 
-    // `/compact` disposes the session, so the next turn starts fresh and would replay
-    // every remaining row through the handoff digest. The display summary must not be
-    // one of them.
+    // `/compact` disposes the session, so the next turn starts fresh and rebuilds its
+    // history from the rows that remain. The digest is the only record of the folded
+    // rows, so it must arrive under its own heading.
     await f.runner.send('thr_a', 'next question');
 
     const system = f.adapter.sends[0]?.ctx.systemPrompt ?? '';
-    expect(system).not.toContain('Compacted');
-    expect(system).not.toContain('folded marker');
-    expect(system).toContain('retained marker 9');
+    expect(system).toContain(HANDOFF_SUMMARY_HEADING);
+    expect(system).toContain('Compacted 2 earlier messages.');
+    expect(system).toContain('- user: folded marker');
+    expect(system).toContain('- user: retained marker 9');
+    // The folded row is replayed once, through the digest, never as its own line.
+    expect(system.split('folded marker').length - 1).toBe(1);
+    expect(system).not.toContain('- system:');
     f.adapter.end();
   });
 

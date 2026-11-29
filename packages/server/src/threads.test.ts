@@ -363,6 +363,52 @@ describe('threads service', () => {
     expect(ctx.repos.events.since(thread.id, 0, 100)).toEqual(eventsBefore);
   });
 
+  it('folds a whole turn when the keep boundary would split it', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    let index = 0;
+    for (const turn of [1, 2, 3, 4]) {
+      for (const role of ['user', 'assistant'] as const) {
+        ctx.repos.messages.add({
+          id: `msg_turn${turn}_${role}`,
+          threadId: thread.id,
+          role,
+          content: `${role} ${turn}`,
+          createdAt: new Date(base + index * 1000).toISOString(),
+        });
+        index += 1;
+      }
+    }
+    ctx.repos.messages.add({
+      id: 'msg_turn5_user',
+      threadId: thread.id,
+      role: 'user',
+      content: 'user 5',
+      createdAt: new Date(base + index * 1000).toISOString(),
+    });
+
+    const result = await compactThread(ctx.repos, thread.id);
+
+    // The naive cut at index 1 would keep turn 1's answer and fold only its prompt,
+    // hiding the answer without any digest line to replace it.
+    expect(result).toEqual({ removed: 2, kept: 7 });
+    const stored = ctx.repos.messages.list(thread.id);
+    const digest = stored.find((message) => message.role === 'system');
+    expect(digest?.content).toContain('- user: user 1');
+    expect(digest?.content).toContain('- assistant: assistant 1');
+    expect(
+      stored.filter((message) => message.role !== 'system').map((message) => message.content),
+    ).toEqual([
+      'user 2',
+      'assistant 2',
+      'user 3',
+      'assistant 3',
+      'user 4',
+      'assistant 4',
+      'user 5',
+    ]);
+  });
+
   it('treats an empty or short thread as a no-op', async () => {
     const thread = await createTestThread(undefined, 'folder');
 

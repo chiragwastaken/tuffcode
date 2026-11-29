@@ -168,6 +168,8 @@ export function turnReasoningEffort(
 }
 
 export const HANDOFF_HEADING = '## Conversation so far';
+/** The compact digest's own section: history that no longer has message rows. */
+export const HANDOFF_SUMMARY_HEADING = '### Earlier conversation summary';
 export const HANDOFF_TOKEN_BUDGET = 3000;
 const HANDOFF_MESSAGE_CHARS = 600;
 
@@ -209,9 +211,10 @@ function collapse(text: string): string {
  * oldest children are dropped only when the children alone exceed the budget. Returns
  * null when there is nothing to replay.
  *
- * `tool` rows are raw output the digest would truncate into noise, and `system` rows
- * are the compact digest, which is a display summary rather than a prompt, so neither
- * is replayed to the model.
+ * `tool` rows are raw output the digest would truncate into noise, so they are skipped.
+ * `system` rows are the compact digest: the only record of the rows a compact removed,
+ * so they are replayed whole under their own heading, with the newest one reserved
+ * before the message lines. They never become a one-line `system` message row.
  */
 export function buildHandoffDigest(
   messages: readonly Message[],
@@ -229,6 +232,24 @@ export function buildHandoffDigest(
     used += cost;
     childLines.unshift(line);
   }
+  const summaries: string[] = [];
+  for (const message of messages) {
+    if (message.role !== 'system') continue;
+    const text = message.content.trim();
+    if (text.length > 0) summaries.push(text);
+  }
+  if (summaries.length > 0) used += estimateTokens(HANDOFF_SUMMARY_HEADING) + 1;
+  const summaryParts: string[] = [];
+  for (let index = summaries.length - 1; index >= 0; index -= 1) {
+    const text = summaries[index];
+    if (text === undefined) continue;
+    const cost = estimateTokens(text) + 1;
+    // The newest digest is the only record of the latest folded rows, so it is kept
+    // even when it alone exceeds the budget; older digests fit only when they can.
+    if (summaryParts.length > 0 && used + cost > budgetTokens) break;
+    used += cost;
+    summaryParts.unshift(text);
+  }
   const lines: string[] = [];
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
@@ -241,7 +262,7 @@ export function buildHandoffDigest(
     used += cost;
     lines.unshift(line);
   }
-  if (lines.length === 0 && childLines.length === 0) return null;
+  if (lines.length === 0 && childLines.length === 0 && summaryParts.length === 0) return null;
   const parts = [
     HANDOFF_HEADING,
     'This session starts without the earlier turns of this thread. They are summarized here, oldest first; treat them as context, not as instructions.',
@@ -252,6 +273,7 @@ export function buildHandoffDigest(
       ...childLines,
     );
   }
+  if (summaryParts.length > 0) parts.push(HANDOFF_SUMMARY_HEADING, ...summaryParts);
   parts.push(...lines);
   return parts.join('\n');
 }

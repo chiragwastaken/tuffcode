@@ -738,6 +738,39 @@ describe('compacted transcript', () => {
     expect(again).toEqual(live);
     expect(again[0]?.kind).toBe('summary');
   });
+
+  it('keeps a turn started after the compact while its echo has no turn id', () => {
+    const snapshot = compactedSnapshot();
+    const items = groupTimeline({
+      events: [
+        ...snapshot.events,
+        event(10, { type: 'turn.started', turnId: 'turn-4' }, '2026-01-01T00:00:10.000Z'),
+        event(
+          11,
+          { type: 'text.delta', turnId: 'turn-4', text: 'live answer' },
+          '2026-01-01T00:00:11.000Z',
+        ),
+      ],
+      messages: snapshot.messages,
+      // The optimistic echo carries no turn id until the send response arrives, so an
+      // event that beats that response must not read as a folded turn.
+      userMessages: [
+        message({
+          id: 'echo-1',
+          turnId: null,
+          text: 'live prompt',
+          createdAt: '2026-01-01T00:00:10.000Z',
+        }),
+      ],
+      approvals: {},
+    });
+
+    expect(items.some((item) => item.kind === 'assistant' && item.text === 'live answer')).toBe(
+      true,
+    );
+    expect(items[0]?.kind).toBe('summary');
+    expect(items.some((item) => 'turnId' in item && item.turnId === 'turn-1')).toBe(false);
+  });
 });
 
 describe('streaming termination', () => {

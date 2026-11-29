@@ -306,6 +306,11 @@ function digestLine(role: string, content: string): string {
  * Folds all but the newest `COMPACT_KEEP_MESSAGES` rows into one system digest.
  * The transcript the UI renders keeps only the recent rows; the digest preserves a
  * short record of what was removed.
+ *
+ * The cut lands on a prompt boundary. A kept answer whose prompt was folded would be
+ * hidden by the renderer and would not appear in the digest either, so the cut moves
+ * forward until the first kept row is not an answer: the whole turn is folded and the
+ * digest carries both halves.
  */
 export async function compactThread(
   repos: Repos,
@@ -318,7 +323,9 @@ export async function compactThread(
   if (messages.length <= COMPACT_KEEP_MESSAGES) {
     return { removed: 0, kept: messages.length };
   }
-  const removed = messages.slice(0, messages.length - COMPACT_KEEP_MESSAGES);
+  let cut = messages.length - COMPACT_KEEP_MESSAGES;
+  while (cut < messages.length && messages[cut]?.role === 'assistant') cut += 1;
+  const removed = messages.slice(0, cut);
   const note = instructions.trim();
   let digest = `Compacted ${removed.length} earlier messages.`;
   if (note.length > 0) digest += ` Instructions: ${note}`;

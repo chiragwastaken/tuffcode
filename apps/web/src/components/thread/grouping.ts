@@ -287,17 +287,26 @@ function summaryItem(message: Message): SummaryItem {
 /**
  * Turns whose prompt a compact folded away: they still have events but no user
  * message row. The digest row is what marks a thread as compacted, so a thread that
- * never compacted keeps rendering a turn whose row is momentarily missing, and a
- * send that has not been persisted yet is never mistaken for a folded turn.
+ * never compacted keeps rendering a turn whose row is momentarily missing.
+ *
+ * Only events at or before the newest digest belong to a folded turn. A compact
+ * refuses a live turn, so anything newer was started after the compact and must keep
+ * rendering even while its echo has no turn id yet: the echo is created with
+ * `turnId: null` and learns its turn only from the send response, so an event can
+ * beat that response on the wire.
  */
 function foldedTurns(
   events: readonly ThreadEventRow[],
   users: readonly LocalUserMessage[],
-  compacted: boolean,
+  digests: readonly Message[],
   superseded: ReadonlySet<string>,
 ): ReadonlySet<string> {
   const folded = new Set<string>();
-  if (!compacted) return folded;
+  const compactedAt = digests.reduce(
+    (latest, message) => (message.createdAt > latest ? message.createdAt : latest),
+    '',
+  );
+  if (compactedAt.length === 0) return folded;
   const prompted = new Set<string>();
   for (const message of users) {
     if (message.turnId !== null) prompted.add(message.turnId);
@@ -306,6 +315,7 @@ function foldedTurns(
     const payload = event.payload;
     if (!('turnId' in payload)) continue;
     if (superseded.has(payload.turnId)) continue;
+    if (event.createdAt > compactedAt) continue;
     if (!prompted.has(payload.turnId)) folded.add(payload.turnId);
   }
   return folded;
@@ -362,7 +372,7 @@ export function groupTimeline({
   );
 
   const digests = messages.filter((message) => message.role === 'system');
-  const folded = foldedTurns(events, users, digests.length > 0, superseded);
+  const folded = foldedTurns(events, users, digests, superseded);
   // A compact deletes message rows and leaves the event log intact, so the replay
   // would otherwise render a folded turn's answer and tools without its prompt.
   const visibleEvents =
