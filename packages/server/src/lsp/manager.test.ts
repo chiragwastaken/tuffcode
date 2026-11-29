@@ -582,14 +582,6 @@ describe('createLspManager', () => {
       }
     };
     const { spawn } = createSpawn(script);
-  it('coalesces published diagnostics into one per-file summary', async () => {
-    const root = await tempWorktree();
-    const filePath = join(await realpath(root), 'a.ts');
-    const summaries: {
-      worktree: string;
-      files: { path: string; errors: number; warnings: number; sources: string[] }[];
-    }[] = [];
-    const { spawn } = createSpawn(defaultScript);
     const manager = createLspManager({
       resolveCommand: lspOnly,
       spawn,
@@ -663,6 +655,21 @@ describe('createLspManager', () => {
     });
     expect(retry?.[0]?.message).toBe('b');
     expect(spawned).toHaveLength(2);
+    await manager.dispose();
+  });
+
+  it('coalesces published diagnostics into one per-file summary', async () => {
+    const root = await tempWorktree();
+    const filePath = join(await realpath(root), 'a.ts');
+    const summaries: {
+      worktree: string;
+      files: { path: string; errors: number; warnings: number; sources: string[] }[];
+    }[] = [];
+    const { spawn } = createSpawn(defaultScript);
+    const manager = createManager({
+      resolveCommand: lspOnly,
+      spawn,
+      exitGraceMs: 0,
       onSummary: (summary) => summaries.push(summary),
     });
 
