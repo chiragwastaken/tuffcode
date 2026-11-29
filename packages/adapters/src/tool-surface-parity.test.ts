@@ -41,6 +41,7 @@ const SERVER_TOOLS: Record<string, true> = {
   mcp: true,
   web_fetch: true,
   web_search: true,
+  browser: true,
   subagent: true,
 };
 

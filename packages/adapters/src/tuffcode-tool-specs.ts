@@ -256,6 +256,16 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
     });
   }
 
+  if (options.browser && runner !== undefined && wanted('browser')) {
+    specs.push({
+      name: 'browser',
+      description:
+        'Read the built-in browser page: snapshot returns a bounded outline with element refs, console returns recent messages, requests returns recent network requests, url returns the address and title. Read-only.',
+      schema: { action: z.enum(['snapshot', 'console', 'requests', 'url']) },
+      run: async (args) => runExtra(runner, 'browser', args, scope, ctx.signal),
+    });
+  }
+
   return specs;
 }
 
