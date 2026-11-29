@@ -1,6 +1,7 @@
-import type { ServerEvent } from '@tuffcode/contracts';
+import type { RemoteSettings, ServerEvent } from '@tuffcode/contracts';
 import { Button } from '@tuffcode/ui';
 import { useSyncExternalStore } from 'react';
+import { useAppStore } from '../store/app-store';
 
 /** Warnings the remote access surface owns. Anything else is left to the rest of the app. */
 const REMOTE_WARNING_CODES: Readonly<Record<string, true>> = {
@@ -29,7 +30,8 @@ export const INITIAL_REMOTE_WARNING_STATE: RemoteWarningState = {
 
 export type RemoteWarningAction =
   | { readonly type: 'warning'; readonly payload: ServerWarning }
-  | { readonly type: 'dismiss' };
+  | { readonly type: 'dismiss' }
+  | { readonly type: 'clear' };
 
 /**
  * A later warning always replaces the current one and clears the dismissal, so
@@ -39,11 +41,19 @@ export function reduceRemoteWarning(
   state: RemoteWarningState,
   action: RemoteWarningAction,
 ): RemoteWarningState {
+  if (action.type === 'clear') {
+    return state.warning === null ? state : INITIAL_REMOTE_WARNING_STATE;
+  }
   if (action.type === 'dismiss') {
     return state.warning === null || state.dismissed ? state : { ...state, dismissed: true };
   }
   const { code, message } = action.payload;
   if (code === undefined || REMOTE_WARNING_CODES[code] !== true) return state;
+  // A reconnect replays the ring, so the identical frame arrives again. It must not
+  // re-arm a banner the user dismissed; only a genuinely different warning does that.
+  if (state.warning !== null && state.warning.code === code && state.warning.message === message) {
+    return state;
+  }
   return {
     warning: { id: (state.warning?.id ?? 0) + 1, code, message },
     dismissed: false,
@@ -68,6 +78,35 @@ export function dismissRemoteWarning(): void {
   publish(reduceRemoteWarning(state, { type: 'dismiss' }));
 }
 
+/** Drops the banner: the listener came up, or remote was turned off. */
+export function clearRemoteWarning(): void {
+  publish(reduceRemoteWarning(state, { type: 'clear' }));
+}
+
+/**
+ * A settings event that changes the remote object means the listener was reconfigured,
+ * so a banner about the old configuration is stale. A failed reconfigure emits its own
+ * `remote-reconfigure-failed` frame, so clearing here cannot hide a real failure.
+ */
+export function clearRemoteWarningOnSettingsChange(
+  previous: RemoteSettings | undefined,
+  next: RemoteSettings | undefined,
+): void {
+  if (JSON.stringify(previous) === JSON.stringify(next)) return;
+  clearRemoteWarning();
+}
+
+/**
+ * True when this client should render the banner. A paired phone has no desktop chrome
+ * and no control over the desktop's firewall, so the desktop's warning is not its own.
+ */
+export function shouldShowRemoteWarning(
+  isRemoteClient: boolean,
+  current: RemoteWarningState,
+): boolean {
+  return !isRemoteClient && current.warning !== null && !current.dismissed;
+}
+
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -85,8 +124,9 @@ export function getRemoteWarningState(): RemoteWarningState {
  */
 export function RemoteWarningBanner() {
   const current = useSyncExternalStore(subscribe, getRemoteWarningState);
+  const isRemoteClient = useAppStore((state) => state.bootstrap?.remote === true);
   const warning = current.warning;
-  if (warning === null || current.dismissed) return null;
+  if (!shouldShowRemoteWarning(isRemoteClient, current) || warning === null) return null;
   const hint = warning.code === 'remote-firewall-hint';
   return (
     <div

@@ -13,7 +13,11 @@ import {
   resolveBootstrap,
   type ResolvedBootstrap,
 } from './bootstrap';
-import { publishRemoteWarning, RemoteWarningBanner } from './components/RemoteWarningBanner';
+import {
+  clearRemoteWarningOnSettingsChange,
+  publishRemoteWarning,
+  RemoteWarningBanner,
+} from './components/RemoteWarningBanner';
 import { applyAppearance, applyTheme } from './components/settings/appearance';
 import { createRpcClient, type RpcClient } from './rpc/client';
 import { RpcProvider } from './rpc/rpc-context';
@@ -44,9 +48,13 @@ function wireClient(client: RpcClient): void {
     if (event.type === 'thread.updated') {
       state.upsertThread(event.payload);
     } else if (event.type === 'settings.updated') {
+      const previousRemote = state.settings?.remote;
       state.setSettings(event.payload);
       applyTheme(event.payload.theme);
       applyAppearance(event.payload);
+      // A listener that was reconfigured or turned off resolves the old failure, and a
+      // failed reconfigure emits its own fresh warning, so clearing cannot hide one.
+      clearRemoteWarningOnSettingsChange(previousRemote, event.payload.remote);
     } else if (event.type === 'providers.updated') {
       useAppStore.setState({ providers: event.payload });
     } else if (event.type === 'server.warning') {

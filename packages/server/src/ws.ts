@@ -22,6 +22,13 @@ const BEARER_PROTOCOL_PREFIX = 'tuffcode.bearer.';
 /** How often a paired device socket is re-checked against its row and the token file. */
 const DEFAULT_SESSION_SWEEP_MS = 15_000;
 
+/** Warnings about the desktop's own listener; a paired phone never acts on them. */
+const DESKTOP_ONLY_WARNING_CODES: Readonly<Record<string, true>> = {
+  'remote-bind-failed': true,
+  'remote-reconfigure-failed': true,
+  'remote-firewall-hint': true,
+};
+
 export interface WebSocketDeps {
   handlers: RpcHandlers;
   bus: EventBus;
@@ -251,7 +258,17 @@ export function attachWebSocket(server: Server, deps: WebSocketDeps): AttachedWe
         // Replay once per connection: a warning emitted before this socket existed
         // would otherwise be invisible, and a later live frame must not repeat it.
         for (const warning of deps.getRecentWarnings?.() ?? []) {
-          if (resolved.principal === 'remote' && !isRemoteEventAllowed(warning.type)) continue;
+          if (resolved.principal === 'remote') {
+            if (!isRemoteEventAllowed(warning.type)) continue;
+            // The desktop's bind and firewall warnings name its own address and layout.
+            // A paired phone cannot act on them, so it never receives them as history.
+            if (
+              warning.type === 'server.warning' &&
+              DESKTOP_ONLY_WARNING_CODES[warning.payload.code ?? ''] === true
+            ) {
+              continue;
+            }
+          }
           client.send(JSON.stringify(warning));
         }
         client.on('close', () => {
