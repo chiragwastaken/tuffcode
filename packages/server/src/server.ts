@@ -396,6 +396,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       if (result.method !== 'read') throw new Error('the browser read failed');
       return result.data;
     },
+    browserNavigate: async (url) => {
+      const result = await browser.call({ method: 'navigate', url });
+      if (result.method !== 'navigate') throw new Error('the browser navigation failed');
+      return { url: result.url, title: result.title };
+    },
     browserAct: async (input) => {
       const result = await browser.call({ method: 'act', ...input });
       if (result.method !== 'act') throw new Error('the browser action failed');

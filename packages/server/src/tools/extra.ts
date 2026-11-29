@@ -79,6 +79,8 @@ export interface ExtraToolDeps {
   webSearch?: (input: WebSearchInput) => Promise<string>;
   /** Reads the built-in browser for the read-only `browser` tool. */
   browserRead?: (action: BrowserReadAction) => Promise<BrowserReadData>;
+  /** Loads one http(s) URL in the browser page. */
+  browserNavigate?: (url: string) => Promise<{ url: string; title: string }>;
   /** Acts on a `@eN` ref from the latest snapshot. */
   browserAct?: (input: {
     action: BrowserActAction;
@@ -705,6 +707,13 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
           }
           case 'browser': {
             const action = requireString(args, 'action');
+            if (action === 'navigate') {
+              if (deps.browserNavigate === undefined) throw new Error('the browser is unavailable');
+              const url = requireString(args, 'url');
+              if (!/^https?:\/\//i.test(url)) throw new Error('url must be http or https');
+              const result = await deps.browserNavigate(url);
+              return ok(`browser navigate ${result.url} (${result.title})`);
+            }
             if (action === 'click' || action === 'type' || action === 'scroll' || action === 'press') {
               if (deps.browserAct === undefined) throw new Error('the browser is unavailable');
               const ref = args['ref'];
@@ -723,7 +732,7 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
                 ...(text === undefined ? {} : { text }),
                 ...(key === undefined ? {} : { key }),
               });
-              return `browser ${result.action} @e${result.ref} ${result.role}: ${result.name}`;
+              return ok(`browser ${result.action} @e${result.ref} ${result.role}: ${result.name}`);
             }
             if (deps.browserRead === undefined) throw new Error('the browser is unavailable');
             if (!(BROWSER_ACTIONS as readonly string[]).includes(action)) {
