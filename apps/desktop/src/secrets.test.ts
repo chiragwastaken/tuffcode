@@ -72,6 +72,28 @@ afterEach(() => {
   }
 });
 
+/**
+ * The cause and remedy each platform names. `secretStorageDiagnostic` falls through
+ * to the Windows sentence for anything other than linux or darwin, so the lookup
+ * below mirrors that branch instead of assuming linux.
+ */
+const platformDetail = {
+  linux: {
+    cause: 'no unlocked login keyring',
+    remedy: 'Unlock your login keyring in GNOME Keyring or KWallet',
+  },
+  darwin: {
+    cause: 'the macOS Keychain is unavailable',
+    remedy: 'Unlock the login keychain in Keychain Access',
+  },
+  win32: {
+    cause: 'Windows credential encryption (DPAPI) is unavailable',
+    remedy: 'Sign in to Windows with your own user profile',
+  },
+} as const;
+
+const platforms = ['linux', 'darwin', 'win32'] as const;
+
 describe('createSecretStore', () => {
   it('refuses to write when OS encryption is unavailable', () => {
     const filePath = temporaryStorePath();
@@ -171,31 +193,52 @@ describe('createSecretStore', () => {
     });
   });
 
-  it('names the locked keyring, the fix, and the env way out', () => {
+  it.each(platforms)(
+    'names the unavailable %s store, the fix, and the env way out',
+    (platform) => {
+      safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
+      safeStorageMock.getSelectedStorageBackend.mockReturnValue('gnome_libsecret');
+      const filePath = temporaryStorePath();
+      const store = createSecretStore({ filePath, platform });
+      const expected = platformDetail[platform];
+
+      expect(store.status()).toMatchObject({
+        mode: 'unavailable',
+        backend: 'gnome_libsecret',
+        encryptionAvailable: false,
+      });
+      expect(store.status().detail).toContain(expected.cause);
+      expect(store.status().detail).toContain(expected.remedy);
+      let message = '';
+      try {
+        store.write({ openai: 'sk-test' });
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      expect(message).toContain('cannot store keys');
+      expect(message).toContain(expected.cause);
+      expect(message).toContain(expected.remedy);
+      expect(message).toContain('gnome_libsecret');
+      expect(message).toContain('TUFFCODE_SECRETS_BACKEND=env');
+      expect(message).not.toContain('sk-test');
+      for (const other of platforms) {
+        if (other !== platform) expect(message).not.toContain(platformDetail[other].cause);
+      }
+      expect(existsSync(filePath)).toBe(false);
+    },
+  );
+
+  it('names the running platform store when no platform is injected', () => {
     safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
     safeStorageMock.getSelectedStorageBackend.mockReturnValue('gnome_libsecret');
-    const filePath = temporaryStorePath();
-    const store = createSecretStore({ filePath });
+    const store = createSecretStore({ filePath: temporaryStorePath() });
+    const expected =
+      process.platform === 'linux' || process.platform === 'darwin'
+        ? platformDetail[process.platform]
+        : platformDetail.win32;
 
-    expect(store.status()).toMatchObject({
-      mode: 'unavailable',
-      backend: 'gnome_libsecret',
-      encryptionAvailable: false,
-    });
-    expect(store.status().detail).toContain('no unlocked login keyring');
-    let message = '';
-    try {
-      store.write({ openai: 'sk-test' });
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error);
-    }
-    expect(message).toContain('cannot store keys');
-    expect(message).toContain('no unlocked login keyring');
-    expect(message).toContain('gnome_libsecret');
-    expect(message).toContain('keyring password');
-    expect(message).toContain('TUFFCODE_SECRETS_BACKEND=env');
-    expect(message).not.toContain('sk-test');
-    expect(existsSync(filePath)).toBe(false);
+    expect(store.status().detail).toContain(expected.cause);
+    expect(store.status().detail).toContain(expected.remedy);
   });
 
   it('keeps the encryption result when the backend cannot be read', () => {
@@ -234,7 +277,6 @@ describe('createSecretStore', () => {
     expect(secretStorageDiagnostic(status, 'darwin')).toContain('macOS Keychain');
     expect(secretStorageDiagnostic(status, 'win32')).toContain('DPAPI');
     expect(secretStorageDiagnostic(status, 'linux')).toContain('GNOME Keyring');
-  });
   });
 
   it('encrypts the payload instead of writing plaintext', () => {

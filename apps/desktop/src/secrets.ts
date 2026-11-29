@@ -54,6 +54,8 @@ interface SecretBackend {
 export interface SecretStoreOptions {
   filePath?: string;
   backend?: SecretBackend;
+  /** Overrides `process.platform` for the diagnostic sentence; tests inject it. */
+  platform?: NodeJS.Platform;
 }
 
 export interface SecretStore {
@@ -92,6 +94,7 @@ const electronBackend: SecretBackend = {
 export function secretStorageStatus(
   backend: SecretBackend = electronBackend,
   env: Record<string, string | undefined> = process.env,
+  platform: NodeJS.Platform = process.platform,
 ): SecretsStatus {
   let selected = 'unknown';
   try {
@@ -120,7 +123,7 @@ export function secretStorageStatus(
       mode: 'unavailable',
       backend: selected,
       encryptionAvailable: false,
-      detail: secretStorageDiagnostic({ backend: selected, encryptionAvailable: false }),
+      detail: secretStorageDiagnostic({ backend: selected, encryptionAvailable: false }, platform),
     };
   }
   return { mode: 'safeStorage', backend: selected, encryptionAvailable: true, detail: null };
@@ -162,6 +165,7 @@ function isSecrets(value: unknown): value is Secrets {
 export function createSecretStore(options: SecretStoreOptions = {}): SecretStore {
   const filePath = options.filePath ?? secretsPath();
   const backend = options.backend ?? electronBackend;
+  const platform = options.platform ?? process.platform;
   // Read once: safeStorage selects the backend for the life of the process. A backend
   // that cannot answer on this platform degrades to `unknown` instead of failing the store.
   const selectedBackend = (() => {
@@ -176,10 +180,11 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
     getSelectedStorageBackend: () => selectedBackend,
   };
 
-  const status = (): SecretsStatus => secretStorageStatus(statusBackend);
+  const currentStatus = (): SecretsStatus =>
+    secretStorageStatus(statusBackend, process.env, platform);
 
   const ensureAvailable = (): void => {
-    const current = status();
+    const current = currentStatus();
     if (current.mode !== 'safeStorage') throw new SecretsUnavailableError(current.detail);
   };
 
@@ -271,8 +276,8 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
   }
 
   return {
-    status,
-    available: () => status().mode === 'safeStorage',
+    status: currentStatus,
+    available: () => currentStatus().mode === 'safeStorage',
     read,
     write,
     get: (key) => read()[key],
