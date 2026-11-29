@@ -53,6 +53,7 @@ import {
   shouldRunCliInProcess,
   spawnCli,
 } from './cli';
+import { createShutdownController, installShutdownSignalHandlers } from './lifecycle';
 import { createApplicationMenu } from './menu';
 import { createSecretStore, type SecretStatus } from './secrets';
 import {
@@ -79,8 +80,14 @@ const logger = createMainLogger();
 let mainWindow: BrowserWindow | null = null;
 let server: RunningServer | null = null;
 let bootstrap: BootstrapInfo | null = null;
-let isQuitting = false;
-let shuttingDownServer: RunningServer | null = null;
+
+// One shutdown path for a window close, a POSIX signal and a logind shutdown.
+const shutdown = createShutdownController({
+  getServer: () => server,
+  stopServer: (running) => stopServer(running, logger),
+  quit: () => app.quit(),
+  logger,
+});
 
 app.setName('Tuffcode');
 // Linux associates the window with its .desktop entry through this name, which must
@@ -454,7 +461,7 @@ async function bootstrapApplication(): Promise<void> {
   }
 
   void running.exited.then((code) => {
-    if (isQuitting) return;
+    if (shutdown.isShuttingDown()) return;
     logger.warn('server exited unexpectedly', { code });
   });
 
@@ -466,37 +473,6 @@ async function bootstrapApplication(): Promise<void> {
 }
 
 /**
-/**
- * Stops the server once and then quits. Signals and a logind shutdown use the same path
- * as `before-quit`. A second request skips the wait: it force-kills the utility process
- * and exits immediately so a stuck shutdown cannot hang the app.
- */
-function shutdown(): void {
-  if (isQuitting) {
-    shuttingDownServer?.child.kill();
-    app.exit(0);
-    return;
-  }
-  isQuitting = true;
-  const running = server;
-  server = null;
-  shuttingDownServer = running;
-  if (running === null) {
-    app.quit();
-    return;
-  }
-  void stopServer(running, logger)
-    .catch((error: unknown) => {
-      logger.warn('server shutdown failed', {
-        reason: error instanceof Error ? error.message : String(error),
-      });
-    })
-    .finally(() => {
-      shuttingDownServer = null;
-      app.quit();
-    });
-}
-
  * `tuffcode connect` and `tuffcode serve` answer before any window or server process
  * exists. `connect` runs in this process so safeStorage can seal the session
  * credential, except on a headless Linux host where Electron cannot start; `serve`
@@ -629,28 +605,18 @@ if (cliArgv !== undefined) {
     });
 
     app.on('before-quit', (event) => {
-      if (isQuitting || server === null) return;
-      event.preventDefault();
-      shutdown();
+      if (shutdown.interceptQuit()) event.preventDefault();
     });
 
     void app
       .whenReady()
       .then(() => {
-        // Electron installs its own POSIX handlers for these signals during startup, and
-        // they only post a quit. Register after ready so the drain below runs and a second
-        // signal can exit at once instead of waiting on the first shutdown.
-        for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
-          process.on(signal, () => {
-            logger.info('received signal, shutting down', { signal });
-            shutdown();
-          });
-        }
+        // Electron installs its own POSIX handlers for these signals during startup, so
+        // register after ready: from here the drain above owns the signal, and a second
+        // one is ignored instead of starting another teardown.
+        installShutdownSignalHandlers(process, shutdown.request);
         // Electron on Linux reports a system shutdown only through powerMonitor.
-        powerMonitor.on('shutdown', () => {
-          logger.info('system shutdown requested');
-          shutdown();
-        });
+        powerMonitor.on('shutdown', () => shutdown.request('powerMonitor'));
         return bootstrapApplication();
       })
       .catch((error: unknown) => {
