@@ -6,8 +6,9 @@ import {
   type McpServerLaunch,
   type McpTool,
 } from '@tuffcode/contracts';
+import { newId } from '@tuffcode/shared';
 import type { McpRepo, UpsertMcpServerInput } from '../db/repos/index.js';
-import { badRequest, notFound } from '../errors.js';
+import { RpcError, badRequest, notFound } from '../errors.js';
 import type { EventBus } from '../events.js';
 import { secretsBridgeUnavailableMessage, type Secrets } from '../secrets/bridge.js';
 import { createMcpClient, type McpCallResult, type McpClient, type McpSpawnFn } from './client.js';
@@ -36,6 +37,10 @@ import {
  * one JSON token bundle for OAuth. The database keeps only `secret_ref` and `authMode`.
  */
 export const MCP_TOOL_CACHE_TTL_MS = 60_000;
+
+/** The one sentence for a row that would claim a bearer credential it does not have. */
+const BEARER_NEEDS_CREDENTIAL =
+  'a bearer connector needs a credential; enter the token or choose no authentication';
 
 export interface McpServiceRepos {
   mcp: McpRepo;
@@ -222,6 +227,14 @@ export function createMcpService(
     list: () => repos.mcp.list(),
 
     upsert: (input) => {
+      const existing = input.id === undefined ? undefined : repos.mcp.get(input.id);
+      const authMode = input.authMode ?? existing?.authMode ?? 'none';
+      const transport = input.transport ?? existing?.transport ?? 'stdio';
+      const hasRef =
+        input.secretRef === undefined ? (existing?.hasSecret ?? false) : input.secretRef !== null;
+      if (transport === 'http' && authMode === 'bearer' && !hasRef) {
+        throw badRequest(BEARER_NEEDS_CREDENTIAL);
+      }
       const server = repos.mcp.upsert(input);
       cache.delete(server.id);
       emit(server);
@@ -248,47 +261,65 @@ export function createMcpService(
           : transport === 'http' && authMode === 'bearer' && secret !== undefined && secret.length > 0
             ? `${secretPrefix ?? ''}${secret}`
             : undefined;
+      const secrets = options.secrets;
+      const credentialToStore =
+        credential !== undefined && credential.length > 0 ? credential : undefined;
+      const id = input.id ?? newId('mcp');
+      const ref = secretKeyFor(id);
+      const storedRef = existing === undefined ? null : repos.mcp.secretRef(existing.id);
+      // A bearer row promises that the header value exists. Never write one without it:
+      // the connector would look configured and send no Authorization header.
+      if (
+        transport === 'http' &&
+        authMode === 'bearer' &&
+        credentialToStore === undefined &&
+        storedRef === null
+      ) {
+        throw badRequest(BEARER_NEEDS_CREDENTIAL);
+      }
       // Refuse before writing anything, so a missing bridge never leaves a half-made row.
-      if (credential !== undefined && credential.length > 0 && options.secrets === undefined) {
+      if (credentialToStore !== undefined && secrets === undefined) {
         throw badRequest(secretsBridgeUnavailableMessage());
       }
       // The env backend never stores, so refuse before the row exists. A row gets a
       // secretRef only when a credential was stored, so a server without one can never
       // read the environment: say that instead of naming a variable nothing will read.
-      if (credential !== undefined && credential.length > 0 && options.secrets?.backend === 'env') {
-        const ref = existing === undefined ? null : repos.mcp.secretRef(existing.id);
+      if (credentialToStore !== undefined && secrets?.backend === 'env') {
         throw badRequest(
-          ref === null
+          storedRef === null
             ? `MCP connector credentials are not read from the environment, so Tuffcode cannot store this one while it runs with ${SECRETS_BACKEND_ENV_VAR}=env. Save the server without authentication, or start Tuffcode without that variable so the OS keyring can store the credential.`
-            : `Tuffcode cannot store keys because it is running with ${SECRETS_BACKEND_ENV_VAR}=env. This server already reads ${envSecretName(ref)} from the environment; set it there instead. Nothing was written to disk.`,
+            : `Tuffcode cannot store keys because it is running with ${SECRETS_BACKEND_ENV_VAR}=env. This server already reads ${envSecretName(storedRef)} from the environment; set it there instead. Nothing was written to disk.`,
         );
+      }
+      // Store the credential before the row. A rejected write therefore leaves no row
+      // claiming a credential, and the secrets layer's own sentence reaches the caller
+      // instead of the generic `internal error` the WS layer would otherwise produce.
+      if (credentialToStore !== undefined && secrets !== undefined) {
+        try {
+          await secrets.set(ref, credentialToStore);
+        } catch (error) {
+          throw new RpcError('internal', error instanceof Error ? error.message : String(error));
+        }
       }
       // Changing the mode invalidates the stored credential, which belonged to the old one.
       const modeChanged = row.authMode !== undefined && existing !== undefined && row.authMode !== existing.authMode;
-      const clearSecret = modeChanged && (credential === undefined || credential.length === 0);
+      const clearSecret = modeChanged && credentialToStore === undefined;
       const server = repos.mcp.upsert({
         ...row,
+        id,
         authMode,
-        ...(clearSecret ? { secretRef: null } : {}),
+        ...(credentialToStore === undefined
+          ? clearSecret
+            ? { secretRef: null }
+            : {}
+          : { secretRef: ref }),
       });
       cache.delete(server.id);
       tokens.delete(server.id);
       if (clearSecret) {
-        await options.secrets?.set(secretKeyFor(server.id), '').catch(() => undefined);
+        await secrets?.set(ref, '').catch(() => undefined);
       }
-      if (credential !== undefined && credential.length > 0 && options.secrets !== undefined) {
-        const ref = secretKeyFor(server.id);
-        await options.secrets.set(ref, credential);
-        tokens.set(server.id, credential);
-        const stored = repos.mcp.upsert({
-          id: server.id,
-          label: server.label,
-          authMode,
-          secretRef: ref,
-        });
-        emit(stored);
-        return stored;
-      }
+      if (credentialToStore !== undefined) tokens.set(server.id, credentialToStore);
       emit(server);
       return server;
     },
@@ -383,7 +414,11 @@ export function createMcpService(
 
     oauthDisconnect: async (id) => {
       const server = requireServer(id);
-      await oauth.disconnect(server);
+      try {
+        await oauth.disconnect(server);
+      } catch (error) {
+        throw new RpcError('internal', error instanceof Error ? error.message : String(error));
+      }
       tokens.delete(id);
       cache.delete(id);
       const cleared = repos.mcp.upsert({ id: server.id, label: server.label, secretRef: null });

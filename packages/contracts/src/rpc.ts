@@ -710,6 +710,8 @@ export const methods = {
       needsAuth: z.boolean(),
       expiresAt: IsoDateTimeSchema.nullable(),
       authorizationServer: z.string().nullable(),
+      /** Why the last sign-in or refresh failed; null when it has not. */
+      detail: z.string().nullable(),
     }),
   },
   'mcp.oauth.disconnect': {

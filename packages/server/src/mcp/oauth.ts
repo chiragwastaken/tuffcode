@@ -39,6 +39,8 @@ export interface OAuthStatus {
   needsAuth: boolean;
   expiresAt: string | null;
   authorizationServer: string | null;
+  /** Why the last sign-in or refresh failed; null when it has not. */
+  detail: string | null;
 }
 
 export interface ResourceMetadata {
@@ -382,6 +384,8 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
   const pending = new Map<string, PendingFlow>();
   const refreshing = new Map<string, Promise<boolean>>();
   const needsAuth = new Set<string>();
+  /** The last sign-in or refresh failure, reported by `status` so the UI can explain it. */
+  const failures = new Map<string, string>();
 
   async function readBundle(server: McpServer): Promise<OAuthTokenBundle | null> {
     const cached = bundles.get(server.id);
@@ -393,8 +397,10 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
   }
 
   async function writeBundle(serverId: string, bundle: OAuthTokenBundle | null): Promise<void> {
-    bundles.set(serverId, bundle);
+    // Persist before caching: a rejected write must not leave a token that `status`
+    // would call connected and `headerValue` would use for the rest of the process.
     await deps.secrets.set(secretKeyFor(serverId), bundle === null ? '' : JSON.stringify(bundle));
+    bundles.set(serverId, bundle);
   }
 
   function closeFlow(flow: PendingFlow): void {
@@ -480,16 +486,18 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
       const bundle = await exchangeCode(flow, code);
       await writeBundle(flow.serverId, bundle);
       needsAuth.delete(flow.serverId);
+      failures.delete(flow.serverId);
       closeFlow(flow);
       page(response, 200, successPage());
       deps.onUpdate?.(flow.serverId);
     } catch (error_) {
+      const message = error_ instanceof Error ? error_.message : 'The token exchange failed.';
+      // Nothing was persisted, so the connector is not connected; say why and offer
+      // sign-in again instead of leaving the status on a bundle that never reached the store.
+      failures.set(flow.serverId, message);
+      needsAuth.add(flow.serverId);
       closeFlow(flow);
-      page(
-        response,
-        502,
-        failurePage(error_ instanceof Error ? error_.message : 'The token exchange failed.'),
-      );
+      page(response, 502, failurePage(message));
     }
   }
 
@@ -549,6 +557,7 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
+        failures.set(server.id, `the token endpoint answered with status ${response.status}`);
         needsAuth.add(server.id);
         return false;
       }
@@ -565,9 +574,13 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
       });
       await writeBundle(server.id, next);
       needsAuth.delete(server.id);
+      failures.delete(server.id);
       deps.onUpdate?.(server.id);
       return true;
-    } catch {
+    } catch (error) {
+      // A rejected write leaves the previous bundle in place, so the refresh did not
+      // take; report the store's own sentence instead of a silent needsAuth flag.
+      failures.set(server.id, error instanceof Error ? error.message : String(error));
       needsAuth.add(server.id);
       return false;
     }
@@ -696,22 +709,34 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
 
     status: async (server) => {
       const bundle = await readBundle(server);
+      const detail = failures.get(server.id) ?? null;
       if (bundle === null) {
-        return { connected: false, needsAuth: false, expiresAt: null, authorizationServer: null };
+        return {
+          connected: false,
+          needsAuth: needsAuth.has(server.id),
+          expiresAt: null,
+          authorizationServer: null,
+          detail,
+        };
       }
       const expired = bundle.expiresAt <= now();
       const refreshable = bundle.refreshToken !== undefined;
+      const requiresAuth = needsAuth.has(server.id);
       return {
-        connected: !expired || refreshable,
-        needsAuth: needsAuth.has(server.id) || (expired && !refreshable),
+        // A refresh that failed to persist (or a rejected refresh) leaves a bundle in
+        // the store, but it cannot authenticate; never call that connected.
+        connected: !requiresAuth && (!expired || refreshable),
+        needsAuth: requiresAuth || (expired && !refreshable),
         expiresAt: new Date(bundle.expiresAt).toISOString(),
         authorizationServer: bundle.authorizationServer,
+        detail,
       };
     },
 
     disconnect: async (server) => {
       cancelPending(server.id);
       needsAuth.delete(server.id);
+      failures.delete(server.id);
       await writeBundle(server.id, null);
       deps.onUpdate?.(server.id);
     },
@@ -740,6 +765,7 @@ export function createOAuthManager(deps: OAuthManagerDeps): OAuthManager {
       for (const flow of pending.values()) closeFlow(flow);
       bundles.clear();
       needsAuth.clear();
+      failures.clear();
     },
   };
 }
