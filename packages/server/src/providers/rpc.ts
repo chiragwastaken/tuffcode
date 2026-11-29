@@ -28,6 +28,10 @@ export function createProviderHandlers(deps: ProviderHandlerDeps): RpcHandlers {
     const { providerId, refresh } = params as RpcParams<'providers.models'>;
     return deps.providers.models(providerId, refresh === true);
   });
+  handlers.set('providers.modelAdd', (params) => {
+    const { providerId, modelId, label } = params as RpcParams<'providers.modelAdd'>;
+    return deps.providers.addModel(providerId, modelId, label);
+  });
   handlers.set('providers.login', (params) =>
     deps.providers.login((params as RpcParams<'providers.login'>).id),
   );

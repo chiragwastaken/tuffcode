@@ -353,6 +353,17 @@ export const ProviderViewSchema = z.object({
 });
 export type ProviderView = z.infer<typeof ProviderViewSchema>;
 
+/** A model id the provider accepts: the shape every vendor list returns. */
+export const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+~-]*$/;
+export const MAX_MODEL_ID_LENGTH = 200;
+
+/** The one model-id contract the RPC boundary, the server, and the picker share. */
+export const ModelIdSchema = z
+  .string()
+  .min(1)
+  .max(MAX_MODEL_ID_LENGTH)
+  .regex(MODEL_ID_PATTERN, 'invalid model id');
+
 export const ModelSchema = z.object({
   providerId: IdSchema,
   modelId: z.string(),
@@ -362,6 +373,12 @@ export const ModelSchema = z.object({
   capabilities: ModelCapabilitiesSchema.nullable().optional(),
   reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   isDefault: z.boolean(),
+  /**
+   * True when discovery no longer reports the model but the row is kept because a
+   * thread or the provider default still points at it. The picker marks it instead
+   * of offering it as a normal choice.
+   */
+  stale: z.boolean().optional(),
 });
 export type Model = z.infer<typeof ModelSchema>;
 

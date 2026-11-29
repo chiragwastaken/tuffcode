@@ -716,6 +716,10 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
       ],
     },
   },
+  'providers.modelAdd': {
+    params: { providerId: 'prov-claude', modelId: 'claude-opus-9' },
+    result: [model],
+  },
   'search.status': {
     params: {},
     result: { provider: 'brave', keyConfigured: true, source: 'stored' },
@@ -987,6 +991,7 @@ const expectedMethods: RpcMethod[] = [
   'providers.list',
   'providers.login',
   'providers.loginCancel',
+  'providers.modelAdd',
   'providers.models',
   'providers.remove',
   'providers.test',
@@ -1339,6 +1344,8 @@ describe('rpc methods', () => {
       ['messages.list', 'result', [{ ...message, role: 'bot' }]],
       ['providers.models', 'params', { providerId: '' }],
       ['providers.models', 'result', { models: [], source: 'guess' }],
+      ['providers.modelAdd', 'params', { providerId: 'prov-claude', modelId: '' }],
+      ['providers.modelAdd', 'params', { providerId: 'prov-claude', modelId: 'bad id' }],
       ['providers.models', 'result', { models: [{ ...model, contextWindow: 0 }], source: 'cache' }],
       [
         'providers.models',

@@ -51,6 +51,7 @@ const IMPLEMENTED = [
   'providers.list',
   'providers.login',
   'providers.loginCancel',
+  'providers.modelAdd',
   'providers.models',
   'providers.remove',
   'providers.test',

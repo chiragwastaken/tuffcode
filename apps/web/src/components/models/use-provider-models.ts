@@ -154,7 +154,13 @@ function loadProviderModels(
   options: { refresh?: boolean } = {},
 ): Promise<void> {
   const existing = inflight.get(providerId);
-  if (existing) return existing;
+  if (existing) {
+    // A save can invalidate the cache while the first load is still running. Wait for
+    // it, then refresh, so the edit cannot be answered by the pre-edit request.
+    return options.refresh === true
+      ? existing.then(() => loadProviderModels(rpc, providerId, options))
+      : existing;
+  }
 
   const requestGeneration = generation;
   started.add(providerId);
@@ -208,13 +214,48 @@ export function invalidateProviderModels(rpc: RpcClient): Promise<void> {
   ).then(() => undefined);
 }
 
-function addManualProviderModel(providerId: string, modelId: string): void {
-  commit(providerId, addManualModelToState(snapshot(providerId), providerId, modelId));
+async function addManualProviderModel(
+  rpc: RpcClient,
+  providerId: string,
+  modelId: string,
+): Promise<void> {
+  const before = snapshot(providerId);
+  const optimistic = addManualModelToState(before, providerId, modelId);
+  const addedOptimistically = optimistic !== before;
+  commit(providerId, optimistic);
+  try {
+    const models = await rpc.request('providers.modelAdd', { providerId, modelId });
+    const state = snapshot(providerId);
+    commit(
+      providerId,
+      applyProviderModels(state, {
+        models,
+        source: state.source ?? 'manual',
+        warning: state.warning,
+      }),
+    );
+  } catch (error) {
+    // A refresh may have landed while the add was in flight. Drop only the row this
+    // call added optimistically and keep everything the refresh brought.
+    const current = snapshot(providerId);
+    const models = addedOptimistically
+      ? current.models.filter((model) => model.modelId !== modelId)
+      : current.models;
+    commit(
+      providerId,
+      failProviderModels(
+        { ...current, models },
+        error instanceof Error ? error.message : 'Could not add the model.',
+      ),
+    );
+    throw error;
+  }
 }
 
 export interface UseProviderModelsResult extends ProviderModelsState {
   refresh: () => void;
-  addManualModel: (modelId: string) => void;
+  /** Persists a hand-typed model; rejects when the server refuses it. */
+  addManualModel: (modelId: string) => Promise<void>;
 }
 
 /** Loads and caches one provider's models. Pass `undefined` while unresolved. */
@@ -241,11 +282,11 @@ export function useProviderModels(providerId: string | undefined): UseProviderMo
   }, [providerId, rpc]);
 
   const addManualModel = useCallback(
-    (modelId: string) => {
+    async (modelId: string) => {
       if (providerId === undefined) return;
-      addManualProviderModel(providerId, modelId);
+      await addManualProviderModel(rpc, providerId, modelId);
     },
-    [providerId],
+    [providerId, rpc],
   );
 
   return { ...state, refresh, addManualModel };

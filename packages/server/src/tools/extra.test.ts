@@ -97,6 +97,7 @@ describe('extra tools', () => {
       test: async () => ({ ok: false, detail: 'not implemented' }),
       listModels: () => [],
       models: async () => ({ models: [], source: 'manual' }),
+      addModel: () => [],
       login: async () => ({ loginId: 'login' }),
       cancelLogin: async () => undefined,
     };

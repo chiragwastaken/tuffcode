@@ -543,6 +543,18 @@ CREATE UNIQUE INDEX idx_peers_device ON peers(device_id);
 CREATE UNIQUE INDEX idx_peers_url ON peers(base_url);
 `;
 
+/**
+ * Discovery keeps a row a thread or the provider default still points at even after
+ * the endpoint stops listing it. `stale` marks that row so the picker can label it
+ * instead of presenting it as a normal choice. `manual` marks a row the user typed,
+ * which no refresh may drop; `source = 'manual'` alone cannot carry that meaning
+ * because config fallback and agent providers use it too.
+ */
+const PROVIDER_MODEL_STALE_SQL = `
+ALTER TABLE provider_models ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE provider_models ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -648,5 +660,10 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 21,
     name: 'peers',
     sql: PEERS_SQL,
+  },
+  {
+    version: 22,
+    name: 'provider-model-stale',
+    sql: PROVIDER_MODEL_STALE_SQL,
   },
 ];
