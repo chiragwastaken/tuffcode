@@ -760,15 +760,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     touch(server);
     try {
       await enforceCap(server);
-      const diagnostics = await lspDiagnostics(server, input);
-      // Record the result the tool sees, so a provider merged in later is counted too.
-      recordSummaryPath(
-        root,
-        input.filePath,
-        diagnostics,
-        resolved.definition.id === 'typescript-language-server' ? 'typescript' : 'tsc',
-      );
-      return diagnostics;
+      return await lspDiagnostics(server, input);
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
         // An abandoned cold start has already been killed; do not keep a dead entry.
@@ -806,17 +798,32 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     }
   }
 
-  /** Language server or `tsc` results, then ESLint as a sibling provider. */
+  /**
+   * The language server or tsc result, then every other provider. The summary records
+   * this merged value, so a provider added here later (ESLint) is counted instead of
+   * the file showing as clean.
+   */
   async function diagnosticsFor(input: LspDiagnosticsInput): Promise<LspDiagnostic[] | null> {
     const primary = await languageDiagnostics(input);
     // A plain JavaScript project has no TypeScript tooling but may still have ESLint;
     // the lint provider must run even when the language server has nothing to say.
     const lint = await eslint.diagnosticsFor(input);
-    if (primary === null) {
-      return lint === null ? null : lint.slice(0, MAX_DIAGNOSTICS_PER_FILE);
-    }
-    if (lint === null || lint.length === 0) return primary;
-    return [...primary, ...lint].slice(0, MAX_DIAGNOSTICS_PER_FILE);
+    const merged =
+      primary === null
+        ? lint === null
+          ? null
+          : lint.slice(0, MAX_DIAGNOSTICS_PER_FILE)
+        : lint === null || lint.length === 0
+          ? primary
+          : [...primary, ...lint].slice(0, MAX_DIAGNOSTICS_PER_FILE);
+    if (merged === null) return null;
+    const root = await realRoot(input.worktree);
+    const source =
+      merged.length > 0 && merged.every((diagnostic) => diagnostic.source === 'tsc')
+        ? 'tsc'
+        : 'typescript';
+    recordSummaryPath(root, input.filePath, merged, source);
+    return merged;
   }
 
   function summaryFor(worktree: string): { files: DiagnosticsSummaryEntry[] } {
