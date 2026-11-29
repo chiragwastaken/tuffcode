@@ -150,18 +150,32 @@ export async function checkNow(options: UpdaterOptions = {}): Promise<UpdateChec
   }
 
   try {
-    applyUpdateChannel(resolveUpdateChannel(options));
+    const channel = resolveUpdateChannel(options);
+    applyUpdateChannel(channel);
     const result = await autoUpdater.checkForUpdates();
     if (result === null) {
       return { status: 'unavailable', version: null, detail: BUSY_DETAIL, checkedAt };
     }
     const version = result.updateInfo.version;
     const current = app.getVersion();
-    if (version !== current) {
+    // electron-updater decides availability itself. On a channel that refuses downgrades,
+    // a lower feed version comes back with isUpdateAvailable false while updateInfo still
+    // names it; reporting that as available would promise a download that never starts.
+    if (result.isUpdateAvailable) {
       return {
         status: 'available',
         version,
         detail: `Tuffcode ${version} is available.`,
+        checkedAt,
+      };
+    }
+    if (version !== current) {
+      return {
+        status: 'current',
+        version: current,
+        detail:
+          `Tuffcode ${current} is newer than the latest ${channel} release, ` +
+          `${version}; no update is offered.`,
         checkedAt,
       };
     }

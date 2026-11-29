@@ -35,6 +35,7 @@ vi.mock('electron', () => ({ app: appMock, dialog: dialogMock }));
 
 const updaterMock = vi.hoisted(() => {
   const handlers = new Map<string, (payload: unknown) => void>();
+  let channel: string | null = null;
   return {
     handlers,
     autoUpdater: {
@@ -42,11 +43,23 @@ const updaterMock = vi.hoisted(() => {
       autoInstallOnAppQuit: false,
       allowPrerelease: false,
       allowDowngrade: false,
-      channel: null as string | null,
+      // AppUpdater's channel setter always turns allowDowngrade on. Mirroring that here
+      // is what makes the stable branch in applyUpdateChannel observable: without the
+      // explicit reset the flag stays true and the stable assertions fail.
+      get channel(): string | null {
+        return channel;
+      },
+      set channel(value: string | null) {
+        channel = value;
+        this.allowDowngrade = true;
+      },
       on: (event: string, handler: (payload: unknown) => void): void => {
         handlers.set(event, handler);
       },
-      checkForUpdates: vi.fn<() => Promise<{ updateInfo: { version: string } } | null>>(),
+      checkForUpdates:
+        vi.fn<
+          () => Promise<{ isUpdateAvailable: boolean; updateInfo: { version: string } } | null>
+        >(),
       quitAndInstall: vi.fn<() => void>(),
     },
   };
@@ -110,9 +123,11 @@ beforeEach(() => {
   updaterMock.handlers.clear();
   updaterMock.autoUpdater.autoDownload = false;
   updaterMock.autoUpdater.autoInstallOnAppQuit = false;
+  // Reset the channel first: its setter turns allowDowngrade on, so the flags are
+  // cleared after it to give every test the same starting state.
+  updaterMock.autoUpdater.channel = null;
   updaterMock.autoUpdater.allowPrerelease = false;
   updaterMock.autoUpdater.allowDowngrade = false;
-  updaterMock.autoUpdater.channel = null;
   updaterMock.autoUpdater.checkForUpdates.mockReset();
   updaterMock.autoUpdater.quitAndInstall.mockReset();
   appMock.getVersion.mockReset();
@@ -249,8 +264,12 @@ describe('applyUpdateChannel', () => {
   });
 
   it('disallows the downgrade the packaged 0.3.3 log reported', () => {
-    // AppUpdater logs "downgrade is ${allowDowngrade ? 'allowed' : 'disallowed'}", so a
-    // stable client must end with the flag off even though setting the channel turned it on.
+    // AppUpdater's channel setter turns the flag on, which is what the packaged 0.3.3 log
+    // showed. Assigning the channel directly pins that ordering in the double, so the
+    // stable branch in applyUpdateChannel is the only thing that can end it false.
+    updaterMock.autoUpdater.channel = 'latest';
+    expect(updaterMock.autoUpdater.allowDowngrade).toBe(true);
+
     applyUpdateChannel('stable');
 
     expect(updaterMock.autoUpdater.allowDowngrade).toBe(false);
@@ -326,7 +345,10 @@ describe('checkNow', () => {
   });
 
   it('reports an available version when the feed is newer', async () => {
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.4' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: true,
+      updateInfo: { version: '0.1.4' },
+    });
 
     const outcome = await checkNow(enabledOptions);
 
@@ -336,7 +358,10 @@ describe('checkNow', () => {
   });
 
   it('follows the stored beta channel before reading the feed', async () => {
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.2.0' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: true,
+      updateInfo: { version: '0.2.0' },
+    });
     const dbFile = settingsDb([['updateChannel', '"beta"']]);
 
     await checkNow({ env: {}, packaged: true, dbFile });
@@ -348,6 +373,7 @@ describe('checkNow', () => {
 
   it('follows the stored nightly channel before reading the feed', async () => {
     updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: true,
       updateInfo: { version: '0.2.0-nightly.3' },
     });
     const dbFile = settingsDb([['updateChannel', '"nightly"']]);
@@ -360,7 +386,10 @@ describe('checkNow', () => {
   });
 
   it('offers stable again after a nightly check', async () => {
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
     updaterMock.autoUpdater.allowPrerelease = true;
     updaterMock.autoUpdater.allowDowngrade = true;
     updaterMock.autoUpdater.channel = 'nightly';
@@ -374,7 +403,10 @@ describe('checkNow', () => {
   });
 
   it('follows the stored stable channel before reading the feed', async () => {
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
     updaterMock.autoUpdater.allowPrerelease = true;
     updaterMock.autoUpdater.channel = 'beta';
     const dbFile = settingsDb([['updateChannel', '"stable"']]);
@@ -393,13 +425,51 @@ describe('checkNow', () => {
   });
 
   it('reports current when the feed matches the running version', async () => {
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
 
     const outcome = await checkNow(enabledOptions);
 
     expect(outcome.status).toBe('current');
     expect(outcome.version).toBe('0.1.3');
     expect(outcome.detail).toBe('Tuffcode 0.1.3 is up to date.');
+  });
+
+  it('reports current and explains when stable refuses a nightly downgrade', async () => {
+    // electron-updater returns isUpdateAvailable false for a lower version when the
+    // channel refuses downgrades, but updateInfo still names that lower version.
+    appMock.getVersion.mockReturnValue('0.3.4-nightly.20261128');
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.3.3' },
+    });
+
+    const outcome = await checkNow(enabledOptions);
+
+    expect(outcome.status).toBe('current');
+    expect(outcome.version).toBe('0.3.4-nightly.20261128');
+    expect(outcome.detail).toBe(
+      'Tuffcode 0.3.4-nightly.20261128 is newer than the latest stable release, ' +
+        '0.3.3; no update is offered.',
+    );
+  });
+
+  it('reports current and explains when stable refuses a beta downgrade', async () => {
+    appMock.getVersion.mockReturnValue('0.3.4-beta.1');
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.3.3' },
+    });
+
+    const outcome = await checkNow(enabledOptions);
+
+    expect(outcome.status).toBe('current');
+    expect(outcome.detail).toBe(
+      'Tuffcode 0.3.4-beta.1 is newer than the latest stable release, ' +
+        '0.3.3; no update is offered.',
+    );
   });
 
   it('reports unavailable when a check is already running', async () => {
@@ -504,7 +574,10 @@ describe('setupUpdater', () => {
 
   it('checks once shortly after startup and logs the result', async () => {
     const { logger, calls } = createLogger();
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
     setupUpdater(logger, enabledOptions);
 
     await vi.advanceTimersByTimeAsync(2999);
@@ -522,7 +595,10 @@ describe('setupUpdater', () => {
 
   it('sets the stored beta channel before the launch check runs', async () => {
     const { logger } = createLogger();
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
     const dbFile = settingsDb([['updateChannel', '"beta"']]);
     setupUpdater(logger, { env: {}, packaged: true, dbFile });
 
@@ -544,7 +620,10 @@ describe('setupUpdater', () => {
 
   it('sets the stable channel before the launch check runs', async () => {
     const { logger } = createLogger();
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({
+      isUpdateAvailable: false,
+      updateInfo: { version: '0.1.3' },
+    });
     const dbFile = settingsDb([['updateChannel', '"stable"']]);
     setupUpdater(logger, { env: {}, packaged: true, dbFile });
 
