@@ -1,4 +1,5 @@
 import type { Logger } from '@tuffcode/shared';
+import { SHUTDOWN_TIMEOUT_MS } from './shutdown';
 
 /**
  * Set by electron-updater's AppImageUpdater on the binary it spawns after an install
@@ -7,9 +8,17 @@ import type { Logger } from '@tuffcode/shared';
  */
 export const UPDATER_RELAUNCH_ENV = 'APPIMAGE_SILENT_INSTALL';
 
-/** Attempts span 1.75 s: six tries with five waits between them. */
-export const LOCK_RETRY_ATTEMPTS = 6;
 export const LOCK_RETRY_DELAY_MS = 350;
+
+/** Room past the shutdown budget so the last attempt lands after will-quit. */
+const LOCK_RETRY_MARGIN_MS = 250;
+
+/** Attempts needed to cover a full server shutdown plus the margin. */
+export const LOCK_RETRY_ATTEMPTS =
+  Math.ceil((SHUTDOWN_TIMEOUT_MS + LOCK_RETRY_MARGIN_MS) / LOCK_RETRY_DELAY_MS) + 1;
+
+/** Time the attempts span, from the first failure to the last attempt. */
+export const LOCK_RETRY_WINDOW_MS = (LOCK_RETRY_ATTEMPTS - 1) * LOCK_RETRY_DELAY_MS;
 
 export function isUpdaterRelaunch(env: NodeJS.ProcessEnv = process.env): boolean {
   return env[UPDATER_RELAUNCH_ENV] === 'true';

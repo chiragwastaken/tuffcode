@@ -2,10 +2,12 @@ import { describe, expect, it, vi, type Mock } from 'vitest';
 import {
   LOCK_RETRY_ATTEMPTS,
   LOCK_RETRY_DELAY_MS,
+  LOCK_RETRY_WINDOW_MS,
   acquireSingleInstanceLock,
   isAppImageLaunch,
   isUpdaterRelaunch,
 } from './instance-lock';
+import { SHUTDOWN_TIMEOUT_MS } from './shutdown';
 
 interface LockLogger {
   logger: { warn: Mock; error: Mock };
@@ -41,6 +43,13 @@ describe('isAppImageLaunch', () => {
   });
 });
 
+describe('retry window', () => {
+  it('covers the whole server shutdown budget plus a margin', () => {
+    expect(LOCK_RETRY_WINDOW_MS).toBeGreaterThan(SHUTDOWN_TIMEOUT_MS);
+    expect((LOCK_RETRY_ATTEMPTS - 1) * LOCK_RETRY_DELAY_MS).toBe(LOCK_RETRY_WINDOW_MS);
+  });
+});
+
 describe('acquireSingleInstanceLock', () => {
   it('retries for an updater relaunch and acquires the lock once the parent releases it', async () => {
     let calls = 0;
@@ -70,6 +79,31 @@ describe('acquireSingleInstanceLock', () => {
       attempt: 2,
       attempts: LOCK_RETRY_ATTEMPTS,
     });
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it('acquires when the parent releases after the previous 1.75 s window', async () => {
+    let elapsed = 0;
+    const previousAttempts = 6;
+    const previousWindowMs = (previousAttempts - 1) * LOCK_RETRY_DELAY_MS;
+    const releaseAt = previousWindowMs + LOCK_RETRY_DELAY_MS;
+    const request = vi.fn(() => elapsed >= releaseAt);
+    const sleep = vi.fn(async (ms: number) => {
+      elapsed += ms;
+    });
+    const { logger, error } = createLogger();
+
+    const acquired = await acquireSingleInstanceLock({
+      request,
+      updaterRelaunch: true,
+      logger,
+      sleep,
+    });
+
+    expect(acquired).toBe(true);
+    expect(elapsed).toBeGreaterThan(previousWindowMs);
+    expect(elapsed).toBeLessThanOrEqual(LOCK_RETRY_WINDOW_MS);
+    expect(request.mock.calls.length).toBeGreaterThan(previousAttempts);
     expect(error).not.toHaveBeenCalled();
   });
 
