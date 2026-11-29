@@ -5,6 +5,33 @@ the project uses semantic versioning.
 
 ## [Unreleased]
 
+### Linux support
+
+- Linux is a first class target alongside Windows. `pnpm build:linux` produces
+  `Tuffcode-<version>-x86_64.AppImage`, `Tuffcode_<version>_amd64.deb` and `latest-linux.yml`, with
+  a desktop entry, a PNG icon set, `tuffcode` as the package and executable name, and an AppArmor
+  userns profile installed by the deb so the sandbox works without setuid. The AppImage uses the
+  static runtime and runs without libfuse2.
+- The terminal resolves a POSIX shell from `$SHELL`, then bash, sh and zsh, and the pty backend
+  loads lazily so a missing native module degrades to a warning instead of failing boot.
+- Plugin `.zip` and `.skill` archives list and extract through `unzip` when `bsdtar` is absent.
+- POSIX timeouts, aborts and ACP, MCP and provider login termination kill the whole process group,
+  so no grandchild survives a stop.
+- Path containment resolves symlinks before comparing, so a link inside a worktree cannot reach
+  outside it; the worktree lookup folds case only on Windows.
+- `HOME` wins over `USERPROFILE` on Linux, and `core.longpaths` is passed to git only on Windows.
+- The desktop sets a name and window icon that match the packaged desktop entry, measures the
+  window controls overlay inset instead of assuming 140 px, pops the application menu with Alt in a
+  frameless window, and stops cleanly on SIGTERM, SIGINT, SIGHUP and logind shutdown.
+- Secrets detect the storage backend and fail with a remedy when no keyring is available, and the
+  encryption calls are async so a locked keyring does not freeze the window.
+- Notifications are retained until they are clicked, report real delivery, and a click focuses the
+  window and opens the target thread.
+- The tray keeps the server running when the window closes, and an explicit Quit stops it.
+- A system theme change repaints the window chrome.
+- The Playwright harness runs on Linux with an isolated XDG data directory, and `bench-memory`
+  samples the real process tree there.
+
 ## [0.3.2] - 2026-11-26
 
 ### Fixes
