@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  clearRemoteWarningOnSettingsChange,
+  getRemoteWarningState,
   INITIAL_REMOTE_WARNING_STATE,
+  publishRemoteWarning,
   reduceRemoteWarning,
+  shouldShowRemoteWarning,
   type RemoteWarningState,
 } from './RemoteWarningBanner';
 
@@ -69,5 +73,73 @@ describe('remote warning reducer', () => {
   it('ignores warning codes owned by other features', () => {
     const state = withWarning('commands', 'Skipped a command file with bad frontmatter.');
     expect(state).toBe(INITIAL_REMOTE_WARNING_STATE);
+  });
+});
+
+describe('replayed warnings and clearing', () => {
+  const BIND = 'Remote access could not listen on 0.0.0.0:4310 (EADDRINUSE).';
+
+  it('keeps a dismissed banner dismissed when the same frame is replayed', () => {
+    const dismissed = reduceRemoteWarning(withWarning('remote-bind-failed', BIND), {
+      type: 'dismiss',
+    });
+
+    const replayed = reduceRemoteWarning(dismissed, {
+      type: 'warning',
+      payload: { code: 'remote-bind-failed', message: BIND },
+    });
+
+    expect(replayed).toBe(dismissed);
+    expect(replayed.dismissed).toBe(true);
+  });
+
+  it('re-arms a dismissed banner when a different warning arrives', () => {
+    const dismissed = reduceRemoteWarning(withWarning('remote-bind-failed', BIND), {
+      type: 'dismiss',
+    });
+
+    const again = reduceRemoteWarning(dismissed, {
+      type: 'warning',
+      payload: {
+        code: 'remote-bind-failed',
+        message: 'Remote access could not listen on 0.0.0.0:4311 (EADDRNOTAVAIL).',
+      },
+    });
+
+    expect(again.dismissed).toBe(false);
+    expect(again.warning?.message).toContain('4311');
+  });
+
+  it('clears on a clear action and stays a no-op when already clear', () => {
+    const state = withWarning('remote-bind-failed', BIND);
+    expect(reduceRemoteWarning(state, { type: 'clear' })).toEqual(INITIAL_REMOTE_WARNING_STATE);
+    expect(reduceRemoteWarning(INITIAL_REMOTE_WARNING_STATE, { type: 'clear' })).toBe(
+      INITIAL_REMOTE_WARNING_STATE,
+    );
+  });
+
+  it('clears the published banner when the remote settings change, not otherwise', () => {
+    publishRemoteWarning({ code: 'remote-bind-failed', message: BIND });
+    const same = { enabled: true, bindHost: '0.0.0.0', port: 4310 };
+    clearRemoteWarningOnSettingsChange(
+      same as never,
+      { enabled: true, bindHost: '0.0.0.0', port: 4310 } as never,
+    );
+    expect(getRemoteWarningState().warning).not.toBeNull();
+
+    clearRemoteWarningOnSettingsChange(
+      same as never,
+      { enabled: true, bindHost: '0.0.0.0', port: 4311 } as never,
+    );
+    expect(getRemoteWarningState().warning).toBeNull();
+  });
+
+  it('hides the banner on a paired phone but keeps it on the desktop', () => {
+    const state = withWarning('remote-firewall-hint', 'Remote access is listening on 0.0.0.0:4310');
+    expect(shouldShowRemoteWarning(true, state)).toBe(false);
+    expect(shouldShowRemoteWarning(false, state)).toBe(true);
+    expect(shouldShowRemoteWarning(false, reduceRemoteWarning(state, { type: 'dismiss' }))).toBe(
+      false,
+    );
   });
 });

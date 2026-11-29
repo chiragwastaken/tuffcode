@@ -75,6 +75,27 @@ import { attachWebSocket, type AttachedWebSocket } from './ws.js';
 /** How many recent warnings a renderer that connects late is replayed. */
 const RECENT_WARNING_LIMIT = 20;
 
+/** Warning codes a listener that is up, or turned off, has resolved. */
+const RESOLVED_REMOTE_WARNING_CODES: Readonly<Record<string, true>> = {
+  'remote-bind-failed': true,
+  'remote-reconfigure-failed': true,
+  'remote-firewall-hint': true,
+};
+
+/**
+ * Drops warnings a live listener makes false. They are never persisted, but the ring is
+ * replayed to every new socket, so a resolved failure would otherwise come back after a
+ * reload and tell the user remote is down while it is up.
+ */
+export function pruneResolvedRemoteWarnings(events: ServerEvent[]): void {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== 'server.warning') continue;
+    const code = event.payload.code;
+    if (code !== undefined && RESOLVED_REMOTE_WARNING_CODES[code] === true) events.splice(index, 1);
+  }
+}
+
 /** Node attaches the errno to syscall errors; fall back to the error name. */
 function errorCode(error: unknown): string {
   if (
@@ -517,6 +538,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     remoteServer = server;
     remoteWs = attached;
     remotePort = address !== null && typeof address !== 'string' ? address.port : undefined;
+    // The listener is up, so the old bind and reconfigure failures are no longer true.
+    pruneResolvedRemoteWarnings(recentWarnings);
     const boundPort = remotePort ?? remote.port;
     const publicHost = publicHostname(remote.publicUrl);
     if (process.platform === 'linux' && publicHost !== undefined && !publicHostIsLocal(publicHost)) {
@@ -537,6 +560,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     remoteServer = undefined;
     remoteWs = undefined;
     remotePort = undefined;
+    // Nothing is listening now, so a warning about the previous listener is history the
+    // next socket must not be told; a fresh failure emits its own warning.
+    pruneResolvedRemoteWarnings(recentWarnings);
     sockets.disconnectAllRemote();
     if (attached !== undefined) await attached.close();
     if (server !== undefined) {
