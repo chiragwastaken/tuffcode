@@ -117,9 +117,19 @@ jobs:
 
       # Same CLI overrides as the nightly workflow, so the asset names match
       # whether or not PR #50's electron-builder.yml linux block is merged.
+      # Main has no linux icon set yet: PR #50 adds resources/icons, and until
+      # it lands electron-builder falls back to win.icon (icon.ico), which its
+      # icon tool rejects with 'Unsupported input format ".ico"'. Point at the
+      # 512 PNG that exists today, and stop overriding once the set is present
+      # so the artifact gets every size.
       - name: Build AppImage and deb
         run: |
+          icon=()
+          if [ ! -d apps/desktop/resources/icons ]; then
+            icon=(-c.linux.icon="$PWD/apps/web/public/icons/icon-512.png")
+          fi
           pnpm --filter @tuffcode/desktop exec electron-builder --linux AppImage deb --publish never \
+            "${icon[@]}" \
             -c.linux.executableName=tuffcode \
             -c.appImage.artifactName='Tuffcode-${version}-${arch}.AppImage' \
             -c.deb.artifactName='Tuffcode_${version}_${arch}.deb'
