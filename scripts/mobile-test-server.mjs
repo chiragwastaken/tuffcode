@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -61,10 +61,64 @@ const ALLOWED_TEXT = 'The command ran successfully.';
 const CODE_WORD = 'show-code';
 const CODE_TEXT = 'Here is the constant:\n\n```ts\nconst answer = 42;\n```\n';
 
-if (!existsSync(serverEntry)) {
+/** Newest mtime under a file or directory, ignoring build output and dependencies. */
+function newestMtime(target) {
+  const stat = statSync(target);
+  if (stat.isFile()) return stat.mtimeMs;
+  let newest = 0;
+  for (const entry of readdirSync(target, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === '.vite') continue;
+    newest = Math.max(newest, newestMtime(join(target, entry.name)));
+  }
+  return newest;
+}
+
+/**
+ * True when the built renderer predates any source it was built from. A reused worktree
+ * can leave a dist from an older checkout, and serving it makes a passing tail describe
+ * code that was not built.
+ */
+function webBuildStale() {
+  const index = join(webRoot, 'index.html');
+  if (!existsSync(index)) return true;
+  const built = statSync(index).mtimeMs;
+  const sources = [
+    join(root, 'apps', 'web', 'src'),
+    join(root, 'apps', 'web', 'index.html'),
+    join(root, 'apps', 'web', 'package.json'),
+    join(root, 'apps', 'web', 'vite.config.ts'),
+    join(root, 'apps', 'web', 'tsconfig.json'),
+  ];
+  for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    sources.push(join(root, 'packages', entry.name, 'src'));
+    sources.push(join(root, 'packages', entry.name, 'package.json'));
+  }
+  return sources.some((source) => existsSync(source) && newestMtime(source) > built);
+}
+
+/** True when the built server bundle predates any source it was built from. */
+function serverBuildStale() {
+  const bundle = join(root, 'packages', 'server', 'dist', 'server.js');
+  if (!existsSync(bundle)) return true;
+  const built = statSync(bundle).mtimeMs;
+  const sources = [
+    join(root, 'packages', 'server', 'src'),
+    join(root, 'packages', 'server', 'package.json'),
+    join(root, 'scripts', 'build-server.mjs'),
+  ];
+  for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    sources.push(join(root, 'packages', entry.name, 'src'));
+    sources.push(join(root, 'packages', entry.name, 'package.json'));
+  }
+  return sources.some((source) => existsSync(source) && newestMtime(source) > built);
+}
+
+if (serverBuildStale()) {
   execFileSync(pnpm, ['build:server'], { cwd: root, stdio: 'inherit' });
 }
-if (!existsSync(join(webRoot, 'index.html'))) {
+if (webBuildStale()) {
   execFileSync(pnpm, ['--filter', '@tuffcode/web', 'build'], { cwd: root, stdio: 'inherit' });
 }
 
