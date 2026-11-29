@@ -11,6 +11,8 @@ export interface BootstrapInfo {
   remote?: boolean;
   /** The name the paired device chose, shown in the desktop device list. */
   deviceName?: string;
+  /** Stable id of the server that served the page, not of this session. */
+  deviceId?: string;
 }
 
 /** The `GET /bootstrap` payload a served origin returns to a browser. */
@@ -24,6 +26,8 @@ export interface BootstrapResponse {
   token?: string;
   remote?: boolean;
   deviceName?: string;
+  /** Stable id of the server that served the page, so a client can key on the machine. */
+  deviceId?: string;
 }
 
 export type ConnectionStatus = 'connecting' | 'open' | 'closed' | 'protocol-error';

@@ -69,6 +69,7 @@ export function parseBootstrapResponse(raw: unknown): BootstrapResponse {
   const home = typeof source.home === 'string' ? source.home : undefined;
   const remote = source.remote === true;
   const deviceName = typeof source.deviceName === 'string' ? source.deviceName : undefined;
+  const deviceId = typeof source.deviceId === 'string' ? source.deviceId : undefined;
   return {
     port,
     version: readText(source, 'version'),
@@ -78,6 +79,7 @@ export function parseBootstrapResponse(raw: unknown): BootstrapResponse {
     ...(typeof token === 'string' && token.length > 0 ? { token } : {}),
     ...(remote ? { remote } : {}),
     ...(deviceName === undefined ? {} : { deviceName }),
+    ...(deviceId === undefined ? {} : { deviceId }),
   };
 }
 
@@ -138,6 +140,7 @@ export async function resolveBootstrap(
     ...(payload.token === undefined ? {} : { token: payload.token }),
     ...(payload.remote === true ? { remote: true } : {}),
     ...(payload.deviceName === undefined ? {} : { deviceName: payload.deviceName }),
+    ...(payload.deviceId === undefined ? {} : { deviceId: payload.deviceId }),
   };
   return { bootstrap, wsUrl: browserWsUrl(location, payload.wsPath) };
 }

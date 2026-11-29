@@ -89,7 +89,17 @@ export const RemoteSessionViewSchema = z.object({
 });
 export type RemoteSessionView = z.infer<typeof RemoteSessionViewSchema>;
 
-export const PairClaimResultSchema = z.object({ session: RemoteSessionViewSchema });
+/**
+ * Names the server a client reached, not the caller. The id is generated once per
+ * database, so re-pairing or restarting the server does not change it.
+ */
+export const DeviceIdentitySchema = z.object({ deviceId: z.string() });
+export type DeviceIdentity = z.infer<typeof DeviceIdentitySchema>;
+
+export const PairClaimResultSchema = z.object({
+  session: RemoteSessionViewSchema,
+  deviceId: z.string(),
+});
 export type PairClaimResult = z.infer<typeof PairClaimResultSchema>;
 
 export const RemoteSessionListSchema = z.object({ sessions: RemoteSessionViewSchema.array() });

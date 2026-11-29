@@ -10,6 +10,7 @@ import {
   PairCreateResultSchema,
   REMOTE_SESSION_COOKIE,
   RemoteSessionListSchema,
+  RemoteSessionViewSchema,
   type RemoteSettings,
 } from '@tuffcode/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -315,8 +316,15 @@ describe('http surface', () => {
     expect(setCookie).not.toContain('Secure');
     expect(setCookie).toContain('SameSite=Strict');
     const token = cookieToken(first);
-    const claimed = PairClaimResultSchema.parse(await first.json());
+    const rawClaim = (await first.json()) as unknown;
+    const claimed = PairClaimResultSchema.parse(rawClaim);
     expect(claimed.session.deviceName).toBe('Pixel 9');
+    // The id names the server, not the session, and stays stable across pairings.
+    const deviceId = harness.repos.remoteSessions.ensureDeviceId();
+    expect(claimed.deviceId).toBe(deviceId);
+    // An older client that only knows `session` still parses the added field.
+    const legacy = z.object({ session: RemoteSessionViewSchema }).parse(rawClaim);
+    expect(legacy.session.deviceName).toBe('Pixel 9');
 
     const stored = harness.repos.remoteSessions.list();
     expect(stored).toHaveLength(1);
@@ -563,6 +571,7 @@ describe('http surface', () => {
   it('keeps the home directory out of the bootstrap payload', async () => {
     harness = await startHarness({ remote: PAIRING_REMOTE });
     const claimed = await claim(harness, await createCode(harness), 'Phone');
+    const claimedBody = PairClaimResultSchema.parse(await claimed.json());
     const cookie = `${REMOTE_SESSION_COOKIE}=${cookieToken(claimed)}`;
     const bootstrap = await fetch(harness.url('/bootstrap'), { headers: { cookie } });
     expect(bootstrap.status).toBe(200);
@@ -571,6 +580,10 @@ describe('http surface', () => {
     expect(body['remote']).toBe(true);
     expect(body['deviceName']).toBe('Phone');
     expect(body['wsPath']).toBe('/ws');
+    // Bootstrap and the claim name the same server, and it is not the session id.
+    expect(body['deviceId']).toBe(harness.repos.remoteSessions.ensureDeviceId());
+    expect(body['deviceId']).toBe(claimedBody.deviceId);
+    expect(body['deviceId']).not.toBe(claimedBody.session.id);
 
     const anonymous = await fetch(harness.url('/bootstrap'));
     expect(anonymous.status).toBe(401);
