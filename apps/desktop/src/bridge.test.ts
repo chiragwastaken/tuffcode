@@ -300,6 +300,33 @@ describe('handleChildMessage', () => {
     ]);
   });
 
+  it('reports success for a slow write that completes before the timeout', async () => {
+    const { child, messages } = createChild();
+    const base = createStore({}).store;
+    const values = new Map<string, string>();
+    const gate = Promise.withResolvers<void>();
+    const store: SecretStore = {
+      ...base,
+      setAsync: async (key, value) => {
+        await gate.promise;
+        values.set(key, value);
+      },
+    };
+
+    const pending = handleChildMessage(
+      child,
+      { id: 'slow-write', type: 'secret.set', key: 'openai', value: 'sk-test' },
+      store,
+      undefined,
+      100,
+    );
+    gate.resolve();
+
+    await expect(pending).resolves.toEqual({ id: 'slow-write', ok: true });
+    expect(values.get('openai')).toBe('sk-test');
+    expect(messages).toEqual([{ id: 'slow-write', ok: true }]);
+  });
+
   it('returns a timeout reply instead of hanging on a stuck store', async () => {
     const { child, messages } = createChild();
     const base = createStore({ openai: 'sk-test' }).store;
