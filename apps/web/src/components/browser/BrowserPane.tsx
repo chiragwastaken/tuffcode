@@ -1,6 +1,7 @@
 import { EmptyState, IconButton, Input } from '@tuffcode/ui';
 import { ArrowLeft, ArrowRight, ExternalLink, Globe, RotateCw, Wrench } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { browserPaneMode } from './browser-mode';
 
 /**
  * The Browser dock. On the desktop the page is a native `WebContentsView` owned by the
@@ -38,7 +39,9 @@ export interface BrowserPaneProps {
 }
 
 export function BrowserPane({ initialUrl }: BrowserPaneProps) {
-  const view = window.tuffcode?.browserView;
+  // The native view needs the desktop bridge surface; a browser tab and a paired phone
+  // have none, so they keep the iframe (see browser-mode.ts).
+  const view = browserPaneMode(window.tuffcode) === 'view' ? window.tuffcode?.browserView : undefined;
   const [history, setHistory] = useState<string[]>(() =>
     initialUrl === undefined ? [] : [initialUrl],
   );
