@@ -1,17 +1,22 @@
 name: CI
 
 on:
+  # Only main is built on push; pull requests are not filtered by base branch.
   push:
     branches: [main]
+  # Any base branch: stacked PRs target a stack branch, not main, and filtering
+  # on `main` skipped them entirely. No path filter either, because a
+  # workflow-only PR is exactly the one that must prove the matrix.
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# Keyed on the PR number, not the ref: a stacked PR and its base branch share a
+# ref prefix and would otherwise cancel each other's runs.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
