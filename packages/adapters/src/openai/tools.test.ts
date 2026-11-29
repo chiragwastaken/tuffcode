@@ -1163,6 +1163,8 @@ describe('classifyExtraTool', () => {
     expect(classifyExtraTool('browser', safe, 'accept-edits')).toBe('approve');
     expect(classifyExtraTool('browser', safe, 'full-auto')).toBe('allow');
     expect(classifyExtraTool('browser', { ...safe, submit: true }, 'full-auto')).toBe('approve');
+    // Read-only denies before any approval can be requested.
+    expect(classifyExtraTool('browser', { ...safe, submit: true }, 'read-only')).toBe('deny');
     // A submit button and a password field ask in every mode.
     expect(
       classifyExtraTool('browser', { action: 'click', ref: 2, role: 'button', name: 'Sign in' }, 'full-auto'),

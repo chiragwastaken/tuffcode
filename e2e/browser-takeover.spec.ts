@@ -81,6 +81,13 @@ test('refuses agent clicks while the user owns the page and restores them on rel
     // The user takes the page; the agent's click is refused with the lease message.
     await page.getByTestId('browser-takeover').click();
     await expect(page.getByTestId('browser-taken-over')).toBeVisible();
+
+    // A renderer reload loses the event, so the pane must read the lease on mount.
+    await page.reload();
+    await expect(page.getByTestId('app-shell')).toBeVisible();
+    await openDock(page, 'browser');
+    await expect(page.getByTestId('browser-taken-over')).toBeVisible();
+
     await sendMessage(page, 'browser-takeover-click');
     await expectAssistantText(page, 'Clicked.');
     await expect.poll(events, { timeout: 30_000 }).toContain('taken over');

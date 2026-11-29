@@ -23,11 +23,19 @@ export interface ToolParameterSchema {
   default?: string | number | boolean;
 }
 
+/** One action-conditional branch: these actions require these arguments. */
+export interface ToolParametersBranch {
+  properties: Record<string, ToolParameterSchema>;
+  required: string[];
+}
+
 export interface ToolParameters {
   type: 'object';
   properties: Record<string, ToolParameterSchema>;
   required: string[];
   additionalProperties: false;
+  /** When present, exactly one branch must match the call. */
+  oneOf?: readonly ToolParametersBranch[];
 }
 
 export interface ToolSchema {
@@ -508,11 +516,49 @@ export const BROWSER_TOOL: ExtraToolSchema = {
     properties: {
       action: {
         type: 'string',
-        description: 'One of snapshot, console, requests, url.',
+        description:
+          'snapshot, console, requests or url read the page; navigate loads url; click, type, scroll and press act on a ref from the latest snapshot.',
+        enum: [
+          'snapshot',
+          'console',
+          'requests',
+          'url',
+          'navigate',
+          'click',
+          'type',
+          'scroll',
+          'press',
+        ],
       },
+      ref: {
+        type: 'string',
+        description: 'Element ref from the latest snapshot, for example @e1. Required for click, type, scroll and press.',
+      },
+      role: { type: 'string', description: 'The ref role from the snapshot, for example button. Required for interactions.' },
+      name: { type: 'string', description: 'The ref accessible name from the snapshot. Required for interactions.' },
+      text: { type: 'string', description: 'Text to type into the ref. Required for type.' },
+      key: { type: 'string', description: 'Key to press, for example Enter. Defaults to Enter.' },
+      url: { type: 'string', description: 'Absolute http or https URL. Required for navigate.' },
     },
     required: ['action'],
     additionalProperties: false,
+    oneOf: [
+      {
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['snapshot', 'console', 'requests', 'url', 'navigate'],
+          },
+        },
+        required: ['action'],
+      },
+      {
+        properties: {
+          action: { type: 'string', enum: ['click', 'type', 'scroll', 'press'] },
+        },
+        required: ['action', 'ref', 'role', 'name'],
+      },
+    ],
   },
 };
 

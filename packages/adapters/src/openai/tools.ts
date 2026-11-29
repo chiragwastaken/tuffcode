@@ -293,10 +293,10 @@ export function classifyExtraTool(
       if (mode === 'read-only') return 'deny';
       return mode === 'full-auto' ? 'allow' : 'approve';
     }
+    if (mode === 'read-only') return 'deny';
     // An interaction that could submit a form or fill a credential always asks, in
     // every mode including full-auto: that is the prompt-injection mitigation.
     if (args['submit'] === true) return 'approve';
-    if (mode === 'read-only') return 'deny';
     // The ref risk comes from the last snapshot. An unknown ref (stale, or never
     // snapshotted on this page) fails closed and asks rather than guessing.
     const ref = typeof args['ref'] === 'number' ? args['ref'] : 0;
