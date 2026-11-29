@@ -140,7 +140,7 @@ export function ActivityContext({ threadId, showPrompt }: { threadId: string; sh
     }
     if (warnings.day && !warned.current.has('day')) {
       warned.current.add('day');
-      toast.warning("Today's spend in this thread passed the configured warning threshold.");
+      toast.warning("Today's spend across all threads passed the configured warning threshold.");
     }
   }, [warnings.thread, warnings.day]);
   const [promptOpen, setPromptOpen] = useState(showPrompt);
