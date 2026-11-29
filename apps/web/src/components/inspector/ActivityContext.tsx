@@ -1,6 +1,7 @@
+import type { RpcResult } from '@tuffcode/contracts';
 import { Button, PERMISSION_LABEL, cn } from '@tuffcode/ui';
 import { ChevronRight, FolderGit2, GitBranch, HardDrive, ShieldCheck, Sparkles } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
@@ -9,7 +10,10 @@ import {
   contextBarTone,
   formatPercent,
   formatTokenCount,
+  formatUsd,
   limitSourceLabel,
+  spendWarnings,
+  todayCostUsd,
   usagePercent,
   type ContextUsage,
 } from '../thread/context-meter';
@@ -51,6 +55,33 @@ function useContextUsage(threadId: string): ContextUsage | null {
   return usage;
 }
 
+/** Per-turn usage and the thread total, refreshed when a usage frame arrives. */
+function useThreadUsage(threadId: string): RpcResult<'usage.get'> | null {
+  const rpc = useRpc();
+  const [usage, setUsage] = useState<RpcResult<'usage.get'> | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    setUsage(null);
+    function load(): void {
+      void rpc.request('usage.get', { threadId }).then(
+        (result) => {
+          if (!disposed) setUsage(result);
+        },
+        () => undefined,
+      );
+    }
+    load();
+    const unsubscribe = rpc.onEvent((event) => {
+      if (event.type === 'thread.event' && event.payload.type === 'usage') load();
+    });
+    return () => {
+      disposed = true;
+      unsubscribe();
+    };
+  }, [rpc, threadId]);
+  return usage;
+}
+
 /**
  * The top of the Activity panel: where the thread runs and how full its context is.
  * The colored rows split the window by prompt segment, the same numbers the composer
@@ -63,6 +94,28 @@ export function ActivityContext({ threadId, showPrompt }: { threadId: string; sh
   const provider = useAppStore((state) => state.providers.find((entry) => entry.id === thread?.providerId));
   const threshold = useAppStore((state) => state.settings?.contextWarningThreshold ?? 0.8);
   const usage = useContextUsage(threadId);
+  const spend = useThreadUsage(threadId);
+  const spendSettings = useAppStore((state) => state.settings?.spend);
+  const warned = useRef(new Set<'thread' | 'day'>());
+  const warnings =
+    spend === null
+      ? { thread: false, day: false }
+      : spendWarnings({
+          threadUsd: spend.total.costUsd,
+          todayUsd: todayCostUsd(spend.turns),
+          warnUsdPerThread: spendSettings?.warnUsdPerThread ?? 0,
+          warnUsdPerDay: spendSettings?.warnUsdPerDay ?? 0,
+        });
+  useEffect(() => {
+    if (warnings.thread && !warned.current.has('thread')) {
+      warned.current.add('thread');
+      toast.warning('Thread spend passed the configured warning threshold.');
+    }
+    if (warnings.day && !warned.current.has('day')) {
+      warned.current.add('day');
+      toast.warning("Today's spend in this thread passed the configured warning threshold.");
+    }
+  }, [warnings.thread, warnings.day]);
   const [promptOpen, setPromptOpen] = useState(showPrompt);
   const [compacting, setCompacting] = useState(false);
 
@@ -173,6 +226,72 @@ export function ActivityContext({ threadId, showPrompt }: { threadId: string; sh
               Compact session
             </Button>
           </div>
+        </section>
+      )}
+
+      {spend === null ? null : (
+        <section
+          aria-label="Spend"
+          data-testid="activity-spend"
+          data-warning={warnings.thread || warnings.day ? 'true' : undefined}
+          className={cn(
+            'flex flex-col gap-1 px-1.5',
+            warnings.thread || warnings.day
+              ? 'rounded-md border border-warning/60 bg-warning/5 py-1'
+              : '',
+          )}
+        >
+          <div className="flex items-baseline justify-between gap-2">
+            <h3 className="text-2xs font-medium tracking-wide text-muted-foreground uppercase">
+              Spend
+            </h3>
+            <span className="text-2xs tabular-nums text-muted-foreground">
+              {formatTokenCount(
+                spend.total.inputTokens +
+                  spend.total.outputTokens +
+                  spend.total.reasoningOutputTokens,
+              )}{' '}
+              tok
+            </span>
+          </div>
+          <div className="flex items-baseline justify-between gap-2 text-xs">
+            <span className="font-medium text-foreground">{formatUsd(spend.total.costUsd)}</span>
+            <span className="text-2xs text-muted-foreground">
+              {formatTokenCount(spend.total.cachedInputTokens)} cache saved
+            </span>
+          </div>
+          {warnings.thread || warnings.day ? (
+            <p className="text-2xs text-warning-foreground">
+              Above the configured spend warning threshold.
+            </p>
+          ) : null}
+          {spend.turns.length === 0 ? null : (
+            <ul className="mt-1 flex flex-col">
+              {spend.turns.map((turn) => (
+                <li
+                  key={turn.turnId}
+                  data-testid="activity-spend-turn"
+                  data-source={turn.costSource}
+                  title={`in ${formatTokenCount(turn.inputTokens)} · cached ${formatTokenCount(turn.cachedInputTokens)} · cache write ${formatTokenCount(turn.cacheWriteInputTokens)} · out ${formatTokenCount(turn.outputTokens)} · reasoning ${formatTokenCount(turn.reasoningOutputTokens)} · ${turn.costSource}`}
+                  className="flex h-6 items-center gap-2 text-2xs"
+                >
+                  <span className="min-w-0 flex-1 truncate text-foreground">{turn.modelId}</span>
+                  <span className="tabular-nums text-muted-foreground">
+                    {formatTokenCount(
+                      turn.inputTokens + turn.outputTokens + turn.reasoningOutputTokens,
+                    )}{' '}
+                    tok
+                  </span>
+                  <span className="tabular-nums text-muted-foreground">
+                    {formatTokenCount(turn.cachedInputTokens)} saved
+                  </span>
+                  <span className="w-14 text-right tabular-nums text-muted-foreground">
+                    {formatUsd(turn.costUsd)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       )}
 

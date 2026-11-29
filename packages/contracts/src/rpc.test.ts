@@ -1668,6 +1668,7 @@ describe('settings', () => {
       },
       subagentConcurrency: 4,
       contextWarningThreshold: 0.8,
+      spend: { warnUsdPerThread: 0, warnUsdPerDay: 0 },
       autoCompact: true,
       maxOutputTokens: 8192,
       showContextMeter: true,

@@ -53,6 +53,7 @@ export const REMOTE_ALLOWED_METHODS: Readonly<Record<string, true>> = {
   'threads.send': true,
   'threads.update': true,
   'todos.get': true,
+  'usage.get': true,
 };
 
 /**
