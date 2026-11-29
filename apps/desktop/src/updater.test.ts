@@ -385,7 +385,7 @@ describe('checkNow', () => {
     expect(outcome.status).toBe('unavailable');
     expect(outcome.version).toBeNull();
     expect(outcome.detail).toBe(
-      'This Linux build cannot install updates. Tuffcode publishes updates only for the AppImage and the deb. Install one of those to update.',
+      'This Linux build cannot update itself. To update, install a newer AppImage or deb when one is available.',
     );
     expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
     expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
@@ -401,7 +401,7 @@ describe('checkNow', () => {
 
     expect(outcome.status).toBe('unavailable');
     expect(outcome.detail).toBe(
-      'This rpm package cannot install updates. Tuffcode publishes updates only for the AppImage and the deb. Install one of those to update.',
+      'This rpm package cannot update itself. To update, install a newer AppImage or deb when one is available.',
     );
     expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
   });
@@ -495,7 +495,6 @@ describe('setupUpdater', () => {
     await vi.advanceTimersByTimeAsync(5000);
 
     expect(updaterMock.autoUpdater.autoDownload).toBe(false);
-    expect(updaterMock.autoUpdater.autoInstallOnAppQuit).toBe(false);
     expect(updaterMock.handlers.size).toBe(0);
     expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
     expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();

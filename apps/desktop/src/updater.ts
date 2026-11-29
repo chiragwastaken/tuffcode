@@ -58,13 +58,13 @@ function installedPackageType(options: UpdaterOptions): string | null {
 
 /**
  * The detail for a Linux build with no installer that can apply an update. It names the
- * build and the two formats Tuffcode publishes updates for, so the row says what to use
- * instead of reporting a feed failure.
+ * build and the two formats that can update themselves, without claiming those artifacts
+ * are published yet, so the row says what to do instead of reporting a feed failure.
  */
 function unsupportedLinuxDetail(options: UpdaterOptions): string {
   const packageType = installedPackageType(options);
   const build = packageType === null ? 'This Linux build' : `This ${packageType} package`;
-  return `${build} cannot install updates. Tuffcode publishes updates only for the AppImage and the deb. Install one of those to update.`;
+  return `${build} cannot update itself. To update, install a newer AppImage or deb when one is available.`;
 }
 
 /**
@@ -83,7 +83,11 @@ function updaterDisabledDetail(options: UpdaterOptions): string | null {
   return unsupportedLinuxDetail(options);
 }
 
-/** Updates run in packaged builds unless TUFFCODE_DISABLE_UPDATES=1 opts out. */
+/**
+ * Whether this build can check for and install updates. Packaged Windows builds do unless
+ * TUFFCODE_DISABLE_UPDATES=1 opts out; on Linux the build must be an AppImage or a deb,
+ * because those are the only formats with an installer that can apply an update.
+ */
 export function updaterEnabled(options: UpdaterOptions = {}): boolean {
   return updaterDisabledDetail(options) === null;
 }
