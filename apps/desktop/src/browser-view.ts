@@ -1,5 +1,12 @@
+import { lookup } from 'node:dns/promises';
 import { WebContentsView, type BrowserWindow } from 'electron';
-import { BROWSER_APPROVAL_TTL_MS, activeApprovals, isPrivateHost, originOf } from '@tuffcode/shared';
+import {
+  BROWSER_APPROVAL_TTL_MS,
+  activeApprovals,
+  isPrivateDestination,
+  originOf,
+  type BrowserHostLookup,
+} from '@tuffcode/shared';
 import type {
   BrowserApprovalDecision,
   BrowserApprovalRequest,
@@ -11,6 +18,9 @@ import type {
   BrowserViewBounds,
   BrowserViewState,
 } from './bridge';
+
+const systemLookup: BrowserHostLookup = async (hostname) =>
+  (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address);
 
 /**
  * The native browser dock. A `WebContentsView` paints above renderer content, so this
@@ -28,11 +38,12 @@ export const BROWSER_PARTITION = 'persist:tuffcode-browser';
  * needs the approval card. The deny list wins, the allow list skips the private check,
  * and a live remembered approval counts as allowed.
  */
-export function browserNavigationDecision(
+export async function browserNavigationDecision(
   url: string,
   policy: BrowserPolicyState,
+  resolve: BrowserHostLookup = systemLookup,
   now: number = Date.now(),
-): 'allow' | 'deny' | 'approve' {
+): Promise<'allow' | 'deny' | 'approve'> {
   const origin = originOf(url);
   if (origin === null) return 'deny';
   if (policy.deniedOrigins.includes(origin)) return 'deny';
@@ -43,7 +54,7 @@ export function browserNavigationDecision(
   } catch {
     return 'deny';
   }
-  if (!isPrivateHost(host)) return 'allow';
+  if (!(await isPrivateDestination(host, resolve))) return 'allow';
   return activeApprovals(policy.approvals, now).some((entry) => entry.origin === origin)
     ? 'allow'
     : 'approve';
@@ -55,6 +66,8 @@ export interface BrowserViewHostOptions {
   onDenied?(reason: string): void;
   /** A private navigation needs the pane's approval card. */
   onApproval?(request: BrowserApprovalRequest): void;
+  /** Fresh policy from the settings store; read at decision time so it cannot go stale. */
+  policy?(): BrowserPolicyState;
   logger?: { warn(message: string, fields?: Record<string, unknown>): void };
 }
 
@@ -63,8 +76,6 @@ export interface BrowserViewHost {
   page(): BrowserPage;
   /** The pane's own navigation: a private origin the user typed is allowed. */
   navigateAsUser(url: string): Promise<void>;
-  /** The pane reports the settings' browser policy. */
-  setPolicy(policy: BrowserPolicyState): void;
   /** The pane answers an approval card. */
   decideApproval(
     origin: string,
@@ -138,9 +149,25 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
     options.onDenied?.(reason);
   }
 
+  /** The settings policy is read at decision time, merged with in-memory approvals. */
+  function currentPolicy(): BrowserPolicyState {
+    const base = options.policy?.() ?? policy;
+    const approvals = [...base.approvals];
+    for (const entry of policy.approvals) {
+      if (!approvals.some((approval) => approval.origin === entry.origin)) {
+        approvals.push(entry);
+      }
+    }
+    return {
+      allowedOrigins: [...new Set([...base.allowedOrigins, ...policy.allowedOrigins])],
+      deniedOrigins: [...new Set([...base.deniedOrigins, ...policy.deniedOrigins])],
+      approvals,
+    };
+  }
+
   /** The private-host rule for one URL: the deny list wins, then the allow list. */
-  function decide(url: string): 'allow' | 'deny' | 'approve' {
-    return browserNavigationDecision(url, policy);
+  async function decide(url: string): Promise<'allow' | 'deny' | 'approve'> {
+    return browserNavigationDecision(url, currentPolicy(), systemLookup);
   }
 
   /** URLs the pane's URL bar asked for, allowed once; a redirect target is not one. */
@@ -154,7 +181,7 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
       deny(`only http and https addresses are allowed: ${url}`);
       throw new Error('only http and https addresses are allowed');
     }
-    const decision = decide(url);
+    const decision = await decide(url);
     if (decision === 'deny') {
       deny(`origin is denied: ${origin}`);
       throw new Error(`navigation denied for ${origin}`);
@@ -179,19 +206,25 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
         callback({});
         return;
       }
-      const decision = decide(url);
-      if (decision === 'allow') {
-        callback({});
-        return;
-      }
-      callback({ cancel: true });
       const origin = originOf(url);
-      if (decision === 'deny') {
-        deny(`origin is denied: ${origin ?? url}`);
-        return;
-      }
-      pending = { origin: origin ?? url, url };
-      options.onApproval?.({ origin: origin ?? url, url });
+      void decide(url)
+        .then((decision) => {
+          if (decision === 'allow') {
+            callback({});
+            return;
+          }
+          callback({ cancel: true });
+          if (decision === 'deny') {
+            deny(`origin is denied: ${origin ?? url}`);
+            return;
+          }
+          pending = { origin: origin ?? url, url };
+          options.onApproval?.({ origin: origin ?? url, url });
+        })
+        .catch(() => {
+          callback({ cancel: true });
+          deny(`could not evaluate the browser origin: ${url}`);
+        });
     },
   );
 
@@ -289,9 +322,6 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
   return {
     page: () => page,
     navigateAsUser: (url) => navigate(url, true),
-    setPolicy: (next) => {
-      policy = next;
-    },
     decideApproval,
     clearCookies: () => contents.session.clearStorageData({ storages: ['cookies'] }),
     setBounds: (next) => {

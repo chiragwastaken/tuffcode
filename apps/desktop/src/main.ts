@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import {
   app,
@@ -42,7 +43,6 @@ import {
   BROWSER_VIEW_NAVIGATE_CHANNEL,
   BROWSER_VIEW_OBSCURED_CHANNEL,
   BROWSER_VIEW_APPROVAL_CHANNEL,
-  BROWSER_VIEW_POLICY_CHANNEL,
   BROWSER_VIEW_STATE_CHANNEL,
   attachBrowserBridge,
   attachSecretBridge,
@@ -60,6 +60,8 @@ import {
   type BootstrapInfo,
   type BrowserHost,
   type BrowserPage,
+  type BrowserPolicyState,
+  type BrowserRequestEntry,
   type BrowserViewState,
   type NotificationDelivery,
   type NotificationShowOutcome,
@@ -183,6 +185,40 @@ function createBrowserPage(): BrowserPage {
  * The dock's native view, created on first use. It paints above renderer content, so
  * the pane reports bounds and overlay state; main only applies them.
  */
+const EMPTY_BROWSER_POLICY: BrowserPolicyState = {
+  allowedOrigins: [],
+  deniedOrigins: [],
+  approvals: [],
+};
+
+/** Last policy read from the settings DB; kept when a read fails so a deny list is not lost. */
+let lastBrowserPolicy: BrowserPolicyState = EMPTY_BROWSER_POLICY;
+
+function readBrowserPolicy(): BrowserPolicyState | null {
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath(), { readOnly: true });
+    const row = db.prepare("SELECT value FROM settings WHERE key = 'browser'").get() as
+      | { value?: unknown }
+      | undefined;
+    const raw = row?.value;
+    if (typeof raw !== 'string') return EMPTY_BROWSER_POLICY;
+    const stored: unknown = JSON.parse(raw);
+    return parseBrowserPolicy(stored) ?? null;
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
+/** Read at decision time, so a settings change cannot leave the native view stale. */
+function currentBrowserPolicy(): BrowserPolicyState {
+  const next = readBrowserPolicy();
+  if (next !== null) lastBrowserPolicy = next;
+  return lastBrowserPolicy;
+}
+
 function browserView(): BrowserViewHost | null {
   if (mainWindow === null || mainWindow.isDestroyed()) return null;
   if (browserViewHost === null) {
@@ -190,6 +226,7 @@ function browserView(): BrowserViewHost | null {
     browserViewHost = createBrowserView({
       window,
       logger,
+      policy: currentBrowserPolicy,
       onDenied: (reason) => {
         if (!window.isDestroyed()) window.webContents.send(BROWSER_VIEW_DENIED_CHANNEL, reason);
       },
@@ -470,13 +507,6 @@ function registerIpcHandlers(): void {
     void browserView()
       ?.navigateAsUser(raw)
       .catch(() => undefined);
-  });
-
-  ipcMain.on(BROWSER_VIEW_POLICY_CHANNEL, (event, raw: unknown) => {
-    if (!isTrustedBrowserSender(event.sender)) return;
-    const policy = parseBrowserPolicy(raw);
-    if (policy === null) return;
-    browserView()?.setPolicy(policy);
   });
 
   ipcMain.on(BROWSER_VIEW_DECIDE_CHANNEL, (event, raw: unknown) => {

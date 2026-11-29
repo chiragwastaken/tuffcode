@@ -151,8 +151,6 @@ export interface BrowserViewBridge {
   openDevTools(): void;
   getState(): Promise<BrowserViewState | null>;
   onDenied(callback: (denial: string) => void): () => void;
-  /** The pane reports the settings' browser policy so main can gate navigation. */
-  setPolicy(policy: BrowserPolicyState): void;
   /** The pane answers an approval card; `remember` keeps it until it expires. */
   decideApproval(origin: string, decision: BrowserApprovalDecision, remember: boolean): void;
   /** Empties cookies in the dedicated browser partition. */
@@ -215,7 +213,6 @@ export const BROWSER_VIEW_OBSCURED_CHANNEL = 'browser-view:obscured';
 export const BROWSER_VIEW_DEVTOOLS_CHANNEL = 'browser-view:devtools';
 export const BROWSER_VIEW_STATE_CHANNEL = 'browser-view:state';
 export const BROWSER_VIEW_DENIED_CHANNEL = 'browser-view:denied';
-export const BROWSER_VIEW_POLICY_CHANNEL = 'browser-view:policy';
 export const BROWSER_VIEW_DECIDE_CHANNEL = 'browser-view:decide';
 export const BROWSER_VIEW_CLEAR_COOKIES_CHANNEL = 'browser-view:clear-cookies';
 export const BROWSER_VIEW_APPROVAL_CHANNEL = 'browser-view:approval';
@@ -689,10 +686,9 @@ export function parseBrowserViewBounds(value: unknown): BrowserViewBounds | null
 }
 
 const BROWSER_ORIGIN = /^https?:\/\/[^\s/]{1,300}$/i;
-const MAX_BROWSER_ORIGINS = 200;
 
 function parseOriginList(value: unknown): string[] | null {
-  if (!Array.isArray(value) || value.length > MAX_BROWSER_ORIGINS) return null;
+  if (!Array.isArray(value)) return null;
   const origins: string[] = [];
   for (const entry of value) {
     if (typeof entry !== 'string' || !BROWSER_ORIGIN.test(entry)) return null;
@@ -701,19 +697,14 @@ function parseOriginList(value: unknown): string[] | null {
   return origins;
 }
 
-/** Validates the pane's browser policy report; unknown fields are dropped. */
+/** Validates the settings' browser policy; unknown fields are dropped. */
 export function parseBrowserPolicy(value: unknown): BrowserPolicyState | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   const allowedOrigins = parseOriginList(record['allowedOrigins']);
   const deniedOrigins = parseOriginList(record['deniedOrigins']);
   const rawApprovals = record['approvals'];
-  if (
-    allowedOrigins === null ||
-    deniedOrigins === null ||
-    !Array.isArray(rawApprovals) ||
-    rawApprovals.length > MAX_BROWSER_ORIGINS
-  ) {
+  if (allowedOrigins === null || deniedOrigins === null || !Array.isArray(rawApprovals)) {
     return null;
   }
   const approvals: BrowserPolicyApproval[] = [];

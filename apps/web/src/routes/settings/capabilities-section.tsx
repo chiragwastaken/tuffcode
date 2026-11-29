@@ -1,6 +1,6 @@
 import type { Capabilities } from '@tuffcode/contracts';
 import { Button, Card, Textarea, buttonVariants } from '@tuffcode/ui';
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { SaveBar } from '../../components/settings/save-bar';
 import { SettingsRow } from '../../components/settings/settings-row';
 import { SettingsSectionHeader } from '../../components/settings/settings-section-header';
@@ -8,18 +8,25 @@ import { useSettingsDraft } from '../../components/settings/use-settings-draft';
 
 const KEYS = ['capabilities', 'brainEnabled', 'browser'] as const;
 
-const ORIGIN_LINE = /^https?:\/\/[^\s/]+$/i;
-
-/** One origin per line; blank lines, duplicates and non-http(s) entries are dropped. */
+/**
+ * Canonical `new URL().origin` entries, one per line. Incomplete lines are ignored; the
+ * textarea keeps the raw text while editing so typing is never discarded.
+ */
 function parseOrigins(text: string): string[] {
-  return [
-    ...new Set(
-      text
-        .split('\n')
-        .map((line) => line.trim().toLowerCase())
-        .filter((line) => ORIGIN_LINE.test(line)),
-    ),
-  ];
+  const origins = new Set<string>();
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) continue;
+    try {
+      const url = new URL(trimmed);
+      if (url.protocol === 'http:' || url.protocol === 'https:') {
+        origins.add(url.origin.toLowerCase());
+      }
+    } catch {
+      // An incomplete line is dropped on blur, not while the user is typing.
+    }
+  }
+  return [...origins];
 }
 
 const ROWS: { key: keyof Capabilities; label: string; description: string }[] = [
@@ -83,8 +90,20 @@ export function CapabilitiesSection() {
   const capabilities = draft?.capabilities;
   const browser = draft?.browser;
   const approvals = browser?.approvals ?? [];
+  const savedAllowed = (browser?.allowedOrigins ?? []).join('\n');
+  const savedDenied = (browser?.deniedOrigins ?? []).join('\n');
+  const [allowedText, setAllowedText] = useState<string | null>(null);
+  const [deniedText, setDeniedText] = useState<string | null>(null);
   const canClearCookies =
     typeof window !== 'undefined' && window.tuffcode?.browserView?.clearCookies !== undefined;
+
+  // A saved list from elsewhere (load, reset, another pane) replaces the local edit.
+  useEffect(() => {
+    setAllowedText(null);
+  }, [savedAllowed]);
+  useEffect(() => {
+    setDeniedText(null);
+  }, [savedDenied]);
 
   async function clearCookies(): Promise<void> {
     if (window.tuffcode?.browserView?.clearCookies === undefined) {
@@ -161,10 +180,15 @@ export function CapabilitiesSection() {
               data-testid="browser-allowed"
               rows={3}
               spellCheck={false}
-              value={(browser?.allowedOrigins ?? []).join('\n')}
-              onChange={(event) => {
-                if (browser === undefined) return;
-                update({ browser: { ...browser, allowedOrigins: parseOrigins(event.target.value) } });
+              value={allowedText ?? savedAllowed}
+              onChange={(event) => setAllowedText(event.target.value)}
+              onBlur={() => {
+                const next = allowedText === null ? null : parseOrigins(allowedText);
+                setAllowedText(null);
+                if (next === null || browser === undefined || next.join('\n') === savedAllowed) {
+                  return;
+                }
+                update({ browser: { ...browser, allowedOrigins: next } });
               }}
             />
           </SettingsRow>
@@ -178,10 +202,15 @@ export function CapabilitiesSection() {
               data-testid="browser-denied"
               rows={3}
               spellCheck={false}
-              value={(browser?.deniedOrigins ?? []).join('\n')}
-              onChange={(event) => {
-                if (browser === undefined) return;
-                update({ browser: { ...browser, deniedOrigins: parseOrigins(event.target.value) } });
+              value={deniedText ?? savedDenied}
+              onChange={(event) => setDeniedText(event.target.value)}
+              onBlur={() => {
+                const next = deniedText === null ? null : parseOrigins(deniedText);
+                setDeniedText(null);
+                if (next === null || browser === undefined || next.join('\n') === savedDenied) {
+                  return;
+                }
+                update({ browser: { ...browser, deniedOrigins: next } });
               }}
             />
           </SettingsRow>

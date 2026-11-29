@@ -123,7 +123,6 @@ export interface BrowserViewBridge {
   getState(): Promise<BrowserViewState | null>;
   onDenied(callback: (denial: string) => void): () => void;
   /** Absent in a preload older than this build. */
-  setPolicy?(policy: BrowserPolicyState): void;
   decideApproval?(origin: string, decision: BrowserApprovalDecision, remember: boolean): void;
   clearCookies?(): Promise<void>;
   onApproval?(callback: (request: BrowserApprovalRequest) => void): () => void;

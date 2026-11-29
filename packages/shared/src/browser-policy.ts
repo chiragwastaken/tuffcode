@@ -5,6 +5,7 @@
  * The browser is the opposite case: dev servers on loopback are the point, so the same
  * address classification is used to require an explicit approval instead of a refusal.
  */
+import { isIP } from 'node:net';
 
 /** A remembered approval is short lived; a one-off click must not linger for weeks. */
 export const BROWSER_APPROVAL_TTL_MS = 24 * 60 * 60 * 1000;
@@ -50,6 +51,31 @@ export function isPrivateHost(hostname: string): boolean {
   if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
   if (isPrivateAddress(host)) return true;
   return !host.includes('.') && !host.includes(':');
+}
+
+/** Resolves a hostname to every address it answers with; tests inject this. */
+export type BrowserHostLookup = (hostname: string) => Promise<string[]>;
+
+/**
+ * True when the destination is private by name or by any resolved address, so a public
+ * name that points into the LAN still needs approval. A name that cannot be resolved
+ * fails closed: it is treated as private rather than given a free pass.
+ */
+export async function isPrivateDestination(
+  hostname: string,
+  resolve: BrowserHostLookup,
+): Promise<boolean> {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (host.length === 0) return false;
+  if (isPrivateHost(host)) return true;
+  if (isIP(host) !== 0) return false;
+  let addresses: string[];
+  try {
+    addresses = await resolve(host);
+  } catch {
+    return true;
+  }
+  return addresses.length === 0 || addresses.some((address) => isPrivateAddress(address));
 }
 
 /** `scheme://host[:port]` for an http(s) URL, lowercased; null for anything else. */
