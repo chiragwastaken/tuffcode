@@ -1,5 +1,6 @@
 import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
+import type { RemoteStatus } from '@tuffcode/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { isRemoteEventAllowed, isRemoteMethodAllowed } from './remote-policy.js';
 import { dispatch } from './rpc.js';
@@ -109,6 +110,11 @@ describe('remote.status', () => {
     await blocker.close();
     blockers.splice(blockers.indexOf(blocker), 1);
     const port = await freePort();
+    // The live clear path: an open renderer sees this event, not only a later read.
+    const statuses: RemoteStatus[] = [];
+    const unsubscribe = server.bus.subscribe((event) => {
+      if (event.type === 'remote.status') statuses.push(event.payload);
+    });
     const saved = await dispatch(server.handlers, {
       id: 'save',
       method: 'settings.set',
@@ -117,10 +123,12 @@ describe('remote.status', () => {
     expect(saved.ok, JSON.stringify(saved)).toBe(true);
 
     await waitUntil(() => server.remoteStatus.listening !== null);
+    unsubscribe();
     expect(server.remoteStatus).toEqual({
       listening: { host: '127.0.0.1', port },
       lastError: null,
     });
+    expect(statuses.at(-1)).toEqual({ listening: { host: '127.0.0.1', port }, lastError: null });
   });
 
   it('replaces the failure when a reconfigure fails again', async () => {
