@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { TurnToolOptions } from '@tuffcode/contracts';
 import type { PromptSection } from '@tuffcode/prompt';
 import {
-  BASE_SYSTEM_PROMPT,
+  CORE_SYSTEM_PROMPT,
   CUSTOM_INSTRUCTIONS_HEADING,
   CUSTOM_INSTRUCTION_TOKEN_BUDGET,
   PROJECT_RULES_HEADING,
@@ -12,6 +12,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ALWAYS_TOKEN_BUDGET, RETRIEVAL_TOKEN_BUDGET } from '../brain/selector.js';
 import { RpcError } from '../errors.js';
+import { promptToolOptions, turnToolPolicyFor } from '../runner/turn-options.js';
 import { createTestContext, type TestContext } from '../test-support.js';
 import { createPromptHandlers } from './rpc.js';
 import {
@@ -112,7 +113,7 @@ describe('prompt planning', () => {
     contexts = [];
   });
 
-  it('returns exactly the sections the runner assembles, in order', () => {
+  it('returns exactly the planner sections, in order', () => {
     const ctx = setup();
     ctx.repos.settings.patch({ customInstructions: 'Prefer pnpm. Never force push.' });
     ctx.repos.brain.upsert({
@@ -131,11 +132,13 @@ describe('prompt planning', () => {
     const project = ctx.repos.projects.get('prj_p');
     if (thread === undefined || project === undefined) throw new Error('fixture is incomplete');
 
+    const settings = ctx.repos.settings.get();
     const plan = planPrompt(ctx.repos, {
       thread,
       project,
       message,
-      settings: ctx.repos.settings.get(),
+      settings,
+      toolOptions: promptToolOptions(turnToolPolicyFor(ctx.repos, thread, settings), undefined),
     });
     const result = preview(ctx, message);
 
@@ -143,6 +146,19 @@ describe('prompt planning', () => {
     expect(result.total).toBe(plan.assembly.total);
     expect(result.sections.map((section) => section.name)).toEqual([
       'base',
+      'environment',
+      'variant',
+      'investigation',
+      'editing',
+      'shell',
+      'tracking',
+      'delegation',
+      'memory',
+      'skill-guidance',
+      'web',
+      'browser',
+      'diagnostics',
+      'frontend',
       'custom-instructions',
       'available-skills',
       'brain-always',
@@ -150,7 +166,7 @@ describe('prompt planning', () => {
       'turn-context',
       'user-message',
     ]);
-    expect(result.sections[0]?.text).toBe(BASE_SYSTEM_PROMPT);
+    expect(result.sections[0]?.text).toBe(CORE_SYSTEM_PROMPT);
     expect(result.sections.at(-1)?.text).toBe(message);
 
     const system = result.sections
@@ -173,11 +189,13 @@ describe('prompt planning', () => {
     const project = ctx.repos.projects.get('prj_p');
     if (thread === undefined || project === undefined) throw new Error('fixture is incomplete');
 
+    const settings = ctx.repos.settings.get();
     const plan = planPrompt(ctx.repos, {
       thread,
       project,
       message,
-      settings: ctx.repos.settings.get(),
+      settings,
+      toolOptions: promptToolOptions(turnToolPolicyFor(ctx.repos, thread, settings), undefined),
     });
     const result = preview(ctx, message);
 
@@ -207,6 +225,19 @@ describe('prompt planning', () => {
 
     expect(result.sections.map((section) => section.name)).toEqual([
       'base',
+      'environment',
+      'variant',
+      'investigation',
+      'editing',
+      'shell',
+      'tracking',
+      'delegation',
+      'memory',
+      'skill-guidance',
+      'web',
+      'browser',
+      'diagnostics',
+      'frontend',
       'custom-instructions',
       'project-rules',
       'available-skills',
@@ -571,6 +602,19 @@ describe('prompt planning', () => {
     const result = preview(ctx, 'hello');
     expect(result.sections.map((section) => section.name)).toEqual([
       'base',
+      'environment',
+      'variant',
+      'investigation',
+      'editing',
+      'shell',
+      'tracking',
+      'delegation',
+      'memory',
+      'skill-guidance',
+      'web',
+      'browser',
+      'diagnostics',
+      'frontend',
       'available-skills',
       'turn-context',
       'user-message',

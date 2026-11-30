@@ -9,8 +9,15 @@
  * `.tuffcode/rules/*.md`) and the skill bodies the message asks for. The other
  * user-authored input is `settings.customInstructions`.
  */
-import type { Project, Settings, Thread, TurnToolOptions } from '@tuffcode/contracts';
-import { assemblePrompt, estimateTokens, type AssembledPrompt } from '@tuffcode/prompt';
+import type { Project, Settings, Thread, ToolProfile, TurnToolOptions } from '@tuffcode/contracts';
+import {
+  SUBAGENT_TOOL_PROFILES,
+  assemblePrompt,
+  estimateTokens,
+  promptPlatform,
+  type AssembledPrompt,
+  type PromptCapabilities,
+} from '@tuffcode/prompt';
 import { assembleBrain, type BrainAssembly } from '../brain/service.js';
 import { renderBrainEntries } from '../brain/selector.js';
 import type { Repos } from '../db/repos/index.js';
@@ -58,6 +65,38 @@ interface SkillPlan {
   skills: string;
   availableSkills: string;
   unknown: string[];
+}
+
+/**
+ * What the prompt may promise this turn. Server tools come from the turn's effective
+ * options; file tools come from the child profile or the user's enabled-tool list, so a
+ * read-only turn carries no editing or shell guidance. A child's profile also decides
+ * which server tools it may use: it never gets delegation, skills, browser or
+ * diagnostics, and it keeps memory through its own memory tools.
+ */
+function promptCapabilities(
+  settings: Settings,
+  toolOptions: TurnToolOptions | undefined,
+  profile: ToolProfile | undefined,
+): PromptCapabilities {
+  const allows = (name: string, prefixed = false): boolean =>
+    profile === undefined ||
+    profile.offer.some((entry) => entry === name || (prefixed && entry.startsWith(`${name}:`)));
+  const fileTools: readonly string[] = profile?.offer ?? settings.enabledTools;
+  return {
+    subagent: allows('subagent') && (toolOptions?.subagent ?? settings.capabilities.subagents),
+    extra: profile === undefined ? (toolOptions?.extra ?? true) : allows('memory', true),
+    todo: allows('todo') && (toolOptions?.todo ?? settings.capabilities.todo),
+    skill: allows('skill') && (toolOptions?.skill ?? settings.capabilities.skills),
+    webFetch: allows('web_fetch') && (toolOptions?.webFetch ?? settings.capabilities.webFetch),
+    webSearch:
+      allows('web_search') && (toolOptions?.webSearch ?? settings.capabilities.webSearch),
+    browser: allows('browser') && (toolOptions?.browser ?? settings.capabilities.browser),
+    diagnostics: allows('diagnostics') && toolOptions?.diagnostics === true,
+    hasSearch: fileTools.includes('grep') || fileTools.includes('glob'),
+    hasEdit: fileTools.includes('edit') || fileTools.includes('write'),
+    hasShell: fileTools.includes('bash'),
+  };
 }
 
 /**
@@ -210,10 +249,17 @@ export function planPrompt(repos: Repos, input: PromptPlanInput): PromptPlan {
   // Only a subagent row makes this a child turn. Council planner, task and review
   // threads also carry a parentThreadId, and they keep the main prompt: they have a
   // conversation, and they are offered the skill tool.
-  const role = subagentChildFor(repos, thread.id) === undefined ? 'main' : 'child';
+  const subagentChild = subagentChildFor(repos, thread.id);
+  const role = subagentChild === undefined ? 'main' : 'child';
+  const profile =
+    subagentChild === undefined ? undefined : SUBAGENT_TOOL_PROFILES[subagentChild.type];
   const reviewComments = renderReviewComments(repos, thread.id);
   const assembly = assemblePrompt({
     role,
+    capabilities: promptCapabilities(settings, input.toolOptions, profile),
+    platform: promptPlatform(process.platform),
+    shell: settings.shell,
+    model: { providerId: thread.providerId, modelId: thread.modelId },
     customInstructions: settings.customInstructions,
     projectRules: projectRules.text,
     reviewComments: reviewComments.text,
