@@ -1,3 +1,4 @@
+import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { cliInvocation, requiresNodeReExec, resolveCliEntry, shouldRunCliInProcess } from './cli';
 
@@ -29,24 +30,23 @@ describe('desktop cli entry', () => {
   });
 
   it('resolves the CLI bundle next to the packaged server bundle', () => {
-    expect(
-      resolveCliEntry({
-        packaged: true,
-        resourcesPath: '/opt/tuffcode/resources',
-        appPath: '/app',
-      }),
-    ).toBe('/opt/tuffcode/resources/server/cli.js');
-    expect(
-      resolveCliEntry({ packaged: false, resourcesPath: '/unused', appPath: '/repo/apps/desktop' }),
-    ).toBe('/repo/packages/server/dist/cli.js');
+    const resourcesPath = join('C:', 'resources');
+    const appPath = join('C:', 'repo', 'apps', 'desktop');
+
+    expect(resolveCliEntry({ packaged: true, resourcesPath, appPath })).toBe(
+      join(resourcesPath, 'server', 'cli.js'),
+    );
+    expect(resolveCliEntry({ packaged: false, resourcesPath: join('C:', 'unused'), appPath })).toBe(
+      resolve(appPath, '../../packages/server/dist/cli.js'),
+    );
     expect(
       resolveCliEntry({
         envEntry: ' /tmp/cli.js ',
         packaged: true,
-        resourcesPath: '/opt/tuffcode/resources',
-        appPath: '/app',
+        resourcesPath,
+        appPath,
       }),
-    ).toBe('/tmp/cli.js');
+    ).toBe(resolve('/tmp/cli.js'));
   });
 
   it('keeps serve out of Electron and connect out of a displayless Linux process', () => {

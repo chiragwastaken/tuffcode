@@ -314,16 +314,25 @@ describe('tuffcode connect command', () => {
 
   it('warns with the plaintext credential path when no encrypted store is injected', async () => {
     env = createTempEnv();
-    const io = captureIo();
-    const exitCode = await runCli(
-      ['connect', '--host', 'http://127.0.0.1:1', '--code', 'ABCD2345'],
-      {
-        io,
-      },
-    );
-    expect(exitCode).toBe(2);
-    expect(io.err).toContain('stored in plain text at');
-    expect(io.err).toContain(remoteCredentialsPath());
+    const previousUserProfile = process.env['USERPROFILE'];
+    // The Windows fallback checks the profile ACL scope, and TEMP can be an 8.3 path
+    // outside USERPROFILE. Pin the profile to the temp root so the check is stable.
+    process.env['USERPROFILE'] = env.root;
+    try {
+      const io = captureIo();
+      const exitCode = await runCli(
+        ['connect', '--host', 'http://127.0.0.1:1', '--code', 'ABCD2345'],
+        {
+          io,
+        },
+      );
+      expect(exitCode).toBe(2);
+      expect(io.err).toContain('stored in plain text at');
+      expect(io.err).toContain(remoteCredentialsPath());
+    } finally {
+      if (previousUserProfile === undefined) delete process.env['USERPROFILE'];
+      else process.env['USERPROFILE'] = previousUserProfile;
+    }
   });
 
   it('exits 1 on a usage error and prints the usage', async () => {
