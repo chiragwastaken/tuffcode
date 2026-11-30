@@ -8,6 +8,7 @@ import { createCouncilRepo, type CouncilRepo } from './council.js';
 import { createEventsRepo, type EventsRepo } from './events.js';
 import { createMcpRepo, type McpRepo } from './mcp.js';
 import { createMessagesRepo, type MessagesRepo } from './messages.js';
+import { createPeersRepo, type PeersRepo } from './peers.js';
 import { createPluginsRepo, type PluginsRepo } from './plugins.js';
 import { createProjectsRepo, type ProjectsRepo } from './projects.js';
 import { createProvidersRepo, type ProvidersRepo } from './providers.js';
@@ -41,6 +42,7 @@ export interface Repos {
   todos: TodosRepo;
   plugins: PluginsRepo;
   remoteSessions: RemoteSessionsRepo;
+  peers: PeersRepo;
   /** Runs `fn` in a transaction on the shared connection; nesting is rejected. */
   transaction<T>(fn: () => T): T;
 }
@@ -66,6 +68,7 @@ export function createRepos(db: DatabaseSync): Repos {
     todos: createTodosRepo(db),
     plugins: createPluginsRepo(db),
     remoteSessions: createRemoteSessionsRepo(db),
+    peers: createPeersRepo(db),
     transaction: (fn) => transaction(db, fn),
   };
 }
@@ -102,6 +105,7 @@ export type {
   UpsertProviderInput,
 } from './providers.js';
 export type { SettingsRepo } from './settings.js';
+export type { CreatePeerInput, PeerRecord, PeersRepo, UpdatePeerInput } from './peers.js';
 export type {
   CreateRemoteSessionInput,
   RemoteSessionRecord,

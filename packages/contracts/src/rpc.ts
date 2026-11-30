@@ -47,7 +47,8 @@ import {
   TodoListSchema,
 } from './entities.js';
 import { ServerEventSchema, ThreadEventRowSchema, type ServerEvent } from './events.js';
-import { BindCandidateListSchema } from './remote.js';
+import { PeerSchema } from './peers.js';
+import { BindCandidateListSchema, PairingCodeSchema } from './remote.js';
 import { SettingsPatchSchema, SettingsSchema } from './settings.js';
 
 export const PROTOCOL_VERSION = 1;
@@ -198,6 +199,13 @@ export const methods = {
       pid: z.number().int().positive(),
       uptimeMs: z.number().nonnegative(),
       dbPath: z.string(),
+      /**
+       * Stable id of this server's database. Optional so a frame from a build that
+       * predates it still parses; a peer link requires it to confirm the machine.
+       */
+      deviceId: z.string().optional(),
+      /** Node platform string, reported so a peer can label the link. */
+      platform: z.string().optional(),
     }),
   },
   'projects.list': {
@@ -218,6 +226,32 @@ export const methods = {
   'projects.refresh': {
     params: idParam,
     result: ProjectSchema,
+  },
+  /**
+   * Pair with another Tuffcode server by claiming a code it issued. The local server
+   * claims, opens the peer socket, confirms the peer's device id, then keeps only a
+   * secret-store reference in its own database.
+   */
+  'peers.add': {
+    params: z.object({
+      url: z.string().trim().min(1),
+      code: PairingCodeSchema,
+      label: z.string().trim().min(1).max(120).optional(),
+    }),
+    result: PeerSchema,
+  },
+  'peers.list': {
+    params: EmptyObjectSchema,
+    result: PeerSchema.array(),
+  },
+  'peers.remove': {
+    params: z.object({ id: IdSchema }),
+    result: EmptyObjectSchema,
+  },
+  /** The peer's own `threads.list` answer, relayed unchanged. */
+  'peers.threads': {
+    params: z.object({ id: IdSchema }),
+    result: ThreadSchema.array(),
   },
   'threads.list': {
     params: z.object({ projectId: IdSchema.optional() }),

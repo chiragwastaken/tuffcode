@@ -130,6 +130,12 @@ const serverEvent = <T extends string, P extends z.ZodType>(type: T, payload: P)
     type: z.literal(type),
     threadId: IdSchema.optional(),
     seq: SeqSchema.optional(),
+    /**
+     * Set only on an event proxied from a paired server, so a local frame and a
+     * forwarded one stay distinguishable. Optional: every existing frame parses
+     * unchanged, and a reader that ignores the tag sees the peer event as before.
+     */
+    peerId: IdSchema.optional(),
     payload,
   });
 
@@ -142,6 +148,8 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
     seq: SeqSchema,
     // The persisted row's timestamp, so a live frame and the replayed row agree.
     createdAt: IsoDateTimeSchema,
+    /** Set only when the frame was proxied from a paired server. */
+    peerId: IdSchema.optional(),
     payload: AdapterEventSchema,
   }),
   serverEvent('approval.requested', ApprovalSchema),

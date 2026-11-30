@@ -23,7 +23,7 @@ describe('db migrations', () => {
       const versions = db.prepare('SELECT version FROM schema_migrations').all();
       expect(versions).toHaveLength(expected.length);
       expect(versions.map((row) => row['version'])).toEqual(expected);
-      expect(expected.at(-1)).toBe(20);
+      expect(expected.at(-1)).toBe(21);
 
       expect(db.prepare('PRAGMA journal_mode').get()?.['journal_mode']).toBe('wal');
       expect(db.prepare('PRAGMA foreign_keys').get()?.['foreign_keys']).toBe(1);
@@ -57,6 +57,7 @@ describe('db migrations', () => {
         'subagent_reports',
         'mcp_servers',
         'turn_usage',
+        'peers',
       ]) {
         expect(tables).toContain(table);
       }
@@ -274,7 +275,7 @@ describe('db migrations', () => {
         now,
       );
 
-      expect(migrate(db)).toEqual([12, 13, 14, 15, 16, 17, 18, 19, 20]);
+      expect(migrate(db)).toEqual([12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
       // A second start must be a no-op, not a re-run that fails on an existing column.
       expect(migrate(db)).toEqual([]);
 
@@ -344,6 +345,8 @@ describe('db migrations', () => {
       if (turnLinkage === undefined) throw new Error('the turn linkage migration is missing');
       const turnUsage = MIGRATIONS.find((entry) => entry.name === 'turn-usage');
       if (turnUsage === undefined) throw new Error('the turn usage migration is missing');
+      const peers = MIGRATIONS.find((entry) => entry.name === 'peers');
+      if (peers === undefined) throw new Error('the peers migration is missing');
       // The database a previous release shipped holds everything through version 17.
       for (const migration of MIGRATIONS.filter((entry) => entry.version <= 17)) {
         db.exec(migration.sql);
@@ -369,6 +372,7 @@ describe('db migrations', () => {
         remoteMigration.version,
         turnLinkage.version,
         turnUsage.version,
+        peers.version,
       ]);
       expect(db.prepare('SELECT name FROM projects WHERE id = ?').get('prj_keep')?.['name']).toBe(
         'Keep me',

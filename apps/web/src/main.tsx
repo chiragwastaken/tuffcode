@@ -15,9 +15,9 @@ import {
   resolveBootstrap,
   type ResolvedBootstrap,
 } from './bootstrap';
-import { invalidateProviderModels } from './components/models/use-provider-models';
 import { applyAppearance, applyTheme } from './components/settings/appearance';
 import { createRpcClient, type RpcClient } from './rpc/client';
+import { applyGlobalEvent } from './global-events';
 import { RpcProvider } from './rpc/rpc-context';
 import { claimPairing, pairingCodeFromLocation } from './pairing';
 import { registerPwa } from './pwa';
@@ -48,21 +48,7 @@ function wireClient(client: RpcClient): void {
     renderSignedOut();
   });
 
-  client.onEvent((event) => {
-    const state = useAppStore.getState();
-    if (event.type === 'thread.updated') {
-      state.upsertThread(event.payload);
-    } else if (event.type === 'settings.updated') {
-      state.setSettings(event.payload);
-      applyTheme(event.payload.theme);
-      applyAppearance(event.payload);
-    } else if (event.type === 'providers.updated') {
-      useAppStore.setState({ providers: event.payload });
-      // A saved provider, the config tool, or `/reload` can change the stored model
-      // rows. An open picker must not keep the list it cached before that.
-      void invalidateProviderModels(client);
-    }
-  });
+  client.onEvent((event) => applyGlobalEvent(event, client));
 }
 
 function renderFatal(title: string, detail: string): void {

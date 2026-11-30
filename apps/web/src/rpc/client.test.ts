@@ -517,6 +517,49 @@ describe('rpc client subagent routing', () => {
     client.close();
   });
 
+  it('withholds a peer-tagged event from default listeners and delivers it to an opt-in', () => {
+    const client = createClient();
+    const socket = lastSocket();
+    socket.open();
+
+    const local: string[] = [];
+    const peer: string[] = [];
+    client.onEvent((event) => local.push(event.type));
+    client.onEvent((event) => peer.push(`${event.type}:${String(event.peerId)}`), {
+      peerScoped: true,
+    });
+
+    socket.message({ kind: 'event', type: 'providers.updated', peerId: 'peer_x', payload: [] });
+    socket.message({ kind: 'event', type: 'providers.updated', payload: [] });
+
+    expect(local).toEqual(['providers.updated']);
+    expect(peer).toEqual(['providers.updated:peer_x', 'providers.updated:undefined']);
+    client.close();
+  });
+
+  it('does not route a peer-tagged event into the local store', () => {
+    const { calls, sink } = recordingSink();
+    const client = createRoutingClient(sink);
+    const socket = lastSocket();
+    socket.open();
+
+    socket.message({
+      kind: 'event',
+      type: 'subagent.started',
+      peerId: 'peer_x',
+      payload: { childId: 'child-1', threadId: 'thread-1', type: 'explorer', model: 'm1' },
+    });
+    expect(calls).toEqual([]);
+
+    socket.message({
+      kind: 'event',
+      type: 'subagent.started',
+      payload: { childId: 'child-2', threadId: 'thread-1', type: 'explorer', model: 'm1' },
+    });
+    expect(calls).toHaveLength(1);
+    client.close();
+  });
+
   it('still notifies onEvent listeners after routing and drops a malformed frame', () => {
     const { calls, sink } = recordingSink();
     const client = createRoutingClient(sink);

@@ -94,6 +94,7 @@ export function createBusTurnRunner(
     };
 
     const unsubscribe = deps.bus.subscribe((event) => {
+      if (event.peerId !== undefined) return;
       if (event.type !== 'thread.event' || event.threadId !== threadId) return;
       const payload = event.payload;
       if (payload.type === 'text.delta') {
@@ -109,6 +110,7 @@ export function createBusTurnRunner(
 
     const answered = new Set<string>();
     const unsubscribeApprovals = deps.bus.subscribe((event) => {
+      if (event.peerId !== undefined) return;
       if (event.type !== 'approval.requested' || event.threadId !== threadId) return;
       const approvalId = event.payload.id;
       if (answered.has(approvalId)) return;

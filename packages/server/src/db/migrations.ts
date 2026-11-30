@@ -523,6 +523,26 @@ CREATE TABLE turn_usage (
 CREATE INDEX idx_turn_usage_thread ON turn_usage(thread_id, created_at);
 `;
 
+/**
+ * A paired server, never the credential. `secret_ref` names an entry in the OS secret
+ * store; the session token that entry holds is never written to this database.
+ * `device_id` is the peer's stable id, confirmed over its socket before the row is
+ * written, and `base_url` is the origin the local server dials.
+ */
+const PEERS_SQL = `
+CREATE TABLE peers (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  secret_ref TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX idx_peers_device ON peers(device_id);
+CREATE UNIQUE INDEX idx_peers_url ON peers(base_url);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -623,5 +643,10 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 20,
     name: 'turn-usage',
     sql: TURN_USAGE_SQL,
+  },
+  {
+    version: 21,
+    name: 'peers',
+    sql: PEERS_SQL,
   },
 ];
