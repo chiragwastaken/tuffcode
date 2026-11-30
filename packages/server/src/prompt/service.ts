@@ -14,6 +14,7 @@ import { assemblePrompt, estimateTokens, type AssembledPrompt } from '@tuffcode/
 import { assembleBrain, type BrainAssembly } from '../brain/service.js';
 import { renderBrainEntries } from '../brain/selector.js';
 import type { Repos } from '../db/repos/index.js';
+import { expandMentionFiles } from '../mentions/expand.js';
 import { discoverSkills, readSkillBody, skillRoots } from '../skills/discover.js';
 import {
   SKILL_BODY_TOKEN_BUDGET,
@@ -40,6 +41,8 @@ export interface PromptPlanInput {
   toolOptions?: TurnToolOptions;
   /** Brain selection already computed for this turn, so it is never assembled twice. */
   brain?: BrainAssembly;
+  /** Mention paths the user explicitly confirmed despite the secret guard. */
+  confirmedSecrets?: readonly string[];
 }
 
 export interface PromptPlan {
@@ -192,6 +195,18 @@ export function planPrompt(repos: Repos, input: PromptPlanInput): PromptPlan {
 
   const skillPlan = planSkills(repos, project.path, message, settings, input.toolOptions);
   const projectRules = loadProjectRules(project.path, message);
+  // A mention is a file read the model asked for with text, so it resolves inside the
+  // turn's worktree and never fails the turn: a refused path is listed without content.
+  let mentions = '';
+  try {
+    mentions = expandMentionFiles({
+      root: thread.worktreePath ?? project.path,
+      message,
+      confirmedSecrets: input.confirmedSecrets,
+    }).text;
+  } catch {
+    mentions = '';
+  }
   // Only a subagent row makes this a child turn. Council planner, task and review
   // threads also carry a parentThreadId, and they keep the main prompt: they have a
   // conversation, and they are offered the skill tool.
@@ -202,6 +217,7 @@ export function planPrompt(repos: Repos, input: PromptPlanInput): PromptPlan {
     customInstructions: settings.customInstructions,
     projectRules: projectRules.text,
     reviewComments: reviewComments.text,
+    mentions,
     profile: settings.profile,
     responseStyle: settings.responseStyle,
     skills: skillPlan.skills,
