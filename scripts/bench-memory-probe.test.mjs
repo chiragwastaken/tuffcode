@@ -85,6 +85,35 @@ describe('heapProbePlan', () => {
     const entry = row(202, '--inspect');
     expect(heapProbePlan(entry, 'linux')).toMatchObject({ action: 'connect', port: 9229 });
   });
+
+  it('names the fork variable in the win32 server note and the app flag for main', () => {
+    const server = rows.find((entry) => entry.role === 'server');
+    const main = rows.find((entry) => entry.role === 'main');
+    const serverNote = heapProbePlan(server, 'win32').note;
+    const mainNote = heapProbePlan(main, 'win32').note;
+    expect(serverNote).toContain('TUFFCODE_BENCH_INSPECT_PORT');
+    expect(serverNote).toContain('--inspect=127.0.0.1:<port>');
+    expect(serverNote).not.toContain('start the app with --inspect=<port>');
+    expect(mainNote).toContain('--inspect=<port>');
+    expect(mainNote).not.toContain('TUFFCODE_BENCH_INSPECT_PORT');
+  });
+
+  it('reads the server heap from the port the fork carries on every platform', () => {
+    const entry = row(
+      203,
+      '--type=utility --utility-sub-type=node.mojom.NodeService --inspect=127.0.0.1:9250',
+    );
+    expect(heapProbePlan(entry, 'linux')).toMatchObject({
+      action: 'connect',
+      port: 9250,
+      node: true,
+    });
+    expect(heapProbePlan(entry, 'win32')).toMatchObject({
+      action: 'connect',
+      port: 9250,
+      node: true,
+    });
+  });
 });
 
 describe('inspectorFlags', () => {
