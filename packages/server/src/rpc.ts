@@ -38,6 +38,7 @@ import {
   pushThread,
   revertCheckpoint,
 } from './git/index.js';
+import { applyHunks, readThreadHunks } from './git/hunks.js';
 import { registerMcpRpc } from './mcp/rpc.js';
 import type { McpService } from './mcp/service.js';
 import { addProject, listProjects, refreshProject, removeProject } from './projects.js';
@@ -207,6 +208,10 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   define('diff.get', async ({ threadId, checkpointId }) => ({
     files: await getDiff(deps.repos, threadId, checkpointId),
   }));
+  define('diff.hunks', async ({ threadId }) => ({
+    files: await readThreadHunks(deps.repos, threadId),
+  }));
+  define('diff.applyHunks', (params) => applyHunks(deps.repos, params));
 
   define('git.commit', ({ threadId, message }) => commitThread(deps.repos, threadId, message));
   define('git.push', ({ threadId }) => pushThread(deps.repos, threadId));
