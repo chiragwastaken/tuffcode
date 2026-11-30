@@ -11,6 +11,8 @@
 export const CODEX_METHODS = {
   initialize: 'initialize',
   initialized: 'initialized',
+  accountRead: 'account/read',
+  modelProviderList: 'modelProvider/list',
   threadStart: 'thread/start',
   threadResume: 'thread/resume',
   turnStart: 'turn/start',

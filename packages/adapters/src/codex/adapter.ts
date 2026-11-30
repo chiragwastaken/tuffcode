@@ -33,6 +33,12 @@ import {
   profileAllows,
   resolveToolOptions,
 } from '../tool-policy.js';
+import {
+  decideCodexAuth,
+  type CodexAuthDecision,
+  type CodexAuthReport,
+  type CodexProviderAuth,
+} from './auth.js';
 import { asRecord, readString } from './guards.js';
 import {
   createJsonlRpcClient,
@@ -84,7 +90,7 @@ export type CodexSpawn = (
 export interface CodexAdapterOverrides {
   /** Test seam: replace the real `child_process.spawn` wrapper. */
   spawn?: CodexSpawn;
-  /** Skip the `codex login status` probe (tests, or offline local models). */
+  /** Skip the auth gate (tests, or offline local models). */
   skipLoginCheck?: boolean;
   requestTimeoutMs?: number;
 }
@@ -280,6 +286,58 @@ class CodexAdapter implements AdapterSession {
     });
     this.client.notify(CODEX_METHODS.initialized);
     this.deps.logger.debug('codex app-server initialized');
+  }
+
+  /**
+   * Ask the app-server how the active model provider authenticates. Returns
+   * null when the CLI does not answer `account/read` (older releases, or a
+   * response without the fields read here), so the caller can fall back to the
+   * `codex login status` probe.
+   */
+  async readAuthReport(): Promise<CodexAuthReport | null> {
+    let result: unknown;
+    try {
+      result = await this.client.request(CODEX_METHODS.accountRead, {});
+    } catch {
+      return null;
+    }
+
+    const account = asRecord(result);
+    const requiresOpenaiAuth = account?.['requiresOpenaiAuth'];
+    if (typeof requiresOpenaiAuth !== 'boolean') return null;
+
+    return {
+      requiresOpenaiAuth,
+      signedIn: asRecord(account?.['account']) !== null,
+      provider: requiresOpenaiAuth ? null : await this.readActiveProvider(),
+    };
+  }
+
+  /** The provider `model_provider` selects, with the auth mode it declares. */
+  private async readActiveProvider(): Promise<CodexProviderAuth | null> {
+    let result: unknown;
+    try {
+      result = await this.client.request(CODEX_METHODS.modelProviderList, {});
+    } catch {
+      return null;
+    }
+
+    const list = asRecord(result);
+    const activeId = readString(list?.['defaultProviderId']);
+    const entries = list?.['data'];
+    if (activeId === null || !Array.isArray(entries)) return null;
+
+    for (const entry of entries) {
+      const provider = asRecord(entry);
+      if (provider === null || readString(provider['id']) !== activeId) continue;
+      const auth = asRecord(asRecord(provider['settings'])?.['auth']);
+      return {
+        id: activeId,
+        mode: readString(auth?.['mode']),
+        envKey: readString(auth?.['envKey']),
+      };
+    }
+    return null;
   }
 
   async *send(text: string, ctx: TurnContext): AsyncIterable<AdapterEvent> {
@@ -760,7 +818,7 @@ class CodexAdapter implements AdapterSession {
 /**
  * Create a Codex adapter backed by the installed `codex` executable. The
  * app-server child is spawned immediately and `initialize` is awaited, so a
- * broken install or an unauthenticated CLI surfaces as
+ * broken install or a provider that cannot authenticate surfaces as
  * `AdapterUnavailableError` instead of a failing first turn.
  */
 export async function createCodexAdapter(
@@ -780,13 +838,6 @@ export async function createCodexAdapter(
   const spawnChild = overrides.spawn ?? spawnCodex;
   const env = mergeEnv(deps.env);
 
-  if (overrides.skipLoginCheck !== true) {
-    const login = await probeLogin(spawnChild, command, env);
-    if (login === 'unauthenticated') {
-      throw new AdapterUnavailableError(provider.id, 'Codex CLI is not logged in. Run `codex login`.');
-    }
-  }
-
   const child = spawnChild(command, ['app-server'], env);
   const adapter = new CodexAdapter(provider, deps, child, overrides.requestTimeoutMs);
   try {
@@ -799,7 +850,48 @@ export async function createCodexAdapter(
       `Codex app-server handshake failed: ${message.slice(0, 300)}`,
     );
   }
+
+  if (overrides.skipLoginCheck !== true) {
+    const decision = await authDecision(adapter, spawnChild, command, env);
+    if (decision.state === 'blocked') {
+      await adapter.dispose();
+      throw new AdapterUnavailableError(provider.id, decision.message);
+    }
+  }
   return adapter;
+}
+
+/**
+ * Decide whether the CLI can authenticate a turn. The app-server resolves
+ * `model_provider` itself, so a provider with its own base URL and key is not
+ * gated on a ChatGPT login. A CLI too old to answer `account/read` falls back
+ * to the `codex login status` probe, and an unclassified probe blocks: the
+ * handshake has already succeeded by the time this runs, so there is no later
+ * step that could catch it.
+ */
+async function authDecision(
+  adapter: CodexAdapter,
+  spawnChild: CodexSpawn,
+  command: string,
+  env: NodeJS.ProcessEnv,
+): Promise<CodexAuthDecision> {
+  const report = await adapter.readAuthReport();
+  if (report !== null) return decideCodexAuth(report, env);
+
+  const login = await probeLogin(spawnChild, command, env);
+  switch (login) {
+    case 'authenticated':
+      return { state: 'ready' };
+    case 'unauthenticated':
+      return { state: 'blocked', message: 'Codex CLI is not logged in. Run `codex login`.' };
+    default:
+      return {
+        state: 'blocked',
+        message:
+          'Codex CLI did not report its login state. Run `codex login status` to check it, ' +
+          'then run `codex login` if it reports signed out.',
+      };
+  }
 }
 
 function mergeEnv(extra: Record<string, string | undefined>): NodeJS.ProcessEnv {
@@ -811,9 +903,10 @@ function mergeEnv(extra: Record<string, string | undefined>): NodeJS.ProcessEnv 
 }
 
 /**
- * Probe `codex login status`. Exit code 0 means authenticated; the verified
- * "Not logged in" stderr line means unauthenticated. Anything else (older CLI,
- * spawn failure, timeout) is unknown and left to the app-server handshake.
+ * Fallback for a CLI that cannot answer `account/read`: probe
+ * `codex login status`. Exit code 0 means authenticated; the verified
+ * "Not logged in" stderr line means unauthenticated. Anything else (spawn
+ * failure, timeout, unrecognized stderr) is unknown and blocks the gate.
  */
 async function probeLogin(
   spawnChild: CodexSpawn,
