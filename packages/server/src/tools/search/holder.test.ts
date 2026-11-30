@@ -58,12 +58,15 @@ function registryWith(search: SearchFn): {
   return { registry, calls };
 }
 
-function settingsFor(provider: SearchProviderId): () => { searchProvider: SearchProviderId } {
-  return () => ({ searchProvider: provider });
+function settingsFor(
+  provider: SearchProviderId,
+  fallback = true,
+): () => { searchProvider: SearchProviderId; searchFallback: boolean } {
+  return () => ({ searchProvider: provider, searchFallback: fallback });
 }
 
 describe('search holder', () => {
-  it('is absent with no stored key and no environment fallback', async () => {
+  it('falls back to the keyless provider when no key is stored', async () => {
     const holder = createSearchHolder({
       secrets: fakeSecrets(),
       settings: settingsFor('brave'),
@@ -71,10 +74,23 @@ describe('search holder', () => {
     });
     await holder.refresh();
 
+    // Brave has no key, so the free provider carries the tool instead of it being absent.
+    expect(holder.available()).toBe(true);
+    expect(holder.service()?.chain).toEqual(['duckduckgo']);
+    expect(holder.status()).toEqual({ provider: 'brave', keyConfigured: false, source: null });
+  });
+
+  it('is absent with no key when the fallback is off', async () => {
+    const holder = createSearchHolder({
+      secrets: fakeSecrets(),
+      settings: settingsFor('brave', false),
+      env: () => ({}),
+    });
+    await holder.refresh();
+
     expect(holder.available()).toBe(false);
     expect(holder.provider()).toBeNull();
     expect(holder.service()).toBeNull();
-    expect(holder.status()).toEqual({ provider: 'brave', keyConfigured: false, source: null });
   });
 
   it('prefers the stored key and never puts it in the status', async () => {

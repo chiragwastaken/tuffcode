@@ -13,7 +13,7 @@ export const UpdateChannelSchema = z.enum(['stable', 'beta', 'nightly']);
 export type UpdateChannel = z.infer<typeof UpdateChannelSchema>;
 
 /** Search backends the server ships. The id is also the provider's registry key. */
-export const SEARCH_PROVIDER_IDS = ['brave', 'exa'] as const;
+export const SEARCH_PROVIDER_IDS = ['brave', 'exa', 'duckduckgo'] as const;
 export const SearchProviderIdSchema = z.enum(SEARCH_PROVIDER_IDS);
 export type SearchProviderId = z.infer<typeof SearchProviderIdSchema>;
 

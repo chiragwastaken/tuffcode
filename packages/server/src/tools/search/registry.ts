@@ -1,5 +1,6 @@
 import { createBraveProvider } from './brave';
 import { cacheKey, createSearchCache, type SearchCache } from './cache';
+import { createDuckDuckGoProvider } from './duckduckgo';
 import { createExaProvider } from './exa';
 import type {
   SearchFetch,
@@ -8,6 +9,9 @@ import type {
   SearchProvider,
   SearchResult,
 } from './types';
+
+/** Providers that need no key. They are always usable, so the tool is never absent. */
+export const KEYLESS_SEARCH_PROVIDERS: readonly string[] = ['duckduckgo'];
 
 export const DEFAULT_SEARCH_LIMIT = 5;
 export const MAX_SEARCH_LIMIT = 20;
@@ -78,7 +82,8 @@ export function normalizeSearchOptions(options: Partial<SearchOptions> = {}): Se
 export function createDefaultSearchRegistry(fetchFn?: SearchFetch): SearchProviderRegistry {
   return new SearchProviderRegistry()
     .register(createBraveProvider(fetchFn))
-    .register(createExaProvider(fetchFn));
+    .register(createExaProvider(fetchFn))
+    .register(createDuckDuckGoProvider(fetchFn));
 }
 
 /**
@@ -97,7 +102,8 @@ export function createSearchService(
   for (const candidate of candidates) {
     const id = candidate.id.trim();
     const key = candidate.key.trim();
-    if (id.length === 0 || key.length === 0 || seen.has(id)) continue;
+    const keyless = KEYLESS_SEARCH_PROVIDERS.includes(id);
+    if (id.length === 0 || (key.length === 0 && !keyless) || seen.has(id)) continue;
     const provider = registry.get(id);
     if (provider === undefined) continue;
     seen.add(id);

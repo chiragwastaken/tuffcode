@@ -3,6 +3,7 @@ import type { Secrets } from '../../secrets/bridge.js';
 import {
   createSearchService,
   createDefaultSearchRegistry,
+  KEYLESS_SEARCH_PROVIDERS,
   type SearchProviderRegistry,
   type SearchService,
 } from './registry.js';
@@ -84,9 +85,16 @@ export function createSearchHolder(deps: SearchHolderDeps): SearchHolder {
     // belongs to the selected provider only, so a fallback never borrows it.
     const candidates: { id: string; key: string }[] = [];
     if (key !== null) candidates.push({ id: selected, key });
+    else if (KEYLESS_SEARCH_PROVIDERS.includes(selected)) candidates.push({ id: selected, key: '' });
     if (settings.searchFallback !== false) {
       for (const id of registry.ids()) {
         if (id === selected) continue;
+        // A keyless provider is always usable, so it is the last resort when every
+        // keyed provider is missing a key or fails.
+        if (KEYLESS_SEARCH_PROVIDERS.includes(id)) {
+          candidates.push({ id, key: '' });
+          continue;
+        }
         const other = await readKey(id as SearchProviderId, false);
         if (other.value !== null) candidates.push({ id, key: other.value });
       }
