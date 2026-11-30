@@ -19,7 +19,13 @@ import {
   type AdapterFactoryOverrides,
 } from './adapters/factory.js';
 import { createResolveCommand } from './adapters/resolveCommand.js';
-import { createSessionAuth, createPairingStore, ensureToken, hashSecret, verifyToken } from './auth.js';
+import {
+  createSessionAuth,
+  createPairingStore,
+  ensureToken,
+  hashSecret,
+  verifyToken,
+} from './auth.js';
 import { searchMemory } from './brain/search.js';
 import { createBrainStore } from './brain/store.js';
 import { createRunningBudget } from './budget.js';
@@ -59,6 +65,8 @@ export interface ServerJson {
   token: string;
   pid: number;
   startedAt: number;
+  /** The remote listener's port while remote access is on, otherwise null. */
+  remotePort: number | null;
 }
 
 export interface StartServerOptions {
@@ -482,7 +490,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
   if (options.writeServerJson !== false) {
     try {
-      writeServerJson({ port, token, pid: process.pid, startedAt });
+      writeServerJson({ port, token, pid: process.pid, startedAt, remotePort: remotePort ?? null });
     } catch (error) {
       await close();
       throw error;
