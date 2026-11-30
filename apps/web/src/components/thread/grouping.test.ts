@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   groupTimeline,
   collapseToolRuns,
+  subagentGroupLabel,
   toolGroupSummary,
   toolInputText,
   toolSummary,
   type LocalUserMessage,
+  type SubagentTimelineInput,
   type TimelineItem,
 } from './grouping';
 import { foldTurnSteps, groupTurnBlocks } from './turn-blocks';
@@ -935,5 +937,216 @@ describe('toolSummary', () => {
     const summary = toolSummary({ command: 'a'.repeat(200) });
     expect(summary.length).toBe(80);
     expect(summary.endsWith('...')).toBe(true);
+  });
+});
+
+function subagent(overrides: Partial<SubagentTimelineInput> = {}): SubagentTimelineInput {
+  return {
+    childId: 'child-a',
+    type: 'explorer',
+    status: 'running',
+    task: 'Map the repo',
+    ...overrides,
+  };
+}
+
+/** One parent turn that spawns every child, then a later turn with no children. */
+function spawnEvents(children: readonly SubagentTimelineInput[]): ThreadEventRow[] {
+  const rows: ThreadEventRow[] = [
+    event(1, { type: 'turn.started', turnId: 'turn-1' }),
+    event(2, { type: 'text.delta', turnId: 'turn-1', text: 'Delegating' }),
+  ];
+  children.forEach((child, index) => {
+    rows.push(
+      event(3 + index * 2, {
+        type: 'tool.started',
+        turnId: 'turn-1',
+        toolCallId: `spawn-${child.childId}`,
+        name: 'subagent',
+        input: { type: child.type, task: child.task ?? '' },
+      }),
+      event(4 + index * 2, {
+        type: 'tool.finished',
+        turnId: 'turn-1',
+        toolCallId: `spawn-${child.childId}`,
+        output: `Spawned ${child.childId}`,
+        isError: false,
+      }),
+    );
+  });
+  rows.push(
+    event(90, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }),
+    event(91, { type: 'turn.started', turnId: 'turn-2' }),
+    event(92, { type: 'text.delta', turnId: 'turn-2', text: 'Meanwhile' }),
+    event(93, { type: 'turn.finished', turnId: 'turn-2', reason: 'complete' }),
+  );
+  return rows;
+}
+
+function groupSubagents(children: readonly SubagentTimelineInput[]): TimelineItem[] {
+  return groupTimeline({
+    events: spawnEvents(children),
+    userMessages: [],
+    approvals: {},
+    subagents: children,
+    threadId: 'thread-1',
+  });
+}
+
+function subagentIds(items: readonly TimelineItem[]): string[] {
+  return items.flatMap((item) => (item.kind === 'subagent' ? [item.childId] : []));
+}
+
+function positions(items: readonly TimelineItem[]): [string, number][] {
+  return items.flatMap((item, index) =>
+    item.kind === 'subagent' ? [[item.childId, index] as [string, number]] : [],
+  );
+}
+
+describe('subagent timeline rows', () => {
+  it('keeps two settled rows and folds three live children after them', () => {
+    const items = groupSubagents([
+      subagent({ childId: 'child-a', status: 'done' }),
+      subagent({ childId: 'child-b', status: 'done' }),
+      subagent({ childId: 'child-c', status: 'running', type: 'worker' }),
+      subagent({ childId: 'child-d', status: 'queued' }),
+      subagent({ childId: 'child-e', status: 'running' }),
+    ]);
+
+    expect(items.map((item) => item.kind)).toEqual([
+      'assistant',
+      'tool-group',
+      'subagent',
+      'subagent',
+      'subagent-group',
+      'assistant',
+    ]);
+    expect(subagentIds(items)).toEqual(['child-a', 'child-b']);
+
+    const folded = items[4];
+    if (folded?.kind !== 'subagent-group') throw new Error('Expected the folded row.');
+    expect(folded.key).toBe('subagents-live-thread-1');
+    expect(folded.children.map((child) => child.childId)).toEqual([
+      'child-c',
+      'child-d',
+      'child-e',
+    ]);
+    expect(subagentGroupLabel(folded.children.length)).toBe('3 subagents');
+    // The row sits after the last settled child and before the next non-agent row.
+    expect(items[5]?.kind).toBe('assistant');
+  });
+
+  it('leaves the settled rows at the same indices with or without live children', () => {
+    const settled = [
+      subagent({ childId: 'child-a', status: 'done' }),
+      subagent({ childId: 'child-b', status: 'done' }),
+    ];
+    const before = groupSubagents(settled);
+    const after = groupSubagents([...settled, subagent({ childId: 'child-c' })]);
+
+    expect(positions(after)).toEqual(positions(before));
+    expect(positions(before)).toEqual([
+      ['child-a', 2],
+      ['child-b', 3],
+    ]);
+  });
+
+  it('renders no folded row when every child has settled', () => {
+    const items = groupSubagents([
+      subagent({ childId: 'child-a', status: 'done' }),
+      subagent({ childId: 'child-b', status: 'failed' }),
+      subagent({ childId: 'child-c', status: 'cancelled' }),
+    ]);
+
+    expect(items.some((item) => item.kind === 'subagent-group')).toBe(false);
+    expect(subagentIds(items)).toEqual(['child-a', 'child-b', 'child-c']);
+  });
+
+  it('labels a single live child in the singular', () => {
+    const items = groupSubagents([subagent({ childId: 'child-a' })]);
+    const folded = items.find((item) => item.kind === 'subagent-group');
+    if (folded?.kind !== 'subagent-group') throw new Error('Expected the folded row.');
+
+    expect(folded.children).toHaveLength(1);
+    expect(subagentGroupLabel(folded.children.length)).toBe('1 subagent');
+  });
+
+  it('treats a queued child as live', () => {
+    const items = groupSubagents([subagent({ childId: 'child-a', status: 'queued' })]);
+    const folded = items.find((item) => item.kind === 'subagent-group');
+    if (folded?.kind !== 'subagent-group') throw new Error('Expected the folded row.');
+
+    expect(folded.children.map((child) => child.status)).toEqual(['queued']);
+  });
+
+  it('keeps failed and cancelled children as their own rows', () => {
+    const items = groupSubagents([
+      subagent({ childId: 'child-a', status: 'failed' }),
+      subagent({ childId: 'child-b', status: 'cancelled' }),
+      subagent({ childId: 'child-c', status: 'running' }),
+    ]);
+
+    expect(items.map((item) => item.kind)).toEqual([
+      'assistant',
+      'tool-group',
+      'subagent',
+      'subagent',
+      'subagent-group',
+      'assistant',
+    ]);
+    expect(subagentIds(items)).toEqual(['child-a', 'child-b']);
+  });
+
+  it('takes the first live row place when nothing has settled yet', () => {
+    const items = groupSubagents([
+      subagent({ childId: 'child-a' }),
+      subagent({ childId: 'child-b' }),
+    ]);
+
+    expect(items.map((item) => item.kind)).toEqual([
+      'assistant',
+      'tool-group',
+      'subagent-group',
+      'assistant',
+    ]);
+    expect(items[2]?.kind === 'subagent-group' && items[2].children.length).toBe(2);
+  });
+
+  it('matches a live spawn call by its task before the child id is in the output', () => {
+    const items = groupTimeline({
+      events: [
+        event(1, { type: 'turn.started', turnId: 'turn-1' }),
+        event(2, {
+          type: 'tool.started',
+          turnId: 'turn-1',
+          toolCallId: 'spawn-1',
+          name: 'subagent',
+          input: { type: 'explorer', task: 'Map the repo' },
+        }),
+        event(3, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }),
+      ],
+      userMessages: [],
+      approvals: {},
+      subagents: [subagent({ childId: 'child-a', task: 'Map the repo' })],
+      threadId: 'thread-1',
+    });
+
+    expect(items.map((item) => item.kind)).toEqual(['tool', 'subagent-group']);
+  });
+
+  it('keeps a child whose spawn row is missing instead of dropping it', () => {
+    const items = groupTimeline({
+      events: [
+        event(1, { type: 'turn.started', turnId: 'turn-1' }),
+        event(2, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }),
+      ],
+      userMessages: [],
+      approvals: {},
+      subagents: [subagent({ childId: 'orphan', status: 'done', task: 'Unmatched' })],
+      threadId: 'thread-1',
+    });
+
+    expect(items.map((item) => item.kind)).toEqual(['subagent']);
+    expect(subagentIds(items)).toEqual(['orphan']);
   });
 });
