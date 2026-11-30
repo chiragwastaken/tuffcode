@@ -17,6 +17,7 @@ import {
   runWithRetry,
   statusClass,
   type AttemptResult,
+  type RequestCallContext,
   type RetryFailure,
 } from '../retry.js';
 
@@ -82,6 +83,8 @@ export function maxTokensField(model: string, configured?: unknown): MaxTokensFi
 export type FetchFn = (input: string, init: RequestInit) => Promise<Response>;
 
 export interface OpenAIClientConfig {
+  /** The provider row this client speaks for; absent only in direct construction. */
+  providerId?: string;
   baseUrl: string;
   headers: Record<string, string>;
   secret: string | null;
@@ -103,6 +106,7 @@ export interface ChatStreamer {
     request: ChatRequestBody,
     signal: AbortSignal,
     budget?: TurnRetryBudget,
+    context?: RequestCallContext,
   ): Promise<ReadableStream<Uint8Array>>;
 }
 
@@ -162,6 +166,7 @@ export function readClientConfig(provider: ProviderConfig): OpenAIClientConfig {
       ? rawTokensField
       : undefined;
   return {
+    providerId: provider.id,
     baseUrl,
     headers,
     secret,
@@ -232,7 +237,7 @@ function failureFor(response: Response, excerpt: string): RetryFailure {
     retryable,
     className: statusClass(status),
     ...(asked !== null ? { retryAfterMs: asked } : {}),
-    logFields: { status },
+    status,
     terminal: (attempts) =>
       new OpenAIRequestError(
         attempts > 1 ? message + ' after ' + attempts + ' attempts' : message,
@@ -262,6 +267,7 @@ export class OpenAIClient implements ChatStreamer {
     request: ChatRequestBody,
     signal: AbortSignal,
     budget: TurnRetryBudget = new RetryBudget(),
+    context: RequestCallContext = {},
   ): Promise<ReadableStream<Uint8Array>> {
     let field = maxTokensField(request.model, this.config.maxTokensField);
     let fieldRetried = false;
@@ -271,6 +277,13 @@ export class OpenAIClient implements ChatStreamer {
         sleep: this.sleep,
         logger: this.logger,
         label: 'openai',
+        context: {
+          providerId: this.config.providerId ?? null,
+          model: request.model,
+          turnId: context.turnId ?? null,
+          threadId: context.threadId ?? null,
+          requestKind: context.requestKind ?? 'turn',
+        },
         random: this.random,
       },
       async (): Promise<AttemptResult<ReadableStream<Uint8Array>>> => {
@@ -294,6 +307,7 @@ export class OpenAIClient implements ChatStreamer {
             failure: {
               retryable: true,
               className: classified.className,
+              status: 0,
               terminal: (attempts) =>
                 new OpenAIRequestError(
                   label + ' after ' + attemptCount(attempts),
@@ -311,6 +325,7 @@ export class OpenAIClient implements ChatStreamer {
               failure: {
                 retryable: true,
                 className: 'protocol',
+                status: response.status,
                 terminal: (attempts) =>
                   new OpenAIRequestError(
                     'response has no body after ' + attemptCount(attempts),
@@ -338,6 +353,7 @@ export class OpenAIClient implements ChatStreamer {
               retryable: true,
               className: 'token-field',
               immediate: true,
+              status: 400,
               terminal: (attempts) =>
                 new OpenAIRequestError(
                   'request failed with status 400 after ' + attemptCount(attempts) + detail,

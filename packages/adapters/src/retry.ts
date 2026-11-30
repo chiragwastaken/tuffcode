@@ -49,6 +49,25 @@ export class RetryBudget implements TurnRetryBudget {
   }
 }
 
+/** What a provider request is for; a compaction is not part of any turn. */
+export type RequestKind = 'turn' | 'compaction';
+
+/** What the caller knows about a request before the client fills in provider and model. */
+export interface RequestCallContext {
+  turnId?: string;
+  threadId?: string;
+  requestKind?: RequestKind;
+}
+
+/** The full attribution every attempt line carries; no secret belongs here. */
+export interface RequestLogContext {
+  providerId: string | null;
+  model: string;
+  turnId: string | null;
+  threadId: string | null;
+  requestKind: RequestKind;
+}
+
 /** The transport classes the retry path recognizes. */
 export type TransportClass = 'network' | 'timeout' | 'dns';
 
@@ -164,9 +183,11 @@ export function attemptCount(attempts: number): string {
 /** A coarse class for logs and tests. */
 export function statusClass(status: number): string {
   if (status === 401 || status === 403) return 'auth';
-  if (status === 429) return 'rate-limit';
-  if (status >= 500) return 'server';
-  return 'client';
+  if (status === 429) return 'rate_limit';
+  if (status === 529) return 'overloaded';
+  if (status >= 500) return 'server_error';
+  if (status >= 400) return 'client_error';
+  return 'http_error';
 }
 
 /** One failed attempt, already classified by the client that performed it. */
@@ -177,10 +198,10 @@ export interface RetryFailure {
   retryAfterMs?: number;
   /** A corrective retry that should not wait, such as the output token field swap. */
   immediate?: boolean;
+  /** HTTP status, or 0 when the failure never reached the provider. */
+  status?: number;
   /** Builds the error thrown when the class or the budget ends the retry path. */
   terminal: (attempts: number) => Error;
-  /** Extra fields for the warning log, such as the HTTP status. */
-  logFields?: Record<string, unknown>;
 }
 
 export type AttemptResult<T> = { ok: true; value: T } | { ok: false; failure: RetryFailure };
@@ -191,6 +212,8 @@ export interface RetryOptions {
   logger: AdapterLogger;
   /** The provider name used in the warning log. */
   label: string;
+  /** Attribution for the attempt and terminal lines. */
+  context: RequestLogContext;
   /** Injectable for tests; defaults to Math.random. */
   random?: () => number;
 }
@@ -204,29 +227,49 @@ export async function runWithRetry<T>(
   options: RetryOptions,
   attempt: (attempts: number) => Promise<AttemptResult<T>>,
 ): Promise<T> {
+  const startedAt = Date.now();
   let attempts = 1;
   for (;;) {
+    const attemptStartedAt = Date.now();
     const result = await attempt(attempts);
     if (result.ok) return result.value;
     const failure = result.failure;
-    options.logger.warn(options.label + ' request failed', {
-      attempt: attempts,
-      retryable: failure.retryable,
-      errorClass: failure.className,
-      ...failure.logFields,
-    });
-    if (!failure.retryable) throw failure.terminal(attempts);
     // Every request keeps its floor; above it, a retry must come from the turn pool.
-    if (attempts >= options.budget.maxAttempts) throw failure.terminal(attempts);
-    if (attempts >= options.budget.minAttempts && !options.budget.spendExtra()) {
+    let willRetry = failure.retryable && attempts < options.budget.maxAttempts;
+    if (willRetry && attempts >= options.budget.minAttempts) {
+      willRetry = options.budget.spendExtra();
+    }
+    const delayMs = willRetry
+      ? failure.immediate
+        ? 0
+        : failure.retryAfterMs !== undefined
+          ? failure.retryAfterMs
+          : jitterDelay(attempts, options.random)
+      : null;
+    const fields = {
+      providerId: options.context.providerId,
+      model: options.context.model,
+      turnId: options.context.turnId,
+      threadId: options.context.threadId,
+      requestKind: options.context.requestKind,
+      attempt: attempts,
+      maxAttempts: options.budget.maxAttempts,
+      errorClass: failure.className,
+      status: failure.status ?? 0,
+      retryAfterMs: failure.retryAfterMs ?? null,
+      delayMs,
+      elapsedMs: Date.now() - attemptStartedAt,
+    };
+    options.logger.warn(options.label + ' request attempt failed', fields);
+    if (delayMs === null) {
+      options.logger.error(options.label + ' request failed after ' + attemptCount(attempts), {
+        ...fields,
+        attempts,
+        elapsedMs: Date.now() - startedAt,
+      });
       throw failure.terminal(attempts);
     }
-    const delay = failure.immediate
-      ? 0
-      : failure.retryAfterMs !== undefined
-        ? failure.retryAfterMs
-        : jitterDelay(attempts, options.random);
     attempts += 1;
-    await options.sleep(delay);
+    await options.sleep(delayMs);
   }
 }
