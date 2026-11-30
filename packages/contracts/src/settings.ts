@@ -153,6 +153,8 @@ const SettingsFields = {
   notifications: NotificationSettingsSchema,
   /** Block system sleep while any agent turn is running. */
   keepAwake: z.boolean(),
+  /** Hide the window instead of quitting when it is closed, so the server keeps running. */
+  keepInTray: z.boolean(),
   subagentModels: SubagentModelsSchema,
   subagentConcurrency: z.number().int().min(1).max(8),
   contextWarningThreshold: z.number().min(0.5).max(0.95),
@@ -198,6 +200,7 @@ export const SettingsSchema = z.object({
   capabilities: SettingsFields.capabilities.default(() => ({ ...DEFAULT_CAPABILITIES })),
   notifications: SettingsFields.notifications.default(() => ({ ...DEFAULT_NOTIFICATIONS })),
   keepAwake: SettingsFields.keepAwake.default(false),
+  keepInTray: SettingsFields.keepInTray.default(true),
   subagentModels: SettingsFields.subagentModels.default(emptySubagentModels),
   subagentConcurrency: SettingsFields.subagentConcurrency.default(4),
   contextWarningThreshold: SettingsFields.contextWarningThreshold.default(0.8),

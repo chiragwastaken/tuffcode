@@ -55,6 +55,14 @@ export interface NotifyTestResult {
   error?: string;
 }
 
+/** Tray state the renderer reports: ids and booleans only, never paths or secrets. */
+export interface TrayReport {
+  runningThreadIds: string[];
+  keepInTray: boolean;
+  remoteEnabled: boolean;
+  awaitingApproval: boolean;
+}
+
 export interface TuffcodeBridge {
   /** Present only on the shim main.tsx installs in a served page, so bootstrap
    * resolution can tell a browser from the Electron preload. */
@@ -75,6 +83,10 @@ export interface TuffcodeBridge {
   minimizeWindow?(): Promise<void>;
   toggleMaximizeWindow?(): Promise<void>;
   closeWindow?(): Promise<void>;
+  /** Tray state; absent in a browser and in a preload older than this build. */
+  reportTrayState?(report: TrayReport): void;
+  /** Main asks for every running turn to be interrupted from the tray. */
+  onTrayStopAll?(callback: (threadIds: string[]) => void): () => void;
   /** Absent in a browser test harness and in a preload older than this build. */
   getPathForFile?(file: File): string;
 }

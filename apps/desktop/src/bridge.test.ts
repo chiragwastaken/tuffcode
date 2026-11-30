@@ -7,6 +7,7 @@ import {
   isExternalUrl,
   parseNotifyRequest,
   parsePickFileRequest,
+  parseTrayReport,
   type NotificationDelivery,
   type NotificationShowOptions,
   type SecretBridgeChild,
@@ -553,5 +554,44 @@ describe('createRetainer', () => {
   it('rejects a limit that cannot bound anything', () => {
     expect(() => createRetainer(0)).toThrow(/positive integer/);
     expect(() => createRetainer(-1)).toThrow(/positive integer/);
+  });
+});
+
+describe('parseTrayReport', () => {
+  it('keeps ids and booleans and ignores everything else', () => {
+    expect(
+      parseTrayReport({
+        runningThreadIds: ['thr_a', 'thr_b'],
+        keepInTray: true,
+        remoteEnabled: true,
+        awaitingApproval: true,
+        secret: 'must not survive',
+      }),
+    ).toEqual({
+      runningThreadIds: ['thr_a', 'thr_b'],
+      keepInTray: true,
+      remoteEnabled: true,
+      awaitingApproval: true,
+    });
+  });
+
+  it('defaults absent booleans to false', () => {
+    expect(parseTrayReport({ runningThreadIds: [] })).toEqual({
+      runningThreadIds: [],
+      keepInTray: false,
+      remoteEnabled: false,
+      awaitingApproval: false,
+    });
+  });
+
+  it('rejects malformed or oversized reports', () => {
+    expect(parseTrayReport(null)).toBeNull();
+    expect(parseTrayReport('tray')).toBeNull();
+    expect(parseTrayReport({ runningThreadIds: 'thr_a' })).toBeNull();
+    expect(parseTrayReport({ runningThreadIds: ['has space'] })).toBeNull();
+    expect(parseTrayReport({ runningThreadIds: [42] })).toBeNull();
+    expect(
+      parseTrayReport({ runningThreadIds: Array.from({ length: 201 }, (_, index) => `thr_${index}`) }),
+    ).toBeNull();
   });
 });
