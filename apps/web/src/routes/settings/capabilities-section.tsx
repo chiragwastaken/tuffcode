@@ -9,13 +9,50 @@ import { useSettingsDraft } from '../../components/settings/use-settings-draft';
 const KEYS = ['capabilities', 'brainEnabled'] as const;
 
 const ROWS: { key: keyof Capabilities; label: string; description: string }[] = [
-  { key: 'skills', label: 'Skills', description: '$name loads a skill into the message; other skills load on demand with the skill tool.' },
-  { key: 'connectors', label: 'Connectors (MCP)', description: 'Enabled MCP servers and their tools are offered to agents.' },
-  { key: 'subagents', label: 'Subagents', description: 'Agents may spawn, steer, wait for and stop typed subagents.' },
-  { key: 'todo', label: 'Task list', description: 'Agents keep a live todo list for multi-step work.' },
-  { key: 'webFetch', label: 'Web fetch', description: 'Agents may read public web pages. Asks first in Ask mode; private hosts are refused.' },
-  { key: 'browser', label: 'Browser tab', description: 'The built-in browser panel for previews and docs.' },
-  { key: 'worktrees', label: 'Worktrees', description: 'Adds a worktree option when you start a new chat. Disabled, every chat runs in the project folder.' },
+  {
+    key: 'skills',
+    label: 'Skills',
+    description:
+      '$name loads a skill into the message; other skills load on demand with the skill tool.',
+  },
+  {
+    key: 'connectors',
+    label: 'Connectors (MCP)',
+    description: 'Enabled MCP servers and their tools are offered to agents.',
+  },
+  {
+    key: 'subagents',
+    label: 'Subagents',
+    description: 'Agents may spawn, steer, wait for and stop typed subagents.',
+  },
+  {
+    key: 'todo',
+    label: 'Task list',
+    description: 'Agents keep a live todo list for multi-step work.',
+  },
+  {
+    key: 'webFetch',
+    label: 'Web fetch',
+    description:
+      'Agents may read public web pages. Asks first in Ask mode; private hosts are refused.',
+  },
+  {
+    key: 'webSearch',
+    label: 'Web search',
+    description:
+      'Agents may search the web for docs and errors. Asks first outside Full auto; absent until a provider key is set.',
+  },
+  {
+    key: 'browser',
+    label: 'Browser tab',
+    description: 'The built-in browser panel for previews and docs.',
+  },
+  {
+    key: 'worktrees',
+    label: 'Worktrees',
+    description:
+      'Adds a worktree option when you start a new chat. Disabled, every chat runs in the project folder.',
+  },
 ];
 
 /** Real switches for what agents may use. Council threads always keep every tool. */
@@ -30,14 +67,22 @@ export function CapabilitiesSection() {
   const capabilities = draft?.capabilities;
 
   return (
-    <form className="flex flex-1 flex-col gap-4" onSubmit={handleSubmit} data-testid="capabilities-section">
+    <form
+      className="flex flex-1 flex-col gap-4"
+      onSubmit={handleSubmit}
+      data-testid="capabilities-section"
+    >
       <SettingsSectionHeader
         title="Capabilities"
         description="Turn features on or off for every new turn. Council goals ignore these switches so the council can coordinate with every tool."
       />
       <Card>
         <div className="divide-y divide-border">
-          <SettingsRow label="Brain memory" htmlFor="cap-brain" description="Recall and save memories. Manage them in Your Tuffcode.">
+          <SettingsRow
+            label="Brain memory"
+            htmlFor="cap-brain"
+            description="Recall and save memories. Manage them in Your Tuffcode."
+          >
             <Toggle
               id="cap-brain"
               checked={draft?.brainEnabled ?? true}
@@ -45,7 +90,12 @@ export function CapabilitiesSection() {
             />
           </SettingsRow>
           {ROWS.map((row) => (
-            <SettingsRow key={row.key} label={row.label} htmlFor={`cap-${row.key}`} description={row.description}>
+            <SettingsRow
+              key={row.key}
+              label={row.label}
+              htmlFor={`cap-${row.key}`}
+              description={row.description}
+            >
               <Toggle
                 id={`cap-${row.key}`}
                 checked={capabilities?.[row.key] ?? true}
@@ -63,7 +113,15 @@ export function CapabilitiesSection() {
   );
 }
 
-export function Toggle({ id, checked, onChange }: { id: string; checked: boolean; onChange: (checked: boolean) => void }) {
+export function Toggle({
+  id,
+  checked,
+  onChange,
+}: {
+  id: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
   return (
     <label htmlFor={id} className="flex h-9 items-center gap-2 text-sm text-foreground">
       <input

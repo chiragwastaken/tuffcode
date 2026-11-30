@@ -19,6 +19,8 @@ import {
   type PointerEvent,
 } from 'react';
 import { useAppStore } from '../store/app-store';
+import type { RpcClient } from '../rpc/client';
+import { useRpc } from '../rpc/rpc-context';
 import { InspectorPanel } from './inspector/InspectorPanel';
 import {
   EMPTY_DOCK,
@@ -40,11 +42,12 @@ import { CommandPalette } from './menu/CommandPalette';
 import { MenuProvider } from './menu/Menu';
 import { useNotifications } from './notifications/use-notifications';
 import { DockToolbar } from './shell/DockToolbar';
+import { WindowControls } from './shell/WindowControls';
 import { Sidebar } from './sidebar/Sidebar';
 import { ThreadActionDialogs } from './thread/thread-action-dialogs';
 import { ThreadModeSwitch } from './thread/ThreadModeSwitch';
 import { CONNECTION_META } from './connection-meta';
-import { shellVisibility, windowControlsInset } from './shell-layout';
+import { shellVisibility, windowControlsInsetStyle } from './shell-layout';
 import {
   COMPACT_WINDOW_PX,
   drawerInertsShell,
@@ -56,6 +59,37 @@ function windowWidth(): number {
   return typeof window === 'undefined' ? 1280 : window.innerWidth;
 }
 
+interface OverlayGeometry {
+  getTitlebarAreaRect(): { x: number; y: number; width: number; height: number };
+  addEventListener?(type: 'geometrychange', listener: () => void): void;
+  removeEventListener?(type: 'geometrychange', listener: () => void): void;
+}
+
+function isOverlayGeometry(value: unknown): value is OverlayGeometry {
+  if (typeof value !== 'object' || value === null) return false;
+  return typeof Reflect.get(value, 'getTitlebarAreaRect') === 'function';
+}
+
+/** The Window Controls Overlay API, or null when the platform has no native overlay. */
+function overlayGeometry(): OverlayGeometry | null {
+  if (typeof navigator === 'undefined') return null;
+  const overlay: unknown = Reflect.get(navigator, 'windowControlsOverlay');
+  return isOverlayGeometry(overlay) ? overlay : null;
+}
+
+/**
+ * The Reconnect action. It rebuilds the socket and, when a boot whose hydration failed
+ * left the store empty, retries `loadInitial` once: the old handler reloaded the page,
+ * which re-ran the same load. A healthy reconnect keeps its data and is not re-fetched.
+ */
+export async function reconnectFromShell(
+  rpc: Pick<RpcClient, 'reconnect' | 'request'>,
+): Promise<void> {
+  rpc.reconnect();
+  if (useAppStore.getState().projects.length > 0) return;
+  await useAppStore.getState().loadInitial(rpc).catch(() => undefined);
+}
+
 export function AppShell() {
   const [sidebarOpen, setSidebarOpen] = useState(() => !isPhoneLayout(windowWidth()));
   const [dock, setDock] = useState<DockState>(() => loadDockState());
@@ -64,6 +98,7 @@ export function AppShell() {
   const connection = useAppStore((state) => state.connection);
   const bootstrap = useAppStore((state) => state.bootstrap);
   const meta = CONNECTION_META[connection];
+  const rpc = useRpc();
   const matchRoute = useMatchRoute();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (state) => state.location.pathname });
@@ -93,12 +128,13 @@ export function AppShell() {
 
   useNotifications();
 
+  // #115 reads this to pick the shell family for quoted commands, so keep writing it
+  // from the bootstrap platform even though the inset no longer needs it.
   useLayoutEffect(() => {
     const element = document.documentElement;
     const applyPlatform = (platform: string | undefined): void => {
       if (!platform) return;
       element.dataset.platform = platform;
-      element.style.setProperty('--window-controls-inset', `${windowControlsInset(platform)}px`);
     };
     if (bootstrap?.platform) {
       applyPlatform(bootstrap.platform);
@@ -115,6 +151,29 @@ export function AppShell() {
       cancelled = true;
     };
   }, [bootstrap?.platform]);
+
+  // The native caption strip is measured, not assumed. Chromium answers with a zero
+  // rect before the overlay is laid out, so that answer clears the property and the
+  // capped CSS env fallback applies until the next frame or geometrychange re-measures.
+  useLayoutEffect(() => {
+    const element = document.documentElement;
+    const applyInset = (): void => {
+      const overlay = overlayGeometry();
+      const value = windowControlsInsetStyle(overlay?.getTitlebarAreaRect(), window.innerWidth);
+      if (value === null) element.style.removeProperty('--window-controls-inset');
+      else element.style.setProperty('--window-controls-inset', value);
+    };
+    applyInset();
+    const frame = requestAnimationFrame(applyInset);
+    window.addEventListener('resize', applyInset);
+    const overlay = overlayGeometry();
+    overlay?.addEventListener?.('geometrychange', applyInset);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize', applyInset);
+      overlay?.removeEventListener?.('geometrychange', applyInset);
+    };
+  }, []);
 
   useEffect(() => {
     const onResize = (): void => setWidth(window.innerWidth);
@@ -334,7 +393,7 @@ export function AppShell() {
                 aria-label={`Connection: ${meta.label}`}
                 className={cn(
                   buttonVariants({ variant: 'ghost', size: 'sm' }),
-                  'h-11 gap-1.5 px-2 text-2xs max-md:hidden md:h-8',
+                  'size-11 shrink-0 gap-1.5 px-2 text-2xs md:h-8 md:w-auto',
                 )}
               >
                 <span aria-hidden="true" className={cn('size-2 rounded-full', meta.dot)} />
@@ -366,7 +425,7 @@ export function AppShell() {
                     size="sm"
                     className="mt-1 w-full"
                     data-testid="connection-reconnect"
-                    onClick={() => window.location.reload()}
+                    onClick={() => void reconnectFromShell(rpc)}
                   >
                     Reconnect
                   </Button>
@@ -385,6 +444,7 @@ export function AppShell() {
                 <Settings strokeWidth={1.75} />
               </Link>
             )}
+            <WindowControls />
           </div>
         </header>
 

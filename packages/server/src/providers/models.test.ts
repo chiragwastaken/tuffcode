@@ -394,12 +394,19 @@ describe('provider model discovery', () => {
       { modelId: 'kept', label: 'Kept', contextWindow: null, isDefault: false },
     ]);
 
+    let seenUrl = '';
     const result = await providerModels(ctx.repos, provider, {
       secret: null,
-      fetchFn: fakeFetch(async () => new Response('nope', { status: 500 })),
+      retry: { sleep: async () => undefined, random: () => 0 },
+      fetchFn: fakeFetch(async (url) => {
+        seenUrl = url;
+        return new Response('nope', { status: 500 });
+      }),
     });
+    expect(seenUrl).toBe('https://gateway.test/models');
     expect(result.source).toBe('manual');
-    expect(result.error).toContain('500');
+    // Anchored so the 15s wall-clock message, which contains "500", cannot pass.
+    expect(result.error).toMatch(/^endpoint returned HTTP 500$/);
     expect(result.models.map((model) => model.modelId)).toEqual(['kept']);
   });
 
@@ -626,6 +633,25 @@ describe('provider model discovery', () => {
     });
 
     expect(result.models[0]?.capabilities).toBeNull();
+  });
+
+  it('retries a transient 502 during discovery instead of reporting no models', async () => {
+    const provider = seedProvider(ctx, 'openai-compatible', { baseUrl: 'https://gateway.test' });
+    let calls = 0;
+    const result = await discoverModels(provider, {
+      secret: null,
+      retry: { sleep: async () => undefined, random: () => 0 },
+      fetchFn: fakeFetch(async () => {
+        calls += 1;
+        return calls === 1
+          ? new Response('bad gateway', { status: 502 })
+          : new Response(JSON.stringify({ data: [{ id: 'recovered' }] }), { status: 200 });
+      }),
+    });
+
+    expect(result.models.map((model) => model.id)).toEqual(['recovered']);
+    expect(result.error).toBeUndefined();
+    expect(calls).toBe(2);
   });
 
   it('records which discovery path wrote the refreshed rows', async () => {

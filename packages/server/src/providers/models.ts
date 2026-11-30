@@ -17,6 +17,7 @@ import {
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { configuredCommand, resolveCliPath, windowsInvocation } from './command.js';
 import { DEFAULT_ANTHROPIC_BASE_URL } from './config.js';
+import { fetchWithRetry, type RetrySeams } from './fetch-retry.js';
 import { enrichModels } from './models-dev.js';
 
 /** Contract `providers.models.source`; `cache` only ever comes from a cache hit. */
@@ -46,6 +47,8 @@ export interface ModelDiscoveryDeps {
   /** Clock seam for the 24h cache window. */
   now?: () => number;
   timeoutMs?: number;
+  /** Timing seams for the HTTP discovery probes; production uses real waits. */
+  retry?: RetrySeams;
   /** Where the models.dev index is cached; unset skips that enrichment step. */
   cacheDir?: string;
   /** True on a user-pressed refresh: permits the weekly models.dev download. */
@@ -492,20 +495,18 @@ async function requestModels(
   source: ModelSource,
 ): Promise<DiscoveryResult> {
   const fetchFn = deps.fetchFn ?? fetch;
-  const timeoutMs = deps.timeoutMs ?? DISCOVERY_TIMEOUT_MS;
-  try {
-    const response = await fetchFn(url, {
-      headers,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!response.ok) {
-      return { models: [], source, error: `endpoint returned HTTP ${response.status}` };
-    }
-    const body: unknown = await response.json().catch(() => null);
-    return { models: normalize(body), source };
-  } catch (error) {
-    return { models: [], source, error: failure(error) };
+  const outcome = await fetchWithRetry({
+    url,
+    headers,
+    fetchFn,
+    attemptMs: deps.timeoutMs ?? DISCOVERY_TIMEOUT_MS,
+    ...(deps.retry === undefined ? {} : { retry: deps.retry }),
+  });
+  if (outcome.response === null) {
+    return { models: [], source, error: outcome.error ?? 'request failed' };
   }
+  const body: unknown = await outcome.response.json().catch(() => null);
+  return { models: normalize(body), source };
 }
 
 async function discoverAnthropic(

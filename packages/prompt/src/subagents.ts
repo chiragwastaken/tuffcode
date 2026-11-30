@@ -117,6 +117,7 @@ const DOCUMENTING_TOOLS = [
   'mcp:list',
   'mcp:call',
   'web_fetch',
+  'web_search',
   'memory:search',
   'todo',
   'write',
@@ -138,6 +139,7 @@ const WORKER_TOOLS = [
   'memory:search',
   'memory:add',
   'web_fetch',
+  'web_search',
   'todo',
   'subagent:status',
   'subagent:report',
@@ -187,6 +189,7 @@ const TOOL_WORDS: Record<string, string> = {
   grep: 'read and search',
   mcp: 'MCP lookups',
   web_fetch: 'web fetch',
+  web_search: 'web search',
 };
 
 /** What a profile may write, or null when it may not write files at all. */
@@ -403,7 +406,8 @@ export const SUBAGENT_TOOL: {
       },
       text: {
         type: 'string',
-        description: 'Message text for message and report; question text for ask; reply text for answer.',
+        description:
+          'Message text for message and report; question text for ask; reply text for answer.',
       },
       rework: {
         type: 'boolean',
