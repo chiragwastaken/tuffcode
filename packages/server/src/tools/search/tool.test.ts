@@ -31,7 +31,7 @@ type SearchFn = (query: string, options: SearchOptions, key: string) => Promise<
 function serviceFor(search: SearchFn, id = 'fake'): SearchService | null {
   const provider: SearchProvider = { id, search };
   const registry = new SearchProviderRegistry().register(provider);
-  return createSearchService({ provider: id, key: 'key-sentinel' }, { registry });
+  return createSearchService([{ id, key: 'key-sentinel' }], { registry });
 }
 
 describe('web_search tool', () => {
@@ -119,19 +119,19 @@ describe('web_search tool', () => {
   });
 
   it('is absent when no provider or key is configured', () => {
-    expect(createSearchService({})).toBeNull();
-    expect(createSearchService({ provider: 'brave' })).toBeNull();
-    expect(createSearchService({ key: 'k' })).toBeNull();
+    expect(createSearchService([])).toBeNull();
+    expect(createSearchService([{ id: 'brave', key: '' }])).toBeNull();
+    expect(createSearchService([{ id: '', key: 'k' }])).toBeNull();
   });
 
   it('reuses the cache for the same provider, query, limit, freshness and site', async () => {
     const search = vi.fn<SearchFn>(async () => [result(1)]);
     const provider: SearchProvider = { id: 'fake', search };
     const registry = new SearchProviderRegistry().register(provider);
-    const service = createSearchService(
-      { provider: 'fake', key: 'key-sentinel' },
-      { registry, cache: createSearchCache() },
-    );
+    const service = createSearchService([{ id: 'fake', key: 'key-sentinel' }], {
+      registry,
+      cache: createSearchCache(),
+    });
     if (service === null) throw new Error('service must exist');
     const tool = createWebSearchTool(service);
 

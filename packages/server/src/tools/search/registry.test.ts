@@ -17,26 +17,80 @@ function fakeProvider(id = 'fake'): { provider: SearchProvider; search: Mock<Sea
 
 describe('search service', () => {
   it('is not offered without a provider or a key', () => {
-    expect(createSearchService({})).toBeNull();
-    expect(createSearchService({ provider: 'brave' })).toBeNull();
-    expect(createSearchService({ key: 'k' })).toBeNull();
-    expect(createSearchService({ provider: '  ', key: '  ' })).toBeNull();
+    expect(createSearchService([])).toBeNull();
+    expect(createSearchService([{ id: 'brave', key: '' }])).toBeNull();
+    expect(createSearchService([{ id: '', key: 'k' }])).toBeNull();
+    expect(createSearchService([{ id: '  ', key: '  ' }])).toBeNull();
   });
 
   it('is not offered for a provider that is not registered', () => {
-    expect(createSearchService({ provider: 'google', key: 'k' })).toBeNull();
+    expect(createSearchService([{ id: 'google', key: 'k' }])).toBeNull();
   });
 
   it('offers Brave by default', () => {
     const fetchFn = vi.fn(async () => new Response('{"web":{"results":[]}}', { status: 200 }));
-    const service = createSearchService({ provider: 'brave', key: 'k' }, { fetch: fetchFn });
+    const service = createSearchService([{ id: 'brave', key: 'k' }], { fetch: fetchFn });
     expect(service?.provider).toBe('brave');
+  });
+
+  it('falls through to the next provider when the first one fails', async () => {
+    const first = vi.fn<SearchFn>(async () => {
+      throw new Error('quota');
+    });
+    const second = vi.fn<SearchFn>(async () => [RESULT]);
+    const registry = new SearchProviderRegistry()
+      .register({ id: 'one', search: first })
+      .register({ id: 'two', search: second });
+    const service = createSearchService(
+      [
+        { id: 'one', key: 'k1' },
+        { id: 'two', key: 'k2' },
+      ],
+      { registry },
+    );
+    if (service === null) throw new Error('service must exist');
+    await expect(service.search('q')).resolves.toEqual([RESULT]);
+    expect(service.chain).toEqual(['one', 'two']);
+    expect(service.lastProvider()).toBe('two');
+    expect(second).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats an empty page as a failure and asks the next provider', async () => {
+    const empty = vi.fn<SearchFn>(async () => []);
+    const full = vi.fn<SearchFn>(async () => [RESULT]);
+    const registry = new SearchProviderRegistry()
+      .register({ id: 'one', search: empty })
+      .register({ id: 'two', search: full });
+    const service = createSearchService(
+      [
+        { id: 'one', key: 'k1' },
+        { id: 'two', key: 'k2' },
+      ],
+      { registry },
+    );
+    if (service === null) throw new Error('service must exist');
+    await expect(service.search('q')).resolves.toEqual([RESULT]);
+    expect(service.lastProvider()).toBe('two');
+  });
+
+  it('drops a candidate with no key instead of failing the whole chain', async () => {
+    const only = vi.fn<SearchFn>(async () => [RESULT]);
+    const registry = new SearchProviderRegistry().register({ id: 'two', search: only });
+    const service = createSearchService(
+      [
+        { id: 'one', key: '' },
+        { id: 'two', key: 'k2' },
+      ],
+      { registry },
+    );
+    expect(service?.provider).toBe('two');
+    expect(service?.chain).toEqual(['two']);
   });
 
   it('caches by provider, query and limit and passes the key only to the provider', async () => {
     const { provider, search } = fakeProvider();
     const registry = new SearchProviderRegistry().register(provider);
-    const service = createSearchService({ provider: 'fake', key: 'secret-key' }, { registry });
+    const service = createSearchService([{ id: 'fake', key: 'secret-key' }], { registry });
     expect(service).not.toBeNull();
     if (service === null) return;
 

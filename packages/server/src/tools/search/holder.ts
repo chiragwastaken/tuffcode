@@ -21,7 +21,7 @@ export function searchSecretKey(provider: string): string {
 
 export interface SearchHolderDeps {
   secrets: Secrets;
-  settings: () => { searchProvider: SearchProviderId };
+  settings: () => { searchProvider: SearchProviderId; searchFallback?: boolean };
   /** Defaults to `process.env`; a test passes its own map. */
   env?: () => Record<string, string | undefined>;
   /** Test seam for the provider call behind the Test button. */
@@ -55,12 +55,16 @@ export function createSearchHolder(deps: SearchHolderDeps): SearchHolder {
   let source: 'stored' | 'env' | null = null;
   let service: SearchService | null = null;
 
-  async function readKey(providerId: SearchProviderId): Promise<{
+  async function readKey(
+    providerId: SearchProviderId,
+    allowEnv = true,
+  ): Promise<{
     value: string | null;
     source: 'stored' | 'env' | null;
   }> {
     const stored = await deps.secrets.get(searchSecretKey(providerId)).catch(() => null);
     if (stored !== null) return { value: stored, source: 'stored' };
+    if (!allowEnv) return { value: null, source: null };
     const env = deps.env?.() ?? process.env;
     const fallback = env[SEARCH_ENV_KEY]?.trim() ?? '';
     return fallback.length === 0
@@ -69,15 +73,25 @@ export function createSearchHolder(deps: SearchHolderDeps): SearchHolder {
   }
 
   async function refresh(): Promise<void> {
-    selected = deps.settings().searchProvider;
+    const settings = deps.settings();
+    selected = settings.searchProvider;
     provider = registry.get(selected) ?? null;
     const read = await readKey(selected);
     key = read.value;
     source = key === null ? null : read.source;
-    service =
-      provider === null || key === null
-        ? null
-        : createSearchService({ provider: selected, key }, { registry });
+
+    // The primary first, then every other provider that has a key of its own. The env key
+    // belongs to the selected provider only, so a fallback never borrows it.
+    const candidates: { id: string; key: string }[] = [];
+    if (key !== null) candidates.push({ id: selected, key });
+    if (settings.searchFallback !== false) {
+      for (const id of registry.ids()) {
+        if (id === selected) continue;
+        const other = await readKey(id as SearchProviderId, false);
+        if (other.value !== null) candidates.push({ id, key: other.value });
+      }
+    }
+    service = candidates.length === 0 ? null : createSearchService(candidates, { registry });
   }
 
   return {

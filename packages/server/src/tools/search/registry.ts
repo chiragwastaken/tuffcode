@@ -32,9 +32,10 @@ export class SearchProviderRegistry {
   }
 }
 
-export interface SearchConfig {
-  provider?: string | null;
-  key?: string | null;
+/** One provider and the key to use with it. The chain is tried in array order. */
+export interface SearchCandidate {
+  id: string;
+  key: string;
 }
 
 export interface SearchServiceOptions {
@@ -44,7 +45,12 @@ export interface SearchServiceOptions {
 }
 
 export interface SearchService {
+  /** The primary provider, the first candidate that could be built. */
   readonly provider: string;
+  /** Every provider this service may call, in order. */
+  readonly chain: readonly string[];
+  /** The provider that answered the last search, or null before the first call. */
+  lastProvider(): string | null;
   search(query: string, options?: Partial<SearchOptions>): Promise<SearchResult[]>;
 }
 
@@ -76,33 +82,60 @@ export function createDefaultSearchRegistry(fetchFn?: SearchFetch): SearchProvid
 }
 
 /**
- * Builds the search service for one configured provider. A missing provider, a missing
- * key, or an unknown provider returns null, so the tool is simply not offered instead of
- * failing on every call.
+ * Builds the search service for an ordered list of providers. The first candidate is the
+ * primary; the rest are fallbacks tried when it fails or answers with nothing. A missing
+ * key or an unknown provider drops that candidate, and an empty list returns null, so the
+ * tool is absent instead of failing on every call.
  */
 export function createSearchService(
-  config: SearchConfig,
+  candidates: readonly SearchCandidate[],
   options: SearchServiceOptions = {},
 ): SearchService | null {
-  const id = config.provider?.trim() ?? '';
-  const key = config.key?.trim() ?? '';
-  if (id.length === 0 || key.length === 0) return null;
-
   const registry = options.registry ?? createDefaultSearchRegistry(options.fetch);
-  const provider = registry.get(id);
-  if (provider === undefined) return null;
+  const usable: { provider: SearchProvider; key: string }[] = [];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const id = candidate.id.trim();
+    const key = candidate.key.trim();
+    if (id.length === 0 || key.length === 0 || seen.has(id)) continue;
+    const provider = registry.get(id);
+    if (provider === undefined) continue;
+    seen.add(id);
+    usable.push({ provider, key });
+  }
+  const primary = usable[0];
+  if (primary === undefined) return null;
 
   const cache = options.cache ?? createSearchCache();
+  let answeredBy: string | null = null;
+
   return {
-    provider: provider.id,
+    provider: primary.provider.id,
+    chain: usable.map((entry) => entry.provider.id),
+    lastProvider: () => answeredBy,
     async search(query: string, rawOptions: Partial<SearchOptions> = {}): Promise<SearchResult[]> {
       const normalized = normalizeSearchOptions(rawOptions);
-      const keyOf = cacheKey(provider.id, query, normalized);
-      const cached = cache.get(keyOf);
-      if (cached !== undefined) return cached;
-      const results = await provider.search(query, normalized, key);
-      cache.set(keyOf, results);
-      return results;
+      let firstError: unknown;
+      for (const entry of usable) {
+        const keyOf = cacheKey(entry.provider.id, query, normalized);
+        const cached = cache.get(keyOf);
+        if (cached !== undefined) {
+          answeredBy = entry.provider.id;
+          return cached;
+        }
+        try {
+          const results = await entry.provider.search(query, normalized, entry.key);
+          // An empty page is a failure to answer, so the next provider gets the query.
+          if (results.length === 0) continue;
+          cache.set(keyOf, results);
+          answeredBy = entry.provider.id;
+          return results;
+        } catch (error) {
+          firstError ??= error;
+        }
+      }
+      if (firstError !== undefined) throw firstError;
+      return [];
     },
   };
 }
