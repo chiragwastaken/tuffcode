@@ -342,6 +342,14 @@ jobs:
         with:
           path: dist
 
+      # One pinned release per minor version: `v<base>-nightly`. Its assets are replaced
+      # on every merge, so the channel always carries the newest build without piling up
+      # a release per commit.
+      #
+      # electron-updater's GitHub provider picks the first feed entry whose tag carries
+      # the `nightly` prerelease and reads the version from `nightly.yml` inside that
+      # release, not from the tag. A fixed tag therefore still reports a newer version
+      # after the assets are replaced, as long as the manifest inside carries the stamp.
       - name: Resolve the nightly tag
         run: |
           version=$(awk '/^version:/{print $2}' dist/nightly-linux/nightly-linux.yml)
@@ -349,22 +357,21 @@ jobs:
             *-nightly.*) ;;
             *) echo "::error::version $version is not a nightly version"; exit 1 ;;
           esac
-          echo "TAG=v$version" >> "$GITHUB_ENV"
-          echo "nightly version $version, tag v$version"
+          base=${version%%-nightly*}
+          echo "TAG=v$base-nightly" >> "$GITHUB_ENV"
+          echo "NIGHTLY_VERSION=$version" >> "$GITHUB_ENV"
+          echo "nightly build $version, pinned release v$base-nightly"
 
-      # electron-updater's GitHub provider only lists releases whose tag is valid
-      # semver with a prerelease identifier, so each build gets its own tag. A
-      # rolling `nightly` tag would be invisible to the updater.
-      - name: Create the nightly prerelease
+      - name: Create the pinned nightly release once
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "release $TAG already exists; reusing it for the asset upload"
+            echo "release $TAG exists; replacing its assets"
           else
             gh release create "$TAG" --repo "$REPO" --prerelease --target "$GITHUB_SHA" \
-              --title "Nightly $TAG" --notes "Automated nightly build $TAG from $GITHUB_SHA."
+              --title "Nightly $TAG" --notes "Automated nightly builds for the $TAG channel."
           fi
 
       # The nightly tag is created by this workflow, so assert it exists on the
@@ -385,6 +392,16 @@ jobs:
           gh release upload "$TAG" --repo "$REPO" --clobber \
             dist/nightly-linux/* dist/nightly-windows/*
 
+      # The pinned release outlives the build, so its notes say which build it currently
+      # carries. Without this a reader cannot tell which commit the assets came from.
+      - name: Record the build on the pinned release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          notes="Automated nightly build $NIGHTLY_VERSION from $GITHUB_SHA. Assets are replaced on every merge to main, so this release always carries the newest one."
+          gh release edit "$TAG" --repo "$REPO" --notes "$notes"
+
       # Verify what the release serves, not the local copies: download the assets
       # back and check both per-platform checksum files against them.
       - name: Verify the prerelease and its checksums
@@ -397,10 +414,16 @@ jobs:
           echo "nightly release $TAG draft=$draft prerelease=$pre"
           [ "$draft" = "false" ] || { echo "::error::nightly release is a draft"; exit 1; }
           [ "$pre" = "true" ] || { echo "::error::nightly release is not a prerelease"; exit 1; }
-          if ! grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9a-f]{7}' <<<"$TAG"; then
-            echo "::error::tag $TAG is not a semver prerelease the updater can see"
+          if ! grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+-nightly' <<<"$TAG"; then
+            echo "::error::tag $TAG is not the pinned semver prerelease the updater can see"
             exit 1
           fi
+          # The manifest inside the release is the version the updater reports, so assert
+          # it is the build this run made rather than a stale copy from a failed upload.
+          served=$(gh release download "$TAG" --repo "$REPO" --pattern nightly-linux.yml --clobber --output - | awk '/^version:/{print $2}')
+          [ "$served" = "$NIGHTLY_VERSION" ] \
+            || { echo "::error::served nightly-linux.yml says $served, this build is $NIGHTLY_VERSION"; exit 1; }
+          echo "served manifest version $served matches this build"
           assets=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
           printf '%s\n' "$assets"
           for name in nightly.yml nightly-linux.yml SHA256SUMS-linux SHA256SUMS-windows; do
@@ -414,16 +437,16 @@ jobs:
           sha256sum -c SHA256SUMS-linux
           sha256sum -c SHA256SUMS-windows
 
-      # One nightly at a time: the previous per-version release and its tag are
-      # deleted only after the new one is verified, so the releases list stays
-      # flat and a failed publish never leaves zero nightlies.
+      # One nightly channel: a release from an older base version is deleted only after
+      # the pinned one has verified, so a failed publish never leaves zero nightlies and
+      # a version bump does not leave two channels the updater could pick between.
       - name: Delete superseded nightly releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.' | grep -vx "$TAG" \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-nightly(\..*)?$' | grep -vx "$TAG" \
             | while read -r old; do
                 echo "deleting superseded nightly $old"
                 gh release delete "$old" --repo "$REPO" --yes --cleanup-tag

@@ -158,8 +158,10 @@ export interface UpdateChannelFeed {
 /**
  * The channel-to-feed mapping. It takes only the channel: electron-updater's GitHub
  * provider selects the release tag from the published releases, so no tag name can
- * change the feed. Nightly releases are per-version semver prereleases such as
- * `v0.3.3-nightly.20261129`, never a rolling tag named `nightly`.
+ * change the feed. The nightly channel is one pinned semver prerelease per base version,
+ * `v0.3.3-nightly`, whose assets are replaced on every merge; the provider reads the
+ * version from `nightly.yml` inside that release rather than from the tag, so a fixed
+ * tag still reports each new build.
  */
 export function updateChannelFeed(channel: UpdateChannel): UpdateChannelFeed {
   return {
