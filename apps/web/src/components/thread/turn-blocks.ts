@@ -2,6 +2,7 @@ import {
   toolSummary,
   type ApprovalItem,
   type NoticeItem,
+  type SubagentItem,
   type TimelineItem,
   type ToolItem,
   type UserItem,
@@ -62,6 +63,21 @@ export interface NoticeBlock {
   item: NoticeItem;
 }
 
+/** One settled child, rendered where the parent spawned it. */
+export interface SubagentBlock {
+  kind: 'subagent';
+  key: string;
+  turnId: string | null;
+  item: SubagentItem;
+}
+
+/** Every live child behind one disclosure row. */
+export interface SubagentGroupBlock {
+  kind: 'subagent-group';
+  key: string;
+  children: SubagentItem[];
+}
+
 /**
  * The pre-answer work of one finished turn: every reasoning, prose and tool block
  * that came before the answer, folded under one disclosure row. Only those kinds
@@ -86,6 +102,8 @@ export type TimelineBlock =
   | FinalBlock
   | ApprovalBlock
   | NoticeBlock
+  | SubagentBlock
+  | SubagentGroupBlock
   | StepsBlock;
 
 /** Milliseconds between two ISO timestamps, or null when either is unusable. */
@@ -416,6 +434,14 @@ export function groupTurnBlocks(items: readonly TimelineItem[]): TimelineBlock[]
       }
       case 'notice': {
         blocks.push({ kind: 'notice', key: item.key, item });
+        break;
+      }
+      case 'subagent': {
+        blocks.push({ kind: 'subagent', key: item.key, turnId: item.turnId, item });
+        break;
+      }
+      case 'subagent-group': {
+        blocks.push({ kind: 'subagent-group', key: item.key, children: item.children });
         break;
       }
     }
