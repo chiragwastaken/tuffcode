@@ -76,6 +76,12 @@ export const AdapterEventSchema = z.discriminatedUnion('type', [
     turnId: IdSchema,
     inputTokens: z.number().int().nonnegative().optional(),
     outputTokens: z.number().int().nonnegative().optional(),
+    /** Input tokens the provider served from its prompt cache. */
+    cachedInputTokens: z.number().int().nonnegative().optional(),
+    /** Input tokens this turn wrote into the prompt cache. */
+    cacheWriteInputTokens: z.number().int().nonnegative().optional(),
+    /** Output tokens the model spent on reasoning, when the provider separates them. */
+    reasoningOutputTokens: z.number().int().nonnegative().optional(),
     costUsd: z.number().nonnegative().optional(),
   }),
   z.object({
@@ -93,6 +99,17 @@ export const AdapterEventSchema = z.discriminatedUnion('type', [
     type: z.literal('notice'),
     message: z.string(),
     tone: z.enum(['info', 'warning']),
+    /**
+     * Set only on the renderer's synthetic row for a range dropped by the event cap;
+     * an adapter notice never carries it. Additive, so a reader that ignores it is
+     * unaffected.
+     */
+    trimmed: z
+      .object({
+        events: z.number().int().nonnegative(),
+        toolCalls: z.number().int().nonnegative(),
+      })
+      .optional(),
   }),
   z.object({
     type: z.literal('session.ended'),
@@ -113,6 +130,12 @@ const serverEvent = <T extends string, P extends z.ZodType>(type: T, payload: P)
     type: z.literal(type),
     threadId: IdSchema.optional(),
     seq: SeqSchema.optional(),
+    /**
+     * Set only on an event proxied from a paired server, so a local frame and a
+     * forwarded one stay distinguishable. Optional: every existing frame parses
+     * unchanged, and a reader that ignores the tag sees the peer event as before.
+     */
+    peerId: IdSchema.optional(),
     payload,
   });
 
@@ -125,6 +148,8 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
     seq: SeqSchema,
     // The persisted row's timestamp, so a live frame and the replayed row agree.
     createdAt: IsoDateTimeSchema,
+    /** Set only when the frame was proxied from a paired server. */
+    peerId: IdSchema.optional(),
     payload: AdapterEventSchema,
   }),
   serverEvent('approval.requested', ApprovalSchema),

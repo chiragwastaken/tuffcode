@@ -23,6 +23,9 @@ export default defineConfig({
       '@tuffcode/adapters/openai': fileURLToPath(
         new URL('./packages/adapters/src/openai/index.ts', import.meta.url),
       ),
+      '@tuffcode/adapters/retry': fileURLToPath(
+        new URL('./packages/adapters/src/retry.ts', import.meta.url),
+      ),
       '@tuffcode/adapters': fileURLToPath(
         new URL('./packages/adapters/src/index.ts', import.meta.url),
       ),
@@ -42,7 +45,7 @@ export default defineConfig({
     testTimeout: 20000,
     hookTimeout: 20000,
     environment: 'node',
-    include: ['packages/*/src/**/*.test.ts', 'apps/*/src/**/*.test.ts'],
+    include: ['packages/*/src/**/*.test.ts', 'apps/*/src/**/*.test.ts', 'scripts/**/*.test.mjs'],
     exclude: ['**/node_modules/**', '**/dist/**', '**/out/**'],
     passWithNoTests: true,
   },

@@ -16,12 +16,12 @@ const READ_ONLY_SHELL =
   'read-only shell commands: ls, dir, pwd, cd, echo, cat, type, head, tail, wc, where, grep, rg, find, and git status, log, show, diff, branch, rev-parse, ls-files, grep, blame, remote; no file redirects (stderr to the null device is allowed)';
 
 const TOOLS_LINES: Record<SubagentType, string> = {
-  explorer: `read and search, ${READ_ONLY_SHELL}, MCP lookups, web fetch, memory search; you may write .md files only.`,
-  planner: `read and search, ${READ_ONLY_SHELL}, MCP lookups, web fetch, memory search; you may write .md files only.`,
-  reviewer: `read and search, ${READ_ONLY_SHELL}, MCP lookups, web fetch, memory search; you may write .md files only.`,
-  notetaker: `read and search, ${READ_ONLY_SHELL}, MCP lookups, web fetch, memory search and notes; you may write .md files only.`,
+  explorer: `read and search, ${READ_ONLY_SHELL}, MCP lookups, web fetch, web search, memory search; you may write .md files only.`,
+  planner: `read and search, ${READ_ONLY_SHELL}, MCP lookups, web fetch, web search, memory search; you may write .md files only.`,
+  reviewer: `read and search, ${READ_ONLY_SHELL}, MCP lookups, web fetch, web search, memory search; you may write .md files only.`,
+  notetaker: `read and search, ${READ_ONLY_SHELL}, MCP lookups, web fetch, web search, memory search and notes; you may write .md files only.`,
   worker:
-    'read and search, shell commands, MCP lookups, memory search and notes, web fetch; you may write any file in your worktree.',
+    'read and search, shell commands, MCP lookups, memory search and notes, web fetch, web search; you may write any file in your worktree.',
 };
 
 describe('subagent prompts', () => {

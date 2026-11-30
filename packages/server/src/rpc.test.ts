@@ -30,7 +30,10 @@ const IMPLEMENTED = [
   'comments.list',
   'comments.resolve',
   'diagnostics.export',
+  'diff.applyHunks',
   'diff.get',
+  'diff.hunks',
+  'git.checks',
   'git.commit',
   'git.pr',
   'git.push',
@@ -49,6 +52,7 @@ const IMPLEMENTED = [
   'providers.remove',
   'providers.test',
   'providers.upsert',
+  'remote.interfaces',
   'settings.get',
   'settings.set',
   'skills.list',
@@ -65,6 +69,7 @@ const IMPLEMENTED = [
   'threads.search',
   'threads.send',
   'threads.update',
+  'usage.get',
 ];
 
 const DEFERRED = [
@@ -340,12 +345,98 @@ describe('rpc registry', () => {
     if (!missing.ok) expect(missing.error.code).toBe('not-found');
   });
 
+  it('returns per-turn usage and the thread total', async () => {
+    const { ctx, handlers } = fixture();
+    const now = '2026-11-24T10:00:00.000Z';
+    ctx.repos.projects.add({
+      id: 'prj_usage',
+      name: 'usage',
+      path: ctx.env.root,
+      defaultBranch: 'main',
+      createdAt: now,
+    });
+    ctx.repos.threads.create({
+      id: 'thr_usage',
+      projectId: 'prj_usage',
+      parentThreadId: null,
+      title: 'usage',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      executionMode: 'work',
+      permissionMode: 'ask',
+      status: 'idle',
+      worktreePath: null,
+      branch: null,
+      baseBranch: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    for (const [turnId, inputTokens, outputTokens] of [
+      ['turn_1', 10, 2],
+      ['turn_2', 20, 3],
+    ] as const) {
+      ctx.repos.turns.create({
+        id: turnId,
+        threadId: 'thr_usage',
+        status: 'running',
+        injectedIds: [],
+        createdAt: now,
+      });
+      ctx.repos.turnUsage.upsert({
+        turnId,
+        threadId: 'thr_usage',
+        providerId: 'prv_test',
+        modelId: 'model-x',
+        inputTokens,
+        cachedInputTokens: 1,
+        cacheWriteInputTokens: 0,
+        outputTokens,
+        reasoningOutputTokens: 1,
+        costUsd: null,
+        costSource: 'unknown',
+        createdAt: now,
+      });
+    }
+
+    const response = await dispatch(handlers, {
+      id: 'usage',
+      method: 'usage.get',
+      params: { threadId: 'thr_usage' },
+    });
+    expect(response.ok).toBe(true);
+    if (response.ok) {
+      const result = response.result as {
+        turns: { turnId: string }[];
+        total: { inputTokens: number; outputTokens: number; costUsd: number | null };
+      };
+      expect(result.turns.map((turn) => turn.turnId)).toEqual(['turn_1', 'turn_2']);
+      expect(result.total).toMatchObject({ inputTokens: 30, outputTokens: 5, costUsd: null });
+    }
+
+    const missing = await dispatch(handlers, {
+      id: 'usage-missing',
+      method: 'usage.get',
+      params: { threadId: 'thr_missing' },
+    });
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.error.code).toBe('not-found');
+  });
+
   it('returns a turn id from threads.send while the run is still in flight', async () => {
     const { promise: release, resolve } = Promise.withResolvers<void>();
     const adapter: AdapterSession = {
       id: 'sess_rpc',
       providerId: 'prv_test',
       capabilities: { tools: true, approvals: true, resume: false, models: false },
+      serverTools: {
+        subagent: true,
+        extra: true,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        webSearch: true,
+        mcp: true,
+      },
       send: () => ({
         [Symbol.asyncIterator]: () => ({
           next: async () => {

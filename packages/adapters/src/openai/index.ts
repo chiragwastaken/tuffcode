@@ -5,9 +5,12 @@ import {
   type ApprovalChoice,
   type ProviderConfig,
   type TurnContext,
+  type TurnToolOptions,
 } from '@tuffcode/contracts';
 import { newId } from '@tuffcode/shared';
 import { planAttachments } from '../attachments.js';
+import { RetryBudget } from '../retry.js';
+import { availableToolOptions } from '../tool-policy.js';
 import {
   OpenAIClient,
   readClientConfig,
@@ -37,6 +40,7 @@ class OpenAIChatAdapter implements AdapterSession {
   readonly id: string;
   readonly providerId: string;
   readonly capabilities = { tools: true, approvals: true, resume: false, models: false };
+  readonly serverTools: TurnToolOptions;
 
   private readonly messages: ChatMessage[] = [];
   private readonly state: ToolSessionState = createToolSessionState();
@@ -53,6 +57,7 @@ class OpenAIChatAdapter implements AdapterSession {
   ) {
     this.id = newId('sess');
     this.providerId = provider.id;
+    this.serverTools = availableToolOptions(deps);
   }
 
   async *send(text: string, ctx: TurnContext): AsyncIterable<AdapterEvent> {
@@ -66,7 +71,11 @@ class OpenAIChatAdapter implements AdapterSession {
     if (ctx.signal.aborted) controller.abort();
     else ctx.signal.addEventListener('abort', onAbort, { once: true });
 
-    const turnCtx: TurnContext = { ...ctx, signal: controller.signal };
+    const turnCtx: TurnContext = {
+      ...ctx,
+      signal: controller.signal,
+      retryBudget: ctx.retryBudget ?? new RetryBudget(),
+    };
     const turnId = ctx.turnId;
     this.model = ctx.model;
     this.messages.push({ role: 'user', content: await userContent(text, ctx) });

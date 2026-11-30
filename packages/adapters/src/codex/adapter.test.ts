@@ -26,15 +26,44 @@ const noopLogger: AdapterLogger = {
   error() {},
 };
 
-function makeDeps(resolved: string | null = 'C:/fake/codex.exe'): AdapterDeps {
+function makeDeps(
+  resolved: string | null = 'C:/fake/codex.exe',
+  env: Record<string, string | undefined> = {},
+): AdapterDeps {
   return {
     logger: noopLogger,
     resolveCommand: async () => resolved,
-    env: {},
+    env,
   };
 }
 
-function makeContext(turnId = 'turn-1'): TurnContext {
+function makeToolDeps(
+  options: {
+    logger?: AdapterLogger;
+    extraTool?: AdapterDeps['extraTool'];
+    spawnSubagent?: AdapterDeps['spawnSubagent'];
+  } = {},
+): AdapterDeps {
+  return {
+    logger: options.logger ?? noopLogger,
+    resolveCommand: async () => 'C:/fake/codex.exe',
+    env: {},
+    extraTool: options.extraTool ?? (async () => ({ output: 'todo: 1 pending', isError: false })),
+    ...(options.spawnSubagent === undefined ? {} : { spawnSubagent: options.spawnSubagent }),
+  };
+}
+
+const ALL_TOOL_OPTIONS = {
+  subagent: true,
+  extra: true,
+  todo: true,
+  skill: false,
+  webFetch: false,
+  webSearch: false,
+  mcp: false,
+} as const;
+
+function makeContext(turnId = 'turn-1', overrides: Partial<TurnContext> = {}): TurnContext {
   return {
     turnId,
     cwd: 'C:/work/demo',
@@ -45,6 +74,7 @@ function makeContext(turnId = 'turn-1'): TurnContext {
     attachments: [{ path: 'C:/work/demo/notes.md', kind: 'file' }],
     vision: false,
     signal: new AbortController().signal,
+    ...overrides,
   };
 }
 
@@ -128,9 +158,11 @@ async function waitFor<T>(probe: () => T | undefined, label = 'condition'): Prom
   throw new Error(`timed out waiting for ${label}`);
 }
 
-async function openSession(): Promise<{ fake: FakeChild; session: AdapterSession }> {
+async function openSession(
+  deps: AdapterDeps = makeDeps(),
+): Promise<{ fake: FakeChild; session: AdapterSession }> {
   const fake = createFakeChild();
-  const sessionPromise = createCodexAdapter(provider, makeDeps(), {
+  const sessionPromise = createCodexAdapter(provider, deps, {
     spawn: () => fake.child,
     skipLoginCheck: true,
   });
@@ -150,6 +182,47 @@ async function openSession(): Promise<{ fake: FakeChild; session: AdapterSession
 
   const session = await sessionPromise;
   return { fake, session };
+}
+
+/** Answer `initialize` on a fake app-server. */
+async function handshake(fake: FakeChild): Promise<void> {
+  const init = await waitFor(() => fake.writes.find((entry) => entry.method === 'initialize'));
+  fake.stdout.write(
+    frame({
+      id: init.id,
+      result: {
+        userAgent: 'codex/0.0.0',
+        codexHome: 'C:/codex',
+        platformFamily: 'windows',
+        platformOs: 'windows',
+      },
+    }),
+  );
+}
+
+/** Answer `account/read` with the auth facts the running CLI would report. */
+async function answerAccount(fake: FakeChild, result: Record<string, unknown>): Promise<void> {
+  const request = await waitFor(() => fake.writes.find((entry) => entry.method === 'account/read'));
+  fake.stdout.write(frame({ id: request.id, result }));
+}
+
+/** Answer `account/read` as a CLI that predates the method. */
+async function answerAccountUnsupported(fake: FakeChild): Promise<void> {
+  const request = await waitFor(() => fake.writes.find((entry) => entry.method === 'account/read'));
+  fake.stdout.write(frame({ id: request.id, error: { code: -32601, message: 'method not found' } }));
+}
+
+/** Answer `modelProvider/list` with one active provider and its auth mode. */
+async function answerProviders(fake: FakeChild, provider: Record<string, unknown>): Promise<void> {
+  const request = await waitFor(() =>
+    fake.writes.find((entry) => entry.method === 'modelProvider/list'),
+  );
+  fake.stdout.write(
+    frame({
+      id: request.id,
+      result: { defaultProviderId: provider['id'], data: [provider] },
+    }),
+  );
 }
 
 /**
@@ -198,7 +271,7 @@ describe('createCodexAdapter', () => {
       method: 'initialize',
       params: {
         clientInfo: { name: 'tuffcode', title: 'Tuffcode', version: '0.0.0' },
-        capabilities: null,
+        capabilities: { experimentalApi: true },
       },
     });
     expect(fake.writes[1]).toEqual({ method: 'initialized' });
@@ -219,23 +292,162 @@ describe('createCodexAdapter', () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it('throws AdapterUnavailableError when codex login status reports signed out', async () => {
-    const loginFake = createFakeChild();
+  it('runs a custom model provider that supplies its own key without a ChatGPT login', async () => {
     const appFake = createFakeChild();
-    const spawn = vi.fn<CodexSpawn>((_command, args) => (args[0] === 'login' ? loginFake.child : appFake.child));
+    const loginFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>((_command, args) =>
+      args[0] === 'login' ? loginFake.child : appFake.child,
+    );
+    const sessionPromise = createCodexAdapter(
+      provider,
+      makeDeps('C:/fake/codex.exe', { NVIDIA_PROXY_KEY: 'dummy' }),
+      { spawn },
+    );
 
+    await handshake(appFake);
+    await answerAccount(appFake, { account: null, userId: null, requiresOpenaiAuth: false });
+    await answerProviders(appFake, {
+      id: 'nvidia',
+      name: 'Local proxy',
+      baseUrl: 'http://127.0.0.1:8899/v1',
+      settings: {
+        type: 'customGateway',
+        auth: { mode: 'environmentVariable', envKey: 'NVIDIA_PROXY_KEY' },
+      },
+    });
+
+    const session = await sessionPromise;
+    expect(session.providerId).toBe('prov_codex');
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(spawn.mock.calls[0]?.[1]).toEqual(['app-server']);
+    await session.dispose();
+  });
+
+  it('refuses a default OpenAI provider with no login and names the remedy', async () => {
+    const appFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>(() => appFake.child);
     const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
-    await waitFor(() => (spawn.mock.calls.length > 0 ? spawn.mock.calls[0] : undefined));
-    expect(spawn.mock.calls[0]?.[1]).toEqual(['login', 'status']);
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccount(appFake, { account: null, userId: null, requiresOpenaiAuth: true });
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(AdapterUnavailableError);
+    expect((error as AdapterUnavailableError).hint).toContain('codex login');
+    expect(appFake.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a custom provider whose key variable is missing and names it', async () => {
+    const appFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>(() => appFake.child);
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccount(appFake, { account: null, userId: null, requiresOpenaiAuth: false });
+    await answerProviders(appFake, {
+      id: 'nvidia',
+      settings: {
+        type: 'customGateway',
+        auth: { mode: 'environmentVariable', envKey: 'MISSING_PROXY_KEY' },
+      },
+    });
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(AdapterUnavailableError);
+    const hint = (error as AdapterUnavailableError).hint;
+    expect(hint).toContain('MISSING_PROXY_KEY');
+    expect(hint).toContain('nvidia');
+    expect(appFake.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a custom provider whose env_key is empty', async () => {
+    const appFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>(() => appFake.child);
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccount(appFake, { account: null, userId: null, requiresOpenaiAuth: false });
+    await answerProviders(appFake, {
+      id: 'nvidia',
+      settings: {
+        type: 'customGateway',
+        auth: { mode: 'environmentVariable', envKey: '' },
+      },
+    });
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(AdapterUnavailableError);
+    const hint = (error as AdapterUnavailableError).hint;
+    expect(hint).toContain('names no variable');
+    expect(hint).toContain('nvidia');
+    expect(appFake.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to codex login status when the CLI cannot answer account/read', async () => {
+    const appFake = createFakeChild();
+    const loginFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>((_command, args) =>
+      args[0] === 'login' ? loginFake.child : appFake.child,
+    );
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccountUnsupported(appFake);
+    await waitFor(() => spawn.mock.calls.find((call) => call[1][0] === 'login'));
 
     loginFake.stderr.write('Not logged in\n');
     await flush();
     loginFake.exit(1);
 
-    const error = await sessionPromise.catch((reason) => reason);
+    const error = await settled;
     expect(error).toBeInstanceOf(AdapterUnavailableError);
     expect((error as AdapterUnavailableError).hint).toContain('codex login');
-    expect(appFake.writes).toHaveLength(0);
+  });
+
+  it('refuses when the login fallback cannot classify the CLI', async () => {
+    const appFake = createFakeChild();
+    const loginFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>((_command, args) =>
+      args[0] === 'login' ? loginFake.child : appFake.child,
+    );
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+    const settled = sessionPromise.catch((reason) => reason);
+
+    await handshake(appFake);
+    await answerAccountUnsupported(appFake);
+    await waitFor(() => spawn.mock.calls.find((call) => call[1][0] === 'login'));
+
+    loginFake.stderr.write('login status unavailable\n');
+    await flush();
+    loginFake.exit(2);
+
+    const error = await settled;
+    expect(error).toBeInstanceOf(AdapterUnavailableError);
+    expect((error as AdapterUnavailableError).hint).toContain('codex login status');
+    expect(appFake.kill).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a logged in CLI running when the account probe is unavailable', async () => {
+    const appFake = createFakeChild();
+    const loginFake = createFakeChild();
+    const spawn = vi.fn<CodexSpawn>((_command, args) =>
+      args[0] === 'login' ? loginFake.child : appFake.child,
+    );
+    const sessionPromise = createCodexAdapter(provider, makeDeps(), { spawn });
+
+    await handshake(appFake);
+    await answerAccountUnsupported(appFake);
+    await waitFor(() => spawn.mock.calls.find((call) => call[1][0] === 'login'));
+
+    loginFake.exit(0);
+
+    const session = await sessionPromise;
+    expect(session.providerId).toBe('prov_codex');
+    await session.dispose();
   });
 
   it('surfaces a handshake failure as provider-unavailable and kills the child', async () => {
@@ -504,5 +716,223 @@ describe('dispose', () => {
 
     const next = session.send('x', makeContext())[Symbol.asyncIterator]().next();
     await expect(next).rejects.toThrow('codex adapter disposed');
+  });
+});
+
+describe('dynamic tools', () => {
+  async function startTurn(
+    fake: FakeChild,
+    session: AdapterSession,
+    ctx: TurnContext,
+  ): Promise<{ turn: TurnDriver; threadFrame: Record<string, unknown> }> {
+    const turn = new TurnDriver(session.send('hi', ctx)[Symbol.asyncIterator]());
+    await turn.next();
+    await turn.next();
+    const threadFrame = await waitFor(() => fake.writes.find((entry) => entry.method === 'thread/start'));
+    return { turn, threadFrame };
+  }
+
+  async function answerThreadAndTurn(
+    fake: FakeChild,
+    threadFrame: Record<string, unknown>,
+  ): Promise<void> {
+    fake.stdout.write(frame({ id: threadFrame.id, result: { thread: { id: 'th_1' } } }));
+    const turnFrame = await waitFor(() => turnStartFrames(fake, 1));
+    fake.stdout.write(frame({ id: turnFrame.id, result: { turn: { id: 'codex-turn-1' } } }));
+  }
+
+  async function finishTurn(fake: FakeChild, turn: TurnDriver): Promise<void> {
+    fake.stdout.write(
+      frame({
+        method: 'turn/completed',
+        params: { threadId: 'th_1', turn: { id: 'codex-turn-1', status: 'completed', error: null } },
+      }),
+    );
+    await turn.drain();
+  }
+
+  it('offers todo and subagent as dynamic tools when the turn allows them', async () => {
+    const { fake, session } = await openSession(
+      makeToolDeps({ spawnSubagent: vi.fn(async () => ({ childId: 'sub_1', status: 'running' })) }),
+    );
+    const ctx = makeContext('turn-1', { toolOptions: ALL_TOOL_OPTIONS });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+
+    const specs = (threadFrame.params as Record<string, unknown>)['dynamicTools'] as Array<
+      Record<string, unknown>
+    >;
+    expect(specs.map((spec) => spec['name'])).toEqual(['todo', 'subagent']);
+    expect(specs[0]).toMatchObject({ type: 'function', name: 'todo', inputSchema: { type: 'object' } });
+    expect(specs[1]).toMatchObject({ type: 'function', name: 'subagent' });
+
+    await answerThreadAndTurn(fake, threadFrame);
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('omits dynamic tools when the turn offers neither', async () => {
+    const { fake, session } = await openSession();
+    const { turn, threadFrame } = await startTurn(fake, session, makeContext());
+
+    expect(threadFrame.params).not.toHaveProperty('dynamicTools');
+
+    await answerThreadAndTurn(fake, threadFrame);
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('falls back to prompt-only when the app-server rejects dynamic tools', async () => {
+    const warnings: string[] = [];
+    const logger: AdapterLogger = {
+      ...noopLogger,
+      warn: (message) => {
+        warnings.push(message);
+      },
+    };
+    const { fake, session } = await openSession(
+      makeToolDeps({
+        logger,
+        spawnSubagent: vi.fn(async () => ({ childId: 'sub_1', status: 'running' })),
+      }),
+    );
+    const ctx = makeContext('turn-1', { toolOptions: ALL_TOOL_OPTIONS });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    expect((threadFrame.params as Record<string, unknown>)['dynamicTools']).toBeDefined();
+
+    fake.stdout.write(
+      frame({ id: threadFrame.id, error: { code: -32602, message: 'unknown field `dynamicTools`' } }),
+    );
+    const retry = await waitFor(() => fake.writes.filter((entry) => entry.method === 'thread/start')[1]);
+    expect(retry.params).not.toHaveProperty('dynamicTools');
+    expect(warnings.filter((message) => message.includes('dynamic tools'))).toHaveLength(1);
+
+    fake.stdout.write(frame({ id: retry.id, result: { thread: { id: 'th_1' } } }));
+    const turnFrame = await waitFor(() => turnStartFrames(fake, 1));
+    fake.stdout.write(frame({ id: turnFrame.id, result: { turn: { id: 'codex-turn-1' } } }));
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('answers item/tool/call with content items and maps the row', async () => {
+    const extraTool = vi.fn(async () => ({ output: 'todo: 1 pending', isError: false }));
+    const { fake, session } = await openSession(makeToolDeps({ extraTool }));
+    const ctx = makeContext('turn-1', { toolOptions: ALL_TOOL_OPTIONS });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    await answerThreadAndTurn(fake, threadFrame);
+
+    fake.stdout.write(
+      frame({
+        id: 900,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          callId: 'call_9',
+          tool: 'todo',
+          arguments: { op: 'view' },
+        },
+      }),
+    );
+    const response = await waitFor(() => fake.writes.find((entry) => entry.id === 900));
+    expect(response.result).toEqual({
+      contentItems: [{ type: 'inputText', text: 'todo: 1 pending' }],
+      success: true,
+    });
+    expect(extraTool).toHaveBeenCalledWith('todo', { op: 'view' }, { cwd: 'C:/work/demo' });
+
+    fake.stdout.write(
+      frame({
+        method: 'item/completed',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          item: {
+            type: 'dynamicToolCall',
+            id: 'call_9',
+            tool: 'todo',
+            arguments: { op: 'view' },
+            contentItems: [{ type: 'inputText', text: 'todo: 1 pending' }],
+            success: true,
+            status: 'completed',
+          },
+        },
+      }),
+    );
+    expect(await turn.next()).toMatchObject({
+      type: 'tool.finished',
+      toolCallId: 'call_9',
+      output: expect.stringContaining('todo: 1 pending'),
+      isError: false,
+    });
+
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('refuses a subagent spawn in a read-only turn', async () => {
+    const spawnSubagent = vi.fn(async () => ({ childId: 'sub_1', status: 'running' }));
+    const { fake, session } = await openSession(makeToolDeps({ spawnSubagent }));
+    const ctx = makeContext('turn-1', {
+      permissionMode: 'read-only',
+      toolOptions: ALL_TOOL_OPTIONS,
+    });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    await answerThreadAndTurn(fake, threadFrame);
+
+    fake.stdout.write(
+      frame({
+        id: 901,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          callId: 'call_10',
+          tool: 'subagent',
+          arguments: { action: 'spawn', type: 'explorer', task: 'map the repo' },
+        },
+      }),
+    );
+    const response = await waitFor(() => fake.writes.find((entry) => entry.id === 901));
+    expect(response.result).toEqual({
+      errorMessage: 'tool "subagent" is refused in read-only mode',
+      success: false,
+    });
+    expect(spawnSubagent).not.toHaveBeenCalled();
+
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('asks before a subagent spawn and runs it on approval', async () => {
+    const spawnSubagent = vi.fn(async () => ({ childId: 'sub_7', status: 'running' }));
+    const { fake, session } = await openSession(makeToolDeps({ spawnSubagent }));
+    const ctx = makeContext('turn-1', { toolOptions: ALL_TOOL_OPTIONS });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    await answerThreadAndTurn(fake, threadFrame);
+
+    fake.stdout.write(
+      frame({
+        id: 902,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          callId: 'call_11',
+          tool: 'subagent',
+          arguments: { action: 'spawn', type: 'explorer', task: 'map the repo' },
+        },
+      }),
+    );
+    const approval = await turn.next();
+    expect(approval).toMatchObject({ type: 'approval.requested', name: 'subagent' });
+    if (approval.type !== 'approval.requested') throw new Error('expected an approval');
+
+    session.approve(approval.approvalId, 'allow');
+    const response = await waitFor(() => fake.writes.find((entry) => entry.id === 902));
+    expect(spawnSubagent).toHaveBeenCalledTimes(1);
+    expect(response.result).toMatchObject({ success: true });
+
+    await finishTurn(fake, turn);
+    await session.dispose();
   });
 });

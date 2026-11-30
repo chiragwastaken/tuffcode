@@ -8,15 +8,11 @@ import type {
   TurnContext,
   TurnToolOptions,
 } from '@tuffcode/contracts';
-import {
-  SUBAGENT_TOOL_PROFILES,
-  SUBAGENT_TYPES,
-  buildSubagentMessage,
-} from '@tuffcode/prompt';
+import { SUBAGENT_TOOL_PROFILES, SUBAGENT_TYPES, buildSubagentMessage } from '@tuffcode/prompt';
 import { allowedToolSchemas, profileOffers } from './tool-policy.js';
 import { toOpenAITools } from './openai/client.js';
 import { toAnthropicTools } from './anthropic/client.js';
-import { tuffcodeToolSpecs } from './claude/tuffcode-tools.js';
+import { tuffcodeToolSpecs } from './tuffcode-tool-specs.js';
 
 /**
  * One role, three promises: the schemas the model is shown, the tools the policy will
@@ -31,6 +27,7 @@ const ALL_SERVER_TOOLS: TurnToolOptions = {
   todo: true,
   skill: true,
   webFetch: true,
+  webSearch: true,
   mcp: true,
 };
 
@@ -42,6 +39,7 @@ const SERVER_TOOLS: Record<string, true> = {
   config: true,
   mcp: true,
   web_fetch: true,
+  web_search: true,
   subagent: true,
 };
 
@@ -71,6 +69,8 @@ function promptPhrase(name: string): string | null {
       return 'MCP lookups';
     case 'web_fetch':
       return 'web fetch';
+    case 'web_search':
+      return 'web search';
     case 'subagent':
       return 'subagent ask';
     default:
@@ -84,7 +84,7 @@ const deps: AdapterDeps = {
   logger,
   env: {},
   resolveCommand: async () => null,
-  extraTool: async () => '',
+  extraTool: async () => ({ output: '', isError: false }),
   spawnSubagent: async () => ({ childId: 'c1', status: 'queued' }),
   subagentControl: async () => '',
 };

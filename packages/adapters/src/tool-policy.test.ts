@@ -21,10 +21,7 @@ describe('allowedToolSchemas', () => {
   });
 
   it('filters the core tools by the allowlist', () => {
-    expect(allowedToolSchemas(['read', 'grep']).map((tool) => tool.name)).toEqual([
-      'read',
-      'grep',
-    ]);
+    expect(allowedToolSchemas(['read', 'grep']).map((tool) => tool.name)).toEqual(['read', 'grep']);
   });
 
   it('adds the subagent tool outside the allowlist', () => {
@@ -44,6 +41,22 @@ describe('allowedToolSchemas', () => {
     ]);
   });
 
+  it('offers web_search only when the turn enabled it', () => {
+    expect(
+      allowedToolSchemas(['read'], { extra: true, webSearch: false }).map((tool) => tool.name),
+    ).not.toContain('web_search');
+    expect(
+      allowedToolSchemas(['read'], { extra: true, webSearch: true }).map((tool) => tool.name),
+    ).toContain('web_search');
+  });
+
+  it('constrains the mcp action so the model cannot invent one', () => {
+    const mcp = allowedToolSchemas(undefined, { extra: true, mcp: true }).find(
+      (tool) => tool.name === 'mcp',
+    );
+    expect(mcp?.parameters.properties['action']?.enum).toEqual(['list', 'call']);
+  });
+
   it('keeps the subagent and extra tools outside a narrowed allowlist', () => {
     expect(
       allowedToolSchemas(['read'], { subagent: true, extra: true }).map((tool) => tool.name),
@@ -59,6 +72,7 @@ describe('tool profile', () => {
     todo: true,
     skill: true,
     webFetch: true,
+    webSearch: true,
     mcp: true,
   };
 
@@ -76,6 +90,7 @@ describe('tool profile', () => {
       'memory',
       'todo',
       'web_fetch',
+      'web_search',
     ]);
     expect(tools.map((tool) => tool.name)).not.toContain('config');
     expect(tools.map((tool) => tool.name)).not.toContain('skill');
@@ -112,6 +127,34 @@ describe('tool profile', () => {
     );
     expect(refused.allowed === false ? refused.reason : '').toContain('src/a.ts');
     expect(profileAllows('write', { path: '../x.md' }, explorer, 'C:/wt').allowed).toBe(false);
+  });
+
+  it('checks every path-like key, so no spelling can bypass the globs', () => {
+    const worker = SUBAGENT_TOOL_PROFILES.worker;
+    const first = profileAllows(
+      'edit',
+      { path: 'src/a.ts', file_path: '/etc/passwd' },
+      worker,
+      'C:/wt',
+    );
+    expect(first.allowed).toBe(false);
+    expect(first.allowed === false ? first.reason : '').toContain('/etc/passwd');
+
+    const second = profileAllows(
+      'edit',
+      { path: '/etc/passwd', file_path: 'src/a.ts' },
+      worker,
+      'C:/wt',
+    );
+    expect(second.allowed).toBe(false);
+    expect(second.allowed === false ? second.reason : '').toContain('/etc/passwd');
+
+    expect(profileAllows('edit', { file_path: 'src/a.ts' }, worker, 'C:/wt')).toEqual({
+      allowed: true,
+    });
+    expect(
+      profileAllows('edit', { filePaths: ['src/a.ts', '/etc/passwd'] }, worker, 'C:/wt').allowed,
+    ).toBe(false);
   });
 
   it('judges bash by the profile rule, not the permission mode', () => {
@@ -190,8 +233,11 @@ describe('isParallelSafeTool', () => {
     // mcp list looks like a read but spawns the configured binaries.
     expect(isParallelSafeTool('mcp', { action: 'list' })).toBe(false);
     expect(isParallelSafeTool('subagent', { action: 'status' })).toBe(false);
-    expect(isParallelSafeTool('config', { action: 'settings.set', key: 'a', value: 1 })).toBe(false);
+    expect(isParallelSafeTool('config', { action: 'settings.set', key: 'a', value: 1 })).toBe(
+      false,
+    );
     expect(isParallelSafeTool('web_fetch', { url: 'https://example.com' })).toBe(false);
+    expect(isParallelSafeTool('web_search', { query: 'tuffcode' })).toBe(false);
     expect(isParallelSafeTool('skill', { name: 'debug' })).toBe(false);
   });
 

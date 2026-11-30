@@ -5,6 +5,7 @@ import { RpcError } from '../errors.js';
 import { createSecretBridge, type Secrets } from '../secrets/bridge.js';
 import { createTestContext, type TestContext } from '../test-support.js';
 import type { CommandResult, RunCommand } from './command.js';
+import type { RetrySeams } from './fetch-retry.js';
 import { createProviderHandlers } from './rpc.js';
 import {
   createProvidersService,
@@ -59,6 +60,7 @@ describe('providers service', () => {
       fetchFn?: typeof fetch;
       runCommand?: RunCommand;
       discovery?: ProviderDiscoveryOverrides;
+      retry?: RetrySeams;
     } = {},
   ): ProvidersService {
     return createProvidersService({
@@ -68,6 +70,7 @@ describe('providers service', () => {
       resolveCommand: async (name) => overrides.commands?.[name] ?? null,
       fetchFn: overrides.fetchFn ?? fakeFetch(async () => new Response('{}', { status: 404 })),
       ...(overrides.runCommand === undefined ? {} : { runCommand: overrides.runCommand }),
+      ...(overrides.retry === undefined ? {} : { retry: overrides.retry }),
       discovery: overrides.discovery ?? {
         queryFn: () => ({ supportedModels: async () => [] }),
         listCodexModels: async () => null,
@@ -365,6 +368,56 @@ describe('providers service', () => {
     expect(failed.ok).toBe(false);
     expect(failed.detail).toContain('ECONNREFUSED');
     expect(failed.detail).not.toContain('sk-live-secret');
+  });
+
+  it('retries a transient 502 and reports the provider as working', async () => {
+    let calls = 0;
+    const flaky = build({
+      retry: { sleep: async () => undefined, random: () => 0 },
+      fetchFn: fakeFetch(async () => {
+        calls += 1;
+        return calls === 1
+          ? new Response('bad gateway', { status: 502 })
+          : new Response(JSON.stringify({ data: [{ id: 'recovered' }] }), { status: 200 });
+      }),
+    });
+    // Inserted directly so the background refresh after an upsert cannot spend an attempt.
+    ctx.repos.providers.upsert({
+      id: 'prv_flaky',
+      kind: 'openai-compatible',
+      label: 'Flaky',
+      config: { baseUrl: 'https://api.example.com/v1' },
+    });
+
+    await expect(flaky.test('prv_flaky')).resolves.toEqual({
+      ok: true,
+      detail: '1 models available',
+      models: ['recovered'],
+    });
+    expect(calls).toBe(2);
+  });
+
+  it('fails once on a permanent 401 instead of retrying a bad key', async () => {
+    let calls = 0;
+    const denied = build({
+      retry: { sleep: async () => undefined, random: () => 0 },
+      fetchFn: fakeFetch(async () => {
+        calls += 1;
+        return new Response('nope', { status: 401 });
+      }),
+    });
+    ctx.repos.providers.upsert({
+      id: 'prv_denied',
+      kind: 'openai-compatible',
+      label: 'Denied',
+      config: { baseUrl: 'https://api.example.com/v1' },
+    });
+
+    await expect(denied.test('prv_denied')).resolves.toEqual({
+      ok: false,
+      detail: 'endpoint returned HTTP 401',
+    });
+    expect(calls).toBe(1);
   });
 
   it('clears the secret best effort and broadcasts the removal', async () => {

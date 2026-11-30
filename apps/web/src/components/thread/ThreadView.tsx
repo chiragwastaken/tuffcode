@@ -12,6 +12,7 @@ import { requestInspectorTab } from '../inspector/panel-requests';
 import { useActionPorts } from '../menu/action-context';
 import { SubagentPane } from '../subagents/SubagentPane';
 import { SubagentStrip } from '../subagents/SubagentStrip';
+import { subagentsOfThread } from '../subagents/subagent-model';
 import { useDockInset } from '../subagents/use-dock-inset';
 import { useSubagentList } from '../subagents/use-subagents';
 import { Composer } from './Composer';
@@ -76,6 +77,15 @@ export function ThreadView({
   const hasSubagents = useAppStore((state) =>
     Object.values(state.subagents).some((child) => child.threadId === threadId),
   );
+  // The timeline rows render only these child fields, so the signature changes on a
+  // spawn, status, task or summary change, never on a token of a child's event log.
+  const subagentKey = useAppStore((state) =>
+    subagentsOfThread(state.subagents, threadId)
+      .map((child) =>
+        [child.childId, child.type, child.status, child.task, child.summary ?? ''].join('\u0001'),
+      )
+      .join('\u0002'),
+  );
   const subagentPaneOpen = useAppStore((state) => {
     const pane = state.subagentPane;
     if (!pane.open || pane.activeChildId === null) return false;
@@ -104,8 +114,12 @@ export function ThreadView({
         userMessages,
         approvals,
         supersededTurns,
+        // Read at memo time, keyed by the fields above, so a child token frame does
+        // not re-run the grouping for the whole thread.
+        subagents: subagentsOfThread(useAppStore.getState().subagents, threadId),
+        threadId,
       }),
-    [approvals, events, supersededTurns, userMessages, visibleMessages],
+    [approvals, events, subagentKey, supersededTurns, threadId, userMessages, visibleMessages],
   );
   // The folded timeline is the finder's match source: the virtualizer only mounts
   // the visible rows, so a DOM search could never see a match deep in history.

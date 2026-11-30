@@ -3,8 +3,15 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AdapterDeps, AdapterEvent, AdapterLogger, TurnContext } from '@tuffcode/contracts';
+import type {
+  AdapterDeps,
+  AdapterEvent,
+  AdapterLogger,
+  TurnContext,
+  TurnRetryBudget,
+} from '@tuffcode/contracts';
 import { SUBAGENT_TOOL_PROFILES } from '@tuffcode/prompt';
+import { RetryBudget } from '../retry.js';
 import type { ChatMessage, ChatRequestBody, ChatStreamer } from './client.js';
 import { createOpenAIChatAdapter } from './index.js';
 import { compactHistory, runTurn } from './loop.js';
@@ -63,12 +70,18 @@ afterEach(async () => {
 
 class FakeClient implements ChatStreamer {
   readonly requests: ChatRequestBody[] = [];
+  readonly budgets: (TurnRetryBudget | undefined)[] = [];
   private index = 0;
 
   constructor(private readonly streams: ReadableStream<Uint8Array>[]) {}
 
-  async stream(request: ChatRequestBody): Promise<ReadableStream<Uint8Array>> {
+  async stream(
+    request: ChatRequestBody,
+    _signal?: AbortSignal,
+    budget?: TurnRetryBudget,
+  ): Promise<ReadableStream<Uint8Array>> {
     this.requests.push(request);
+    this.budgets.push(budget);
     const next = this.streams[this.index];
     this.index += 1;
     if (next === undefined) throw new Error('unexpected request');
@@ -180,6 +193,28 @@ describe('runTurn', () => {
     expect(messages.some((message) => message.role === 'tool')).toBe(true);
   });
 
+  it('passes the turn budget to every request the turn makes', async () => {
+    const budget = new RetryBudget();
+    const client = new FakeClient([
+      streamOf(fixture('tool-call-stream')),
+      streamOf([{ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }]),
+    ]);
+    await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    expect(client.budgets).toHaveLength(2);
+    expect(client.budgets[0]).toBe(budget);
+    expect(client.budgets[1]).toBe(budget);
+  });
+
   it('stops a turn that never finishes with a visible reason', async () => {
     const streams = Array.from({ length: 61 }, (_unused, index) =>
       streamOf(toolCallPayload(index)),
@@ -236,7 +271,7 @@ describe('runTurn', () => {
         maxInFlight = Math.max(maxInFlight, inFlight);
         const output = await gates[index]?.promise;
         inFlight -= 1;
-        return output ?? '';
+        return { output: output ?? '', isError: false };
       },
     };
     const client = new FakeClient([
@@ -334,7 +369,7 @@ describe('runTurn', () => {
         maxInFlight = Math.max(maxInFlight, inFlight);
         await Promise.resolve();
         inFlight -= 1;
-        return 'ran ' + String(args.query ?? args.action);
+        return { output: 'ran ' + String(args.query ?? args.action), isError: false };
       },
     };
     const client = new FakeClient([
@@ -368,7 +403,12 @@ describe('runTurn', () => {
     expect(maxInFlight).toBe(1);
     expect(order).toEqual(['first', 'approval', 'settings.set']);
     const types = events
-      .filter((event) => event.type === 'tool.started' || event.type === 'tool.finished' || event.type === 'approval.requested')
+      .filter(
+        (event) =>
+          event.type === 'tool.started' ||
+          event.type === 'tool.finished' ||
+          event.type === 'approval.requested',
+      )
       .map((event) => event.type);
     expect(types).toEqual([
       'tool.started',
@@ -384,7 +424,7 @@ describe('runTurn', () => {
       ...deps,
       extraTool: async (_name, args) => {
         if (args.query === 'boom') throw new Error('memory offline');
-        return 'ok';
+        return { output: 'ok', isError: false };
       },
     };
     const client = new FakeClient([
@@ -454,7 +494,7 @@ describe('runTurn', () => {
       ...deps,
       extraTool: async (name, args, ctx) => {
         calls.push({ name, args, cwd: ctx.cwd });
-        return 'created';
+        return { output: 'created', isError: false };
       },
     };
     const client = new FakeClient([
@@ -511,6 +551,128 @@ describe('runTurn', () => {
         cwd: root,
       },
     ]);
+  });
+
+  it('runs a config listing in read-only without asking for approval', async () => {
+    const calls: { name: string; args: Record<string, unknown>; cwd: string }[] = [];
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async (name, args, ctx) => {
+        calls.push({ name, args, cwd: ctx.cwd });
+        return {
+          output: 'Providers:' + LF + '  prv_a: Local [openai-compatible] models: m1 (default)',
+          isError: false,
+        };
+      },
+    };
+    const client = new FakeClient([
+      streamOf([
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_list',
+                    function: { name: 'config', arguments: '{"action":"list"}' },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        },
+      ]),
+      streamOf([{ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }]),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ permissionMode: 'read-only' }),
+        client,
+        messages: [{ role: 'user', content: 'what providers exist?' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: new AbortController().signal,
+        requestApproval: async () => {
+          throw new Error('a listing must not ask for approval');
+        },
+      }),
+    );
+
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+    expect(calls).toEqual([{ name: 'config', args: { action: 'list' }, cwd: root }]);
+    expect(events.find((event) => event.type === 'tool.finished')).toMatchObject({
+      output: 'Providers:' + LF + '  prv_a: Local [openai-compatible] models: m1 (default)',
+      isError: false,
+    });
+  });
+
+  it('names the search provider and the exact query on the approval card', async () => {
+    const calls: { name: string; args: Record<string, unknown>; cwd: string }[] = [];
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async (name, args, ctx) => {
+        calls.push({ name, args, cwd: ctx.cwd });
+        return { output: 'No results.', isError: false };
+      },
+    };
+    const client = new FakeClient([
+      streamOf([
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_search',
+                    function: {
+                      name: 'web_search',
+                      arguments: '{"query":"brave quota 429"}',
+                    },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        },
+      ]),
+      streamOf([{ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }]),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'ask',
+          toolOptions: {
+            subagent: false,
+            extra: true,
+            todo: false,
+            skill: false,
+            webFetch: false,
+            webSearch: true,
+            webSearchProvider: 'brave',
+            mcp: false,
+          },
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(events.find((event) => event.type === 'approval.requested')).toMatchObject({
+      type: 'approval.requested',
+      toolCallId: 'call_search',
+      name: 'web_search',
+      input: { provider: 'brave', query: 'brave quota 429' },
+    });
+    // The provider is display metadata: the runner still receives the model's arguments.
+    expect(calls).toEqual([{ name: 'web_search', args: { query: 'brave quota 429' }, cwd: root }]);
   });
 
   it('runs a long productive turn without a call cap', async () => {
@@ -654,13 +816,53 @@ describe('runTurn', () => {
     });
   });
 
+  it('settles a retrying tool call promptly when the turn is aborted', async () => {
+    const controller = new AbortController();
+    let attempts = 0;
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async () => {
+        attempts += 1;
+        // Stop lands after the first attempt, so the backoff must not hold the turn.
+        controller.abort();
+        return { output: 'MCP server exited with code 1', isError: true, retryable: true };
+      },
+    };
+    const client = new FakeClient([
+      streamOf(
+        multiToolCallPayload([
+          { id: 'call_mcp', name: 'mcp', args: { action: 'call', server: 's', tool: 't' } },
+        ]),
+      ),
+    ]);
+    const startedAt = Date.now();
+    const events = await collect(
+      runTurn({
+        ctx: context({ signal: controller.signal }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: controller.signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(attempts).toBe(1);
+    // Stop wins over the failed attempt, and no second spawn follows.
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ output: '[interrupted]', isError: true });
+    expect(events.at(-1)).toMatchObject({ type: 'turn.finished', reason: 'interrupted' });
+  });
+
   it('offers the extra tools and runs a memory search through the runner', async () => {
     const calls: { name: string; args: Record<string, unknown>; cwd: string }[] = [];
     const withRunner: AdapterDeps = {
       ...deps,
       extraTool: async (name, args, ctx) => {
         calls.push({ name, args, cwd: ctx.cwd });
-        return 'two entries: build uses pnpm';
+        return { output: 'two entries: build uses pnpm', isError: false };
       },
     };
     const client = new FakeClient([
@@ -757,7 +959,10 @@ describe('tool profile', () => {
   ];
 
   it('refuses a tool the profile does not offer and forwards the profile', async () => {
-    const withRunner: AdapterDeps = { ...deps, extraTool: async () => 'ran' };
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async () => ({ output: 'ran', isError: false }),
+    };
     const client = new FakeClient([
       streamOf(
         multiToolCallPayload([
@@ -775,6 +980,7 @@ describe('tool profile', () => {
             todo: true,
             skill: true,
             webFetch: true,
+            webSearch: true,
             mcp: true,
           },
           toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
@@ -823,7 +1029,7 @@ describe('tool profile', () => {
     await expect(readFile(join(root, 'src/a.ts'), 'utf8')).rejects.toThrow();
   });
 
-  it('runs a write inside the profile without asking', async () => {
+  it('denies a profile-allowed write in ask mode without asking', async () => {
     let approvals = 0;
     const client = new FakeClient([streamOf(writePayload('docs/a.md')), streamOf(stop())]);
     const events = await collect(
@@ -841,9 +1047,176 @@ describe('tool profile', () => {
       }),
     );
     const finished = events.find((event) => event.type === 'tool.finished');
-    expect(finished).toMatchObject({ isError: false });
+    expect(finished).toMatchObject({ isError: true });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain(
+      'cannot request approval',
+    );
     expect(approvals).toBe(0);
-    expect(await readFile(join(root, 'docs/a.md'), 'utf8')).toBe('body');
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+    await expect(readFile(join(root, 'docs/a.md'), 'utf8')).rejects.toThrow();
+  });
+
+  it('denies a worker bash in accept-edits naming execute', async () => {
+    let approvals = 0;
+    const client = new FakeClient([
+      streamOf(
+        multiToolCallPayload([
+          { id: 'call_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(stop()),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => {
+          approvals += 1;
+          return 'allow';
+        },
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: true });
+    const output = finished?.type === 'tool.finished' ? finished.output : '';
+    expect(output).toContain('execute');
+    expect(output).toContain('accept-edits');
+    expect(output).toContain('#535');
+    expect(approvals).toBe(0);
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
+  it('runs a worker edit in accept-edits', async () => {
+    const client = new FakeClient([streamOf(writePayload('src/a.ts')), streamOf(stop())]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: false });
+    expect(await readFile(join(root, 'src/a.ts'), 'utf8')).toBe('body');
+  });
+
+  it('runs a worker bash in full-auto', async () => {
+    const client = new FakeClient([
+      streamOf(
+        multiToolCallPayload([
+          { id: 'call_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(stop()),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'full-auto',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: false });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain('ok');
+  });
+
+  it('denies a worker bash in ask mode immediately without asking', async () => {
+    let approvals = 0;
+    const client = new FakeClient([
+      streamOf(
+        multiToolCallPayload([
+          { id: 'call_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(stop()),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ permissionMode: 'ask', toolProfile: SUBAGENT_TOOL_PROFILES.worker }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => {
+          approvals += 1;
+          return 'allow';
+        },
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: true });
+    const output = finished?.type === 'tool.finished' ? finished.output : '';
+    expect(output).toContain('bash');
+    expect(output).toContain('cannot request approval');
+    expect(output).toContain('#535');
+    expect(approvals).toBe(0);
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
+  it('refuses a profile-allowed web_fetch in read-only mode without calling the runner', async () => {
+    let calls = 0;
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async () => {
+        calls += 1;
+        return { output: 'fetched', isError: false };
+      },
+    };
+    const client = new FakeClient([
+      streamOf(
+        multiToolCallPayload([
+          {
+            id: 'call_web',
+            name: 'web_fetch',
+            args: { url: 'https://example.com', max_chars: 1000 },
+          },
+        ]),
+      ),
+      streamOf(stop()),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'read-only',
+          toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: true });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain(
+      'not allowed in read-only mode',
+    );
+    expect(calls).toBe(0);
   });
 });
 
@@ -1001,9 +1374,12 @@ describe('createOpenAIChatAdapter', () => {
     const bodies: unknown[] = [];
     const fetchFn = async (_input: string, init: RequestInit): Promise<Response> => {
       bodies.push(JSON.parse(String(init.body)));
-      return new Response(streamOf([{ choices: [{ delta: { content: 'seen' }, finish_reason: 'stop' }] }]), {
-        status: 200,
-      });
+      return new Response(
+        streamOf([{ choices: [{ delta: { content: 'seen' }, finish_reason: 'stop' }] }]),
+        {
+          status: 200,
+        },
+      );
     };
     const adapter = await createOpenAIChatAdapter(
       {
@@ -1022,9 +1398,7 @@ describe('createOpenAIChatAdapter', () => {
         'what is in this image?',
         context({
           vision: true,
-          attachments: [
-            { kind: 'image', name: 'shot.png', mimeType: 'image/png', data: TINY_PNG },
-          ],
+          attachments: [{ kind: 'image', name: 'shot.png', mimeType: 'image/png', data: TINY_PNG }],
         }),
       ),
     );
@@ -1044,9 +1418,12 @@ describe('createOpenAIChatAdapter', () => {
     const bodies: unknown[] = [];
     const fetchFn = async (_input: string, init: RequestInit): Promise<Response> => {
       bodies.push(JSON.parse(String(init.body)));
-      return new Response(streamOf([{ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }]), {
-        status: 200,
-      });
+      return new Response(
+        streamOf([{ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }]),
+        {
+          status: 200,
+        },
+      );
     };
     const adapter = await createOpenAIChatAdapter(
       {
