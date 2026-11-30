@@ -7,20 +7,15 @@ import { themeBase } from '@tuffcode/contracts';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Toaster, toast } from 'sonner';
-import {
-  createBrowserBridge,
-  isBootstrapUnauthorized,
-  probeSession,
-  readBridge,
-  resolveBootstrap,
-  type ResolvedBootstrap,
-} from './bootstrap';
+import { createBrowserBridge, probeSession, readBridge } from './bootstrap';
+import { resolveBootOutcome } from './boot';
 import { clearRemoteWarningOnOpen, RemoteWarningBanner } from './components/RemoteWarningBanner';
 import { applyAppearance, applyTheme } from './components/settings/appearance';
+import { PairingScreen } from './components/pairing/PairingScreen';
 import { createRpcClient, type RpcClient } from './rpc/client';
 import { applyGlobalEvent } from './global-events';
 import { RpcProvider } from './rpc/rpc-context';
-import { claimPairing, pairingCodeFromLocation } from './pairing';
+import { pairFromCode, pairingCodeFromLocation } from './pairing';
 import { registerPwa } from './pwa';
 import { router } from './router';
 import { useAppStore } from './store/app-store';
@@ -90,8 +85,7 @@ async function boot(): Promise<void> {
   const code = pairingCodeFromLocation(window.location);
   if (code !== undefined) {
     try {
-      await claimPairing(code);
-      window.history.replaceState({}, '', '/');
+      await pairFromCode(code);
     } catch (error) {
       renderFatal(
         'Pairing failed',
@@ -99,26 +93,26 @@ async function boot(): Promise<void> {
       );
       return;
     }
-  }
-
-  let resolved: ResolvedBootstrap;
-  try {
-    resolved = await resolveBootstrap();
-  } catch (error) {
-    // A 401 is the terminal case: this device's cookie is gone server-side. Anything
-    // else (no bridge, unreachable server) keeps the generic bridge message.
-    if (isBootstrapUnauthorized(error)) {
-      renderSignedOut();
-      return;
-    }
-    renderFatal(
-      'Could not start the Tuffcode server bridge',
-      error instanceof Error
-        ? error.message
-        : 'Open the pairing link from Tuffcode desktop, or run the desktop app.',
-    );
+    await continueBoot(true);
     return;
   }
+
+  await continueBoot();
+}
+
+async function continueBoot(alreadyClaimed = false): Promise<void> {
+  const outcome = await resolveBootOutcome({ alreadyClaimed });
+  if (outcome.kind === 'pair') {
+    // A served page with no session gets a code field instead of a fatal error, so a
+    // phone whose camera failed can still pair by typing the code the desktop shows.
+    root.render(<PairingScreen onPaired={() => void continueBoot(true)} />);
+    return;
+  }
+  if (outcome.kind === 'fatal') {
+    renderFatal(outcome.title, outcome.detail);
+    return;
+  }
+  const resolved = outcome.resolved;
 
   // A served page has no preload, so the renderer gets a bridge whose native only
   // methods stay absent before any component can call one.

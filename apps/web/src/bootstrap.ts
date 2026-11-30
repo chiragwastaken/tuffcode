@@ -40,6 +40,25 @@ export interface BootstrapSources {
   location?: BootstrapLocation;
 }
 
+/**
+ * `/bootstrap` answered, but not with success. A served page without a session cookie
+ * gets 401, which is how the web app learns it is a remote peer that still has to pair.
+ */
+export class BootstrapHttpError extends Error {
+  readonly status: number;
+  /** The server's `error` code when the body had one, so boot can name the cause. */
+  readonly code: string | undefined;
+
+  constructor(status: number, code?: string) {
+    super(
+      `${BOOTSTRAP_PATH} answered with HTTP ${status}${code === undefined ? '' : ` (${code})`}.`,
+    );
+    this.name = 'BootstrapHttpError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 /** The desktop server listens on loopback with an OS assigned port. */
 export function electronWsUrl(port: number): string {
   return `ws://127.0.0.1:${port}${WS_PATH}`;
@@ -66,6 +85,12 @@ function readText(source: Record<string, unknown>, key: string, allowEmpty = fal
     throw new Error(`${BOOTSTRAP_PATH} reported an empty ${key}.`);
   }
   return value;
+}
+
+function errorCodeOf(body: unknown): string | undefined {
+  if (typeof body !== 'object' || body === null) return undefined;
+  const code = (body as Record<string, unknown>).error;
+  return typeof code === 'string' && code.length > 0 ? code : undefined;
 }
 
 /** Validates the served origin's answer before anything trusts it. */
@@ -107,7 +132,8 @@ async function fetchBootstrap(fetchImpl: typeof fetch): Promise<BootstrapRespons
   });
   if (response.status === 401) throw new BootstrapUnauthorizedError();
   if (!response.ok) {
-    throw new Error(`${BOOTSTRAP_PATH} answered with HTTP ${response.status}.`);
+    const body = await response.json().catch(() => undefined);
+    throw new BootstrapHttpError(response.status, errorCodeOf(body));
   }
   return parseBootstrapResponse(await response.json());
 }

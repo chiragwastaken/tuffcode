@@ -569,7 +569,10 @@ export function createHttpServer(options: HttpServerOptions): Server {
 
   function handleBootstrap(request: IncomingMessage, response: ServerResponse): void {
     if (!options.allowSessionAuth) {
-      writeError(request, response, 401, 'unauthorized');
+      // This listener serves the desktop app and never accepts a session cookie. A
+      // distinct answer keeps a browser here from looking like an unpaired remote peer,
+      // which would otherwise offer a pairing form and consume a one-time code.
+      writeError(request, response, 403, 'session-auth-unsupported');
       return;
     }
     const session = options.verifySession(
