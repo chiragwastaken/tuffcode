@@ -6,6 +6,7 @@ import type {
   ServerEvent,
   ThreadStatus,
   TurnContext,
+  TurnToolOptions,
 } from '@tuffcode/contracts';
 import { BASE_SYSTEM_PROMPT } from '@tuffcode/prompt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -40,6 +41,8 @@ interface FakeAdapterOptions {
   interrupt?: 'boundary' | 'failure' | 'silent';
   /** Park dispose until the test releases it, to model a slow teardown. */
   holdDispose?: boolean;
+  /** Server tools this session can execute; defaults to every tool. */
+  serverTools?: TurnToolOptions;
 }
 
 /**
@@ -52,6 +55,7 @@ class FakeAdapter implements AdapterSession {
   readonly id = 'sess_fake';
   readonly providerId = 'prv_test';
   readonly capabilities = { tools: true, approvals: true, resume: false, models: false };
+  readonly serverTools: TurnToolOptions;
   readonly sends: SendCall[] = [];
   readonly approvals: { approvalId: string; decision: ApprovalChoice }[] = [];
   interrupts = 0;
@@ -66,6 +70,15 @@ class FakeAdapter implements AdapterSession {
 
   constructor(options: FakeAdapterOptions = {}) {
     this.interruptMode = options.interrupt ?? 'boundary';
+    this.serverTools = options.serverTools ?? {
+      subagent: true,
+      extra: true,
+      todo: true,
+      skill: true,
+      webFetch: true,
+      webSearch: true,
+      mcp: true,
+    };
     this.disposeGate = options.holdDispose === true ? Promise.withResolvers<void>() : null;
     this.disposeStarted = options.holdDispose === true ? Promise.withResolvers<void>() : null;
   }
@@ -345,6 +358,21 @@ describe('thread runner', () => {
     );
     await ended;
 
+    // The event carried only inputTokens: every other count and the cost are pinned to
+    // their defaults, so the behavior holds before and after #89 adds the fields.
+    const usage = f.ctx.repos.turnUsage.listByThread('thr_a');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]).toMatchObject({
+      turnId,
+      inputTokens: 5,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      costUsd: null,
+      costSource: 'unknown',
+    });
+
     const rows = f.ctx.repos.events.since('thr_a', 0, 100);
     expect(rows.map((row) => row.type)).toEqual([
       'turn.started',
@@ -373,6 +401,56 @@ describe('thread runner', () => {
     const messages = f.ctx.repos.messages.list('thr_a');
     expect(messages.map((message) => message.role)).toEqual(['user', 'assistant']);
     expect(messages[1]?.content).toBe('hello world');
+  });
+
+  it('replaces cumulative usage frames with one row of the last values', async () => {
+    const f = setup();
+    const ended = waitForTurnEnd(f.bus);
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+
+    const first = {
+      type: 'usage',
+      turnId,
+      inputTokens: 100,
+      cachedInputTokens: 40,
+      cacheWriteInputTokens: 5,
+      outputTokens: 20,
+      reasoningOutputTokens: 8,
+      costUsd: 0.01,
+    } as unknown as AdapterEvent;
+    const second = {
+      type: 'usage',
+      turnId,
+      inputTokens: 150,
+      cachedInputTokens: 60,
+      cacheWriteInputTokens: 7,
+      outputTokens: 30,
+      reasoningOutputTokens: 12,
+      costUsd: 0.02,
+    } as unknown as AdapterEvent;
+
+    f.adapter.push({ type: 'turn.started', turnId }, first, second, {
+      type: 'turn.finished',
+      turnId,
+      reason: 'complete',
+    });
+    await ended;
+
+    const rows = f.ctx.repos.turnUsage.listByThread('thr_a');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      turnId,
+      threadId: 'thr_a',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      inputTokens: 150,
+      cachedInputTokens: 60,
+      cacheWriteInputTokens: 7,
+      outputTokens: 30,
+      reasoningOutputTokens: 12,
+      costUsd: 0.02,
+      costSource: 'reported',
+    });
   });
 
   it('stamps a review comment delivered only when the turn completes', async () => {
@@ -422,7 +500,12 @@ describe('thread runner', () => {
 
     const sent = f.ctx.repos.messages.list('thr_a');
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ id: `msg_${turnId}_user`, role: 'user', content: 'hello' });
+    expect(sent[0]).toMatchObject({
+      id: `msg_${turnId}_user`,
+      role: 'user',
+      content: 'hello',
+      turnId,
+    });
 
     f.adapter.push(
       { type: 'text.delta', turnId, text: 'a' },
@@ -433,6 +516,7 @@ describe('thread runner', () => {
 
     const stored = f.ctx.repos.messages.list('thr_a');
     expect(stored.map((message) => message.role)).toEqual(['user', 'assistant']);
+    expect(stored.map((message) => message.turnId)).toEqual([turnId, turnId]);
     expect(stored[1]).toMatchObject({ id: `msg_${turnId}_assistant`, content: 'ab' });
   });
 
@@ -713,6 +797,10 @@ describe('thread runner', () => {
     expect(queued.turnId).not.toBe(first.turnId);
     // One row per message: the queued text is persisted at send time, not at delivery.
     expect(f.ctx.repos.messages.list('thr_a')).toHaveLength(2);
+    expect(f.ctx.repos.messages.list('thr_a').map((message) => message.turnId)).toEqual([
+      first.turnId,
+      queued.turnId,
+    ]);
     expect(f.adapter.sends.map((call) => call.text)).toEqual(['first']);
 
     const ended = waitForTurnEnd(f.bus);
@@ -732,6 +820,11 @@ describe('thread runner', () => {
 
     expect(f.turnStatus(queued.turnId)).toBe('complete');
     expect(f.ctx.repos.messages.list('thr_a')).toHaveLength(3);
+    expect(f.ctx.repos.messages.list('thr_a').map((message) => message.turnId)).toEqual([
+      first.turnId,
+      queued.turnId,
+      queued.turnId,
+    ]);
   });
 
   it('starts one turn when two sends arrive together', async () => {
@@ -1519,6 +1612,36 @@ describe('thread runner', () => {
 
     expect(f.ctx.repos.brain.get(rule.id)?.useCount).toBe(1);
     expect(f.ctx.repos.brain.get(memory.id)?.useCount).toBe(1);
+    f.adapter.end();
+  });
+
+  it('withholds the config-tool skill when the session cannot run the tool', async () => {
+    const adapter = new FakeAdapter({
+      serverTools: {
+        subagent: false,
+        extra: false,
+        todo: false,
+        skill: false,
+        webFetch: false,
+        webSearch: false,
+        mcp: false,
+      },
+    });
+    const f = setup({ adapter });
+    await f.runner.send('thr_a', 'add this MCP server with this token');
+
+    const system = f.adapter.sends[0]?.ctx.systemPrompt ?? '';
+    expect(system).not.toContain('### Skill: edit-tuffcode');
+    expect(system).not.toContain('`config` tool');
+    expect(f.adapter.sends[0]?.ctx.toolOptions).toEqual({
+      subagent: false,
+      extra: false,
+      todo: false,
+      skill: false,
+      webFetch: false,
+      webSearch: false,
+      mcp: false,
+    });
     f.adapter.end();
   });
 

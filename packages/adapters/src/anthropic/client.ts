@@ -3,9 +3,22 @@ import {
   type AdapterLogger,
   type ProviderConfig,
   type ToolProfile,
+  type TurnRetryBudget,
 } from '@tuffcode/contracts';
 import type { HarnessToolSchema, ToolListOptions } from '../tool-policy.js';
 import { allowedToolSchemas } from '../tool-policy.js';
+import {
+  RetryBudget,
+  attemptCount,
+  classifyError,
+  errorCode,
+  isRetryableStatus,
+  retryAfterMs,
+  runWithRetry,
+  statusClass,
+  type AttemptResult,
+  type RetryFailure,
+} from '../retry.js';
 
 export interface AnthropicTextBlock {
   type: 'text';
@@ -28,7 +41,8 @@ export interface AnthropicToolUseBlock {
 export interface AnthropicToolResultBlock {
   type: 'tool_result';
   tool_use_id: string;
-  content: string;
+  /** Text, or text plus image blocks that belong to this result's own user message. */
+  content: string | (AnthropicTextBlock | AnthropicImageBlock)[];
   is_error?: boolean;
 }
 
@@ -159,10 +173,16 @@ export interface AnthropicClientOptions {
   fetchFn?: FetchFn;
   sleep?: (ms: number) => Promise<void>;
   logger: AdapterLogger;
+  /** Injectable jitter source for tests; defaults to Math.random. */
+  random?: () => number;
 }
 
 export interface MessagesStreamer {
-  stream(request: AnthropicRequestBody, signal: AbortSignal): Promise<ReadableStream<Uint8Array>>;
+  stream(
+    request: AnthropicRequestBody,
+    signal: AbortSignal,
+    budget?: TurnRetryBudget,
+  ): Promise<ReadableStream<Uint8Array>>;
 }
 
 export const ANTHROPIC_VERSION = '2023-06-01';
@@ -170,20 +190,24 @@ export const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com';
 export const DEFAULT_MAX_TOKENS = 8192;
 
 const MAX_ERROR_BYTES = 4096;
-const MAX_RETRY_DELAY = 10000;
-const DEFAULT_RETRY_DELAY = 500;
-/** One request plus two retries, with the same backoff the OpenAI client uses. */
-const MAX_ATTEMPTS = 3;
 
 export class AnthropicRequestError extends Error {
   readonly status: number;
   readonly retryable: boolean;
+  /** The transport class, when a thrown fetch failure produced this error. */
+  readonly errorClass: string | null;
 
-  constructor(message: string, status: number, retryable: boolean) {
+  constructor(
+    message: string,
+    status: number,
+    retryable: boolean,
+    errorClass: string | null = null,
+  ) {
     super(message);
     this.name = 'AnthropicRequestError';
     this.status = status;
     this.retryable = retryable;
+    this.errorClass = errorClass;
   }
 }
 
@@ -319,34 +343,34 @@ async function readExcerpt(response: Response): Promise<string> {
   }
 }
 
-async function mapResponseError(response: Response): Promise<AnthropicRequestError> {
+function failureFor(response: Response, excerpt: string): RetryFailure {
   const status = response.status;
-  const excerpt = await readExcerpt(response);
-  if (status === 401 || status === 403) {
-    return new AnthropicRequestError('unauthorized (check the provider key)', status, false);
-  }
-  if (status === 429 || status === 529 || status >= 500) {
-    return new AnthropicRequestError('request failed with status ' + status, status, true);
-  }
   const detail = excerpt.length > 0 ? ': ' + excerpt.slice(0, 300) : '';
-  return new AnthropicRequestError('request failed with status ' + status + detail, status, false);
-}
-
-function retryDelay(response: Response, attempt: number): number {
-  const header = response.headers.get('retry-after');
-  if (header) {
-    const seconds = Number(header);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(seconds * 1000, MAX_RETRY_DELAY);
-    }
-  }
-  return Math.min(DEFAULT_RETRY_DELAY * 2 ** (attempt - 1), MAX_RETRY_DELAY);
+  const retryable = isRetryableStatus(status);
+  const message =
+    status === 401 || status === 403
+      ? 'unauthorized (check the provider key)'
+      : 'request failed with status ' + status + (retryable ? '' : detail);
+  const asked = retryAfterMs(response.headers.get('retry-after'));
+  return {
+    retryable,
+    className: statusClass(status),
+    ...(asked !== null ? { retryAfterMs: asked } : {}),
+    logFields: { status },
+    terminal: (attempts) =>
+      new AnthropicRequestError(
+        attempts > 1 ? message + ' after ' + attemptCount(attempts) : message,
+        status,
+        retryable,
+      ),
+  };
 }
 
 export class AnthropicClient implements MessagesStreamer {
   private readonly fetchFn: FetchFn;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly logger: AdapterLogger;
+  private readonly random: (() => number) | undefined;
 
   constructor(
     private readonly config: AnthropicClientConfig,
@@ -355,35 +379,75 @@ export class AnthropicClient implements MessagesStreamer {
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.sleep = options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.logger = options.logger;
+    this.random = options.random;
   }
 
   async stream(
     request: AnthropicRequestBody,
     signal: AbortSignal,
+    budget: TurnRetryBudget = new RetryBudget(),
   ): Promise<ReadableStream<Uint8Array>> {
-    let attempt = 0;
-    while (true) {
-      const response = await this.fetchFn(this.config.baseUrl + '/v1/messages', {
-        method: 'POST',
-        headers: this.headers(),
-        body: JSON.stringify(buildBody(this.config, request)),
-        signal,
-      });
-      if (response.ok) {
-        if (!response.body) {
-          throw new AnthropicRequestError('response has no body', response.status, true);
+    return runWithRetry(
+      {
+        budget,
+        sleep: this.sleep,
+        logger: this.logger,
+        label: 'anthropic',
+        random: this.random,
+      },
+      async (): Promise<AttemptResult<ReadableStream<Uint8Array>>> => {
+        let response: Response;
+        try {
+          response = await this.fetchFn(this.config.baseUrl + '/v1/messages', {
+            method: 'POST',
+            headers: this.headers(),
+            body: JSON.stringify(buildBody(this.config, request)),
+            signal,
+          });
+        } catch (error) {
+          if (signal.aborted) throw error;
+          const classified = classifyError(error);
+          if (classified === null) throw error;
+          const code = errorCode(error);
+          const label =
+            classified.className + (code === null ? ' failure' : ' failure (' + code + ')');
+          return {
+            ok: false,
+            failure: {
+              retryable: true,
+              className: classified.className,
+              terminal: (attempts) =>
+                new AnthropicRequestError(
+                  label + ' after ' + attemptCount(attempts),
+                  0,
+                  true,
+                  classified.className,
+                ),
+            },
+          };
         }
-        return response.body;
-      }
-      const error = await mapResponseError(response);
-      this.logger.warn('anthropic request failed', {
-        status: response.status,
-        retryable: error.retryable,
-      });
-      if (!error.retryable || attempt >= MAX_ATTEMPTS - 1) throw error;
-      attempt += 1;
-      await this.sleep(retryDelay(response, attempt));
-    }
+        if (response.ok) {
+          if (!response.body) {
+            return {
+              ok: false,
+              failure: {
+                retryable: true,
+                className: 'protocol',
+                terminal: (attempts) =>
+                  new AnthropicRequestError(
+                    'response has no body after ' + attemptCount(attempts),
+                    response.status,
+                    true,
+                  ),
+              },
+            };
+          }
+          return { ok: true, value: response.body };
+        }
+        const excerpt = await readExcerpt(response);
+        return { ok: false, failure: failureFor(response, excerpt) };
+      },
+    );
   }
 
   private headers(): Record<string, string> {

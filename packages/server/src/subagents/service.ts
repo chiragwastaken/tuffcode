@@ -28,6 +28,7 @@ import { toSubagentView } from '../db/repos/index.js';
 import { badRequest, conflict, notFound, RpcError } from '../errors.js';
 import type { EventBus } from '../events.js';
 import { provisionWorktree, removeWorktree, resolveBaseRef, tryRunGit } from '../git/index.js';
+import { samePath } from '../git/worktree.js';
 import type { Runner } from '../runner/runner.js';
 import { subagentTitle } from '../titles.js';
 import type {
@@ -1327,11 +1328,11 @@ export function createSubagents(deps: SubagentDeps): Subagents {
         .map((record) => record.childThreadId)
         .filter((id): id is string => id !== null),
     );
-    const normalized = cwd.trim().toLowerCase();
+    const normalized = cwd.trim();
     const candidates = repos.threads
       .list()
       .filter((thread) => thread.worktreePath !== null && !childThreads.has(thread.id))
-      .filter((thread) => thread.worktreePath?.trim().toLowerCase() === normalized)
+      .filter((thread) => thread.worktreePath !== null && samePath(thread.worktreePath.trim(), normalized))
       .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt));
     return candidates[0];
   }

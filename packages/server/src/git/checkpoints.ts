@@ -85,6 +85,7 @@ async function recordCheckpoint(
   threadId: string,
   label: string,
   snapshot: Snapshot,
+  turnId: string | undefined,
 ): Promise<Checkpoint> {
   const id = newId('ckp');
   const ref = `refs/tuffcode/${threadId}/${id}`;
@@ -93,6 +94,7 @@ async function recordCheckpoint(
   return repos.checkpoints.create({
     id,
     threadId,
+    ...(turnId === undefined ? {} : { turnId }),
     ref,
     label,
     commitSha: snapshot.commitSha,
@@ -103,18 +105,20 @@ async function recordCheckpoint(
 /**
  * Snapshots the worktree and keeps the snapshot commit reachable through
  * `refs/tuffcode/<threadId>/<id>`. A clean worktree stores HEAD, because HEAD's tree is
- * already the snapshot and a second commit would say nothing new.
+ * already the snapshot and a second commit would say nothing new. `turnId` is the turn
+ * that was live when the user asked, or undefined between turns.
  */
 export async function createCheckpoint(
   repos: Repos,
   threadId: string,
   label: string,
+  turnId?: string,
 ): Promise<Checkpoint> {
   const trimmed = label.trim();
   if (trimmed.length === 0) throw badRequest('checkpoint label is required');
   const { worktreePath } = requireWorktree(repos, threadId);
   const snapshot = await writeSnapshot(worktreePath);
-  return recordCheckpoint(repos, worktreePath, threadId, trimmed, snapshot);
+  return recordCheckpoint(repos, worktreePath, threadId, trimmed, snapshot, turnId);
 }
 
 export function listCheckpoints(repos: Repos, threadId: string): Checkpoint[] {
@@ -236,6 +240,7 @@ export async function revertCheckpoint(
       threadId,
       `before revert: ${checkpoint.label}`,
       current,
+      undefined,
     );
   }
   // Legacy checkpoints were built by `git stash create`, which never captured untracked

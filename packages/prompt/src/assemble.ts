@@ -28,6 +28,7 @@ export type PromptSectionName =
   | 'custom-instructions'
   | 'project-rules'
   | 'review-comments'
+  | 'mentions'
   | 'skills'
   | 'available-skills'
   | 'brain-always'
@@ -53,6 +54,8 @@ export interface PromptAssemblyInput {
   projectRules?: string;
   /** Unresolved inline review comments from the Changes panel. */
   reviewComments?: string;
+  /** Rendered `## Mentioned files` section from `@path` tokens, already budgeted. */
+  mentions?: string;
   /** Your Tuffcode profile; empty fields are left out. */
   profile?: PersonalProfile;
   responseStyle?: ResponseStyleName;
@@ -124,6 +127,10 @@ export function assemblePrompt(input: PromptAssemblyInput): AssembledPrompt {
       ),
     );
   }
+  const mentions = input.mentions?.trim() ?? '';
+  if (mentions.length > 0) {
+    sections.push(section('mentions', mentions));
+  }
   if (!isChild && skills.length > 0) {
     sections.push(section('skills', `${SKILLS_HEADING}\n${skills}`));
   }
@@ -154,6 +161,7 @@ export function assemblePrompt(input: PromptAssemblyInput): AssembledPrompt {
       // Review comments change whenever the user comments, so they belong after the
       // breakpoint even when a project has no rule files at all.
       'review-comments',
+      'mentions',
       'skills',
       'available-skills',
       'brain-always',

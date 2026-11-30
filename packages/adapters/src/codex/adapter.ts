@@ -6,10 +6,33 @@ import {
   type AdapterDeps,
   type AdapterEvent,
   type AdapterSession,
+  type ExtraToolName,
   type PermissionMode,
   type ProviderConfig,
   type TurnContext,
 } from '@tuffcode/contracts';
+import { newId } from '@tuffcode/shared';
+import {
+  SUBAGENT_TOOL,
+  SUBAGENT_TOOL_NAME,
+  TODO_TOOL,
+  toolFunctionSpec,
+  type ToolFunctionSpec,
+} from '@tuffcode/prompt';
+import {
+  classifyExtraTool,
+  classifySubagentTool,
+  createToolSessionState,
+  executeTool,
+  type ToolSessionState,
+} from '../openai/tools.js';
+import {
+  allowedToolSchemas,
+  isServerToolOffered,
+  NO_SERVER_TOOLS,
+  profileAllows,
+  resolveToolOptions,
+} from '../tool-policy.js';
 import { asRecord, readString } from './guards.js';
 import {
   createJsonlRpcClient,
@@ -104,9 +127,18 @@ interface PendingApproval {
 interface ActiveTurn {
   turnId: string;
   mode: PermissionMode;
+  ctx: TurnContext;
   state: CodexTurnState;
   queue: EventQueue<AdapterEvent>;
   interrupted: boolean;
+}
+
+interface PendingToolCall {
+  rpcId: RpcId;
+  turnId: string;
+  name: string;
+  args: Record<string, unknown>;
+  ctx: TurnContext;
 }
 
 /** Approval policy values accepted by `thread/start` and `turn/start`. */
@@ -114,6 +146,20 @@ export type CodexApprovalPolicy = 'untrusted' | 'on-request' | 'never';
 
 /** Sandbox mode values accepted by `thread/start`. */
 export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+
+/**
+ * The server tools a Codex thread can receive as dynamic functions. Only todo and the
+ * subagent tool qualify: Codex brings its own file and shell tools. The turn options and
+ * the child profile decide what is offered, so a tool the turn denies is never advertised.
+ */
+function dynamicToolSpecs(ctx: TurnContext, deps: AdapterDeps): ToolFunctionSpec[] {
+  const options = resolveToolOptions(ctx, deps);
+  const offered = new Set(allowedToolSchemas(undefined, options, ctx.toolProfile).map((schema) => schema.name));
+  const specs: ToolFunctionSpec[] = [];
+  if (offered.has(TODO_TOOL.name)) specs.push(toolFunctionSpec(TODO_TOOL));
+  if (offered.has(SUBAGENT_TOOL_NAME)) specs.push(toolFunctionSpec(SUBAGENT_TOOL));
+  return specs;
+}
 
 /** The approval policy one Tuffcode mode maps to. */
 export function codexApprovalPolicy(mode: PermissionMode): CodexApprovalPolicy {
@@ -171,6 +217,12 @@ class CodexAdapter implements AdapterSession {
   readonly id: string;
   readonly providerId: string;
   readonly capabilities = { tools: true, approvals: true, resume: true, models: true };
+  /**
+   * Codex app-server may accept dynamic tools at `thread/start`, but the wire shape is
+   * unverified against an installed CLI, so this session reports no server tools and
+   * prompt planning never names one it cannot call. Tracked in #514.
+   */
+  readonly serverTools = NO_SERVER_TOOLS;
 
   private readonly client: JsonlRpcClient;
   private readonly pendingApprovals = new Map<string, PendingApproval>();
@@ -181,6 +233,9 @@ class CodexAdapter implements AdapterSession {
   private started = false;
   private threadId: string | null = null;
   private activeTurn: ActiveTurn | null = null;
+  private dynamicToolsUnsupported = false;
+  private readonly toolState: ToolSessionState = createToolSessionState();
+  private readonly pendingToolCalls = new Map<string, PendingToolCall>();
   private stderrBytes = 0;
 
   constructor(
@@ -220,7 +275,8 @@ class CodexAdapter implements AdapterSession {
   async handshake(): Promise<void> {
     await this.client.request(CODEX_METHODS.initialize, {
       clientInfo: { name: CLIENT_NAME, title: CLIENT_TITLE, version: CLIENT_VERSION },
-      capabilities: null,
+      // dynamicTools is an experimental field; the capability is required for thread/start.
+      capabilities: { experimentalApi: true },
     });
     this.client.notify(CODEX_METHODS.initialized);
     this.deps.logger.debug('codex app-server initialized');
@@ -235,6 +291,7 @@ class CodexAdapter implements AdapterSession {
     const turn: ActiveTurn = {
       turnId: ctx.turnId,
       mode: ctx.permissionMode,
+      ctx,
       state,
       queue: new EventQueue<AdapterEvent>(),
       interrupted: false,
@@ -337,6 +394,16 @@ class CodexAdapter implements AdapterSession {
   }
 
   approve(approvalId: string, decision: 'allow' | 'allow-thread' | 'deny'): void {
+    const tool = this.pendingToolCalls.get(approvalId);
+    if (tool !== undefined) {
+      this.pendingToolCalls.delete(approvalId);
+      if (decision === 'deny') {
+        this.respondDynamicTool(tool.rpcId, 'denied by user', true);
+      } else {
+        void this.runDynamicTool(tool.rpcId, tool.name, tool.args, tool.ctx);
+      }
+      return;
+    }
     const pending = this.pendingApprovals.get(approvalId);
     if (pending === undefined) return;
     this.pendingApprovals.delete(approvalId);
@@ -384,13 +451,15 @@ class CodexAdapter implements AdapterSession {
     if (this.threadId !== null) return this.threadId;
 
     const model = this.modelFor(ctx);
-    const result = await this.client.request(CODEX_METHODS.threadStart, {
+    const specs = dynamicToolSpecs(ctx, this.deps);
+    const result = await this.requestThreadStart({
       cwd: ctx.cwd,
       approvalPolicy: codexApprovalPolicy(ctx.permissionMode),
       sandbox: codexSandboxMode(ctx.permissionMode),
       ...(model === null ? {} : { model }),
       ...(ctx.systemPrompt.trim().length === 0 ? {} : { baseInstructions: ctx.systemPrompt }),
       ...(ctx.brainSlice.trim().length === 0 ? {} : { developerInstructions: ctx.brainSlice }),
+      ...(specs.length === 0 ? {} : { dynamicTools: specs }),
     });
 
     const threadId = readString(asRecord(asRecord(result)?.thread)?.id);
@@ -400,6 +469,25 @@ class CodexAdapter implements AdapterSession {
     this.threadId = threadId;
     this.deps.logger.debug('codex thread created');
     return threadId;
+  }
+
+  /**
+   * Starts the thread, dropping `dynamicTools` once if this app-server build rejects
+   * the experimental field. The prompt already names the todo list and delegation, so
+   * the fallback stays prompt-only; one warning records why the tools are not callable.
+   */
+  private async requestThreadStart(params: Record<string, unknown>): Promise<unknown> {
+    try {
+      return await this.client.request(CODEX_METHODS.threadStart, params);
+    } catch (error) {
+      if (this.dynamicToolsUnsupported || params['dynamicTools'] === undefined) throw error;
+      this.dynamicToolsUnsupported = true;
+      this.deps.logger.warn('codex app-server rejected dynamic tools; todo and subagent stay prompt-only', {
+        providerId: this.providerId,
+      });
+      const { dynamicTools: _dropped, ...without } = params;
+      return await this.client.request(CODEX_METHODS.threadStart, without);
+    }
   }
 
   private turnParams(threadId: string, text: string, ctx: TurnContext): Record<string, unknown> {
@@ -472,7 +560,15 @@ class CodexAdapter implements AdapterSession {
 
   private handleServerRequest(id: RpcId, method: string, params: unknown): void {
     const turn = this.activeTurn;
-    if (turn === null || !isApprovalMethod(method)) {
+    if (turn === null) {
+      this.client.respondError(id, UNSUPPORTED_SERVER_REQUEST, `unsupported server request: ${method}`);
+      return;
+    }
+    if (method === CODEX_METHODS.toolCall) {
+      this.handleDynamicToolCall(id, params, turn);
+      return;
+    }
+    if (!isApprovalMethod(method)) {
       this.client.respondError(id, UNSUPPORTED_SERVER_REQUEST, `unsupported server request: ${method}`);
       return;
     }
@@ -500,6 +596,104 @@ class CodexAdapter implements AdapterSession {
     }
   }
 
+  /**
+   * One `item/tool/call` from the app-server. Offering a dynamic tool is not permission
+   * to use it: the turn options, the child profile and the permission mode are checked
+   * here before anything runs, and a refusal answers the vendor call with an error.
+   */
+  private handleDynamicToolCall(rpcId: RpcId, params: unknown, turn: ActiveTurn): void {
+    const record = asRecord(params);
+    const name = readString(record?.tool);
+    const namespace = readString(record?.namespace);
+    const args = asRecord(record?.arguments) ?? {};
+    if (namespace !== null) {
+      this.respondDynamicTool(rpcId, 'namespaced dynamic tools are not supported', true);
+      return;
+    }
+    if (name !== TODO_TOOL.name && name !== SUBAGENT_TOOL_NAME) {
+      this.respondDynamicTool(rpcId, `unknown dynamic tool: ${name ?? ''}`, true);
+      return;
+    }
+    const options = resolveToolOptions(turn.ctx, this.deps);
+    if (!isServerToolOffered(name, options)) {
+      this.respondDynamicTool(rpcId, `tool "${name}" is not available in this turn`, true);
+      return;
+    }
+    if (turn.ctx.toolProfile !== undefined) {
+      const verdict = profileAllows(name, args, turn.ctx.toolProfile, turn.ctx.cwd);
+      if (!verdict.allowed) {
+        this.respondDynamicTool(rpcId, verdict.reason, true);
+        return;
+      }
+    }
+    const decision =
+      name === SUBAGENT_TOOL_NAME
+        ? classifySubagentTool(turn.ctx.permissionMode, args)
+        : classifyExtraTool(name as ExtraToolName, args, turn.ctx.permissionMode);
+    if (decision === 'deny') {
+      this.respondDynamicTool(
+        rpcId,
+        `tool "${name}" is refused in ${turn.ctx.permissionMode} mode`,
+        true,
+      );
+      return;
+    }
+    if (decision === 'approve') {
+      let approvalId = newId('apr');
+      while (this.pendingApprovals.has(approvalId) || this.pendingToolCalls.has(approvalId)) {
+        approvalId = newId('apr');
+      }
+      this.pendingToolCalls.set(approvalId, {
+        rpcId,
+        turnId: turn.turnId,
+        name,
+        args,
+        ctx: turn.ctx,
+      });
+      turn.queue.push({
+        type: 'approval.requested',
+        turnId: turn.turnId,
+        approvalId,
+        toolCallId: readString(record?.callId) ?? approvalId,
+        name,
+        input: args,
+      });
+      return;
+    }
+    void this.runDynamicTool(rpcId, name, args, turn.ctx);
+  }
+
+  private runDynamicTool(
+    rpcId: RpcId,
+    name: string,
+    args: Record<string, unknown>,
+    ctx: TurnContext,
+  ): Promise<void> {
+    return executeTool(name, args, ctx, this.toolState, this.deps, this.deps.extraTool).then(
+      (result) => {
+        this.respondDynamicTool(rpcId, result.output, result.isError);
+      },
+      (error: unknown) => {
+        this.respondDynamicTool(
+          rpcId,
+          error instanceof Error ? error.message : 'dynamic tool failed',
+          true,
+        );
+      },
+    );
+  }
+
+  private respondDynamicTool(rpcId: RpcId, text: string, isError: boolean): void {
+    if (isError) {
+      this.client.respond(rpcId, { errorMessage: text, success: false });
+      return;
+    }
+    this.client.respond(rpcId, {
+      contentItems: [{ type: 'inputText', text }],
+      success: true,
+    });
+  }
+
   private respondApproval(pending: PendingApproval, decision: ApprovalWireDecision): void {
     if (pending.method === CODEX_METHODS.legacyExecApproval || pending.method === CODEX_METHODS.legacyPatchApproval) {
       const legacyDecision =
@@ -523,6 +717,11 @@ class CodexAdapter implements AdapterSession {
       if (pending.turnId !== turnId) continue;
       this.pendingApprovals.delete(approvalId);
       this.respondApproval(pending, 'decline');
+    }
+    for (const [approvalId, tool] of this.pendingToolCalls) {
+      if (tool.turnId !== turnId) continue;
+      this.pendingToolCalls.delete(approvalId);
+      this.respondDynamicTool(tool.rpcId, 'denied by user', true);
     }
   }
 

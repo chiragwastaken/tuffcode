@@ -145,12 +145,17 @@ function mapResult(record: JsonRecord, state: ClaudeMappingState): AdapterEvent[
   if (usage) {
     const inputTokens = readNumber(usage.input_tokens);
     const outputTokens = readNumber(usage.output_tokens);
+    // The SDK reports cache reads and cache writes next to the plain input count.
+    const cachedInputTokens = readNumber(usage.cache_read_input_tokens);
+    const cacheWriteInputTokens = readNumber(usage.cache_creation_input_tokens);
     const costUsd = readNumber(record.total_cost_usd);
     events.push({
       type: 'usage',
       turnId: state.turnId,
       ...(inputTokens !== null ? { inputTokens } : {}),
       ...(outputTokens !== null ? { outputTokens } : {}),
+      ...(cachedInputTokens !== null ? { cachedInputTokens } : {}),
+      ...(cacheWriteInputTokens !== null ? { cacheWriteInputTokens } : {}),
       ...(costUsd !== null ? { costUsd } : {}),
     });
   }

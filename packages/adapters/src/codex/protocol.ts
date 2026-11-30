@@ -15,6 +15,7 @@ export const CODEX_METHODS = {
   threadResume: 'thread/resume',
   turnStart: 'turn/start',
   turnInterrupt: 'turn/interrupt',
+  toolCall: 'item/tool/call',
   commandApproval: 'item/commandExecution/requestApproval',
   fileChangeApproval: 'item/fileChange/requestApproval',
   legacyExecApproval: 'execCommandApproval',
