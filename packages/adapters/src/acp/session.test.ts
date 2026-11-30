@@ -548,7 +548,7 @@ describe('ACP adapter session over an in-process fake agent', () => {
     };
   }
 
-  it('runs a worker web_fetch in accept-edits without asking', async () => {
+  it('denies a worker web_fetch in accept-edits naming execute', async () => {
     let calls = 0;
     const deps: AdapterDeps = {
       logger: createLogger(),
@@ -578,10 +578,48 @@ describe('ACP adapter session over an in-process fake agent', () => {
     const called = observed.mcpOutcomes[0] as {
       result: { content: { type: string; text: string }[]; isError?: boolean };
     };
+    expect(called.result.isError).toBe(true);
+    const text = called.result.content[0]?.text ?? '';
+    expect(text).toContain('execute');
+    expect(text).toContain('accept-edits');
+    expect(text).toContain('#535');
+    expect(calls).toBe(0);
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
+  it('runs a worker web_fetch in full-auto', async () => {
+    let calls = 0;
+    const deps: AdapterDeps = {
+      logger: createLogger(),
+      resolveCommand: async () => null,
+      env: {},
+      extraTool: async () => {
+        calls += 1;
+        return 'fetched';
+      },
+    };
+    const { session, observed } = await openFakeSession(
+      webFetchScript(),
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    await collect(
+      session.send(
+        'hello',
+        turnContext({
+          threadId: 'thr_1',
+          permissionMode: 'full-auto',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+      ),
+    );
+
+    const called = observed.mcpOutcomes[0] as {
+      result: { content: { type: string; text: string }[]; isError?: boolean };
+    };
     expect(called.result.isError).toBeUndefined();
     expect(called.result.content).toEqual([{ type: 'text', text: 'fetched' }]);
     expect(calls).toBe(1);
-    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
   });
 
   it('denies a worker web_fetch in ask mode immediately without asking', async () => {
@@ -617,7 +655,8 @@ describe('ACP adapter session over an in-process fake agent', () => {
     expect(called.result.isError).toBe(true);
     const text = called.result.content[0]?.text ?? '';
     expect(text).toContain('web_fetch');
-    expect(text).toContain('requires approval in ask mode');
+    expect(text).toContain('cannot request approval');
+    expect(text).toContain('#535');
     expect(calls).toBe(0);
     expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
   });

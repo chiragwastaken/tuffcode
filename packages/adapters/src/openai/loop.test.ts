@@ -895,14 +895,14 @@ describe('tool profile', () => {
     const finished = events.find((event) => event.type === 'tool.finished');
     expect(finished).toMatchObject({ isError: true });
     expect(finished?.type === 'tool.finished' ? finished.output : '').toContain(
-      'requires approval in ask mode',
+      'cannot request approval',
     );
     expect(approvals).toBe(0);
     expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
     await expect(readFile(join(root, 'docs/a.md'), 'utf8')).rejects.toThrow();
   });
 
-  it('runs a worker bash in accept-edits without asking', async () => {
+  it('denies a worker bash in accept-edits naming execute', async () => {
     let approvals = 0;
     const client = new FakeClient([
       streamOf(
@@ -930,10 +930,62 @@ describe('tool profile', () => {
       }),
     );
     const finished = events.find((event) => event.type === 'tool.finished');
-    expect(finished).toMatchObject({ isError: false });
-    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain('ok');
+    expect(finished).toMatchObject({ isError: true });
+    const output = finished?.type === 'tool.finished' ? finished.output : '';
+    expect(output).toContain('execute');
+    expect(output).toContain('accept-edits');
+    expect(output).toContain('#535');
     expect(approvals).toBe(0);
     expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
+  it('runs a worker edit in accept-edits', async () => {
+    const client = new FakeClient([streamOf(writePayload('src/a.ts')), streamOf(stop())]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: false });
+    expect(await readFile(join(root, 'src/a.ts'), 'utf8')).toBe('body');
+  });
+
+  it('runs a worker bash in full-auto', async () => {
+    const client = new FakeClient([
+      streamOf(
+        multiToolCallPayload([
+          { id: 'call_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(stop()),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'full-auto',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: false });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain('ok');
   });
 
   it('denies a worker bash in ask mode immediately without asking', async () => {
@@ -964,7 +1016,8 @@ describe('tool profile', () => {
     expect(finished).toMatchObject({ isError: true });
     const output = finished?.type === 'tool.finished' ? finished.output : '';
     expect(output).toContain('bash');
-    expect(output).toContain('requires approval in ask mode');
+    expect(output).toContain('cannot request approval');
+    expect(output).toContain('#535');
     expect(approvals).toBe(0);
     expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
   });

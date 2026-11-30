@@ -277,11 +277,18 @@ export function profileAllows(
   return { allowed: true };
 }
 
+/** Tool names that change files, which is what accept-edits grants. */
+const EDIT_TOOL_NAMES = new Set(['write', 'edit', 'apply_patch', 'multiedit']);
+
+/** The child approval surface issue; the denial points at it so it does not read as policy. */
+const CHILD_APPROVAL_ISSUE = '#535';
+
 /**
  * Resolve an approval for a child turn, which has no surface to ask a human. The
- * parent's mode is the policy: accept-edits and full-auto already grant the call, ask
- * cannot be satisfied from a child, and read-only never reaches here because the
- * classifier denies first. Never returns approve, so a child can never block.
+ * parent's mode is the policy, applied by what the tool does: accept-edits grants file
+ * edits but not execute, ask cannot be satisfied from a child, read-only never reaches
+ * here because the classifier denies first, and full-auto grants everything. Never
+ * returns approve, so a child can never block.
  */
 export function resolveChildApproval(
   decision: PermissionDecision,
@@ -293,9 +300,24 @@ export function resolveChildApproval(
     return {
       decision: 'deny',
       reason:
-        'tool "' +
+        'A subagent cannot request approval for "' +
         name +
-        '" requires approval in ask mode, but a subagent turn has no approval surface',
+        '" in ask mode yet (see ' +
+        CHILD_APPROVAL_ISSUE +
+        '). Run it in the parent turn.',
+    };
+  }
+  if (mode === 'accept-edits' && !EDIT_TOOL_NAMES.has(name.toLowerCase())) {
+    return {
+      decision: 'deny',
+      reason:
+        'A subagent cannot request approval for "' +
+        name +
+        '" in accept-edits yet (see ' +
+        CHILD_APPROVAL_ISSUE +
+        '), because ' +
+        name +
+        ' is an execute tool. Run it in the parent turn, or use full-auto.',
     };
   }
   return { decision: 'allow', reason: null };

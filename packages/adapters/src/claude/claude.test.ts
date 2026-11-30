@@ -448,7 +448,7 @@ describe('createClaudeAdapter', () => {
     expect(calls).toBe(0);
   });
 
-  it('allows a worker Bash in accept-edits without asking', async () => {
+  it('denies a worker Bash in accept-edits naming execute', async () => {
     const outcomes: ClaudePermissionResult[] = [];
     const adapter = await createClaudeAdapter(provider, deps, {
       queryFn: ({ options }) => ({
@@ -469,6 +469,66 @@ describe('createClaudeAdapter', () => {
       adapter.send('hi', {
         ...turnContext(),
         permissionMode: 'accept-edits',
+        toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+      }),
+    );
+
+    expect(outcomes[0]).toMatchObject({ behavior: 'deny' });
+    const message = outcomes[0]?.behavior === 'deny' ? outcomes[0].message : '';
+    expect(message).toContain('execute');
+    expect(message).toContain('accept-edits');
+    expect(message).toContain('#535');
+  });
+
+  it('allows a worker Edit in accept-edits', async () => {
+    const outcomes: ClaudePermissionResult[] = [];
+    const adapter = await createClaudeAdapter(provider, deps, {
+      queryFn: ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          yield initMessage('sess_child');
+          outcomes.push(
+            await options.canUseTool(
+              'Edit',
+              { path: 'src/a.ts', old_string: 'a', new_string: 'b' },
+              { signal: options.abortController.signal, toolUseID: 'toolu_child' },
+            ),
+          );
+        },
+      }),
+    });
+
+    await drain(
+      adapter.send('hi', {
+        ...turnContext(),
+        permissionMode: 'accept-edits',
+        toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+      }),
+    );
+
+    expect(outcomes[0]).toMatchObject({ behavior: 'allow' });
+  });
+
+  it('allows a worker Bash in full-auto', async () => {
+    const outcomes: ClaudePermissionResult[] = [];
+    const adapter = await createClaudeAdapter(provider, deps, {
+      queryFn: ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          yield initMessage('sess_child');
+          outcomes.push(
+            await options.canUseTool(
+              'Bash',
+              { command: 'echo ok' },
+              { signal: options.abortController.signal, toolUseID: 'toolu_child' },
+            ),
+          );
+        },
+      }),
+    });
+
+    await drain(
+      adapter.send('hi', {
+        ...turnContext(),
+        permissionMode: 'full-auto',
         toolProfile: SUBAGENT_TOOL_PROFILES.worker,
       }),
     );
@@ -505,6 +565,7 @@ describe('createClaudeAdapter', () => {
     const message = outcomes[0]?.behavior === 'deny' ? outcomes[0].message : '';
     expect(message).toContain('Bash');
     expect(message).toContain('ask mode');
+    expect(message).toContain('#535');
   });
 
   it('uses the configured executable and maps every permission mode', async () => {

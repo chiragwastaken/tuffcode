@@ -925,7 +925,7 @@ describe('runTurn', () => {
     expect(client.requests[0]?.toolOptions?.extra).toBe(false);
   });
 
-  it('runs a worker bash in accept-edits without asking', async () => {
+  it('denies a worker bash in accept-edits naming execute', async () => {
     let approvals = 0;
     const client = new FakeClient([
       streamOf(
@@ -954,10 +954,71 @@ describe('runTurn', () => {
       }),
     );
     const finished = events.find((event) => event.type === 'tool.finished');
-    expect(finished).toMatchObject({ isError: false });
-    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain('ok');
+    expect(finished).toMatchObject({ isError: true });
+    const output = finished?.type === 'tool.finished' ? finished.output : '';
+    expect(output).toContain('execute');
+    expect(output).toContain('accept-edits');
+    expect(output).toContain('#535');
     expect(approvals).toBe(0);
     expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
+  it('runs a worker edit in accept-edits', async () => {
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          { id: 'toolu_write', name: 'write', args: { path: 'src/a.ts', content: 'body' } },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: false });
+    expect(await readFile(join(root, 'src/a.ts'), 'utf8')).toBe('body');
+  });
+
+  it('runs a worker bash in full-auto', async () => {
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          { id: 'toolu_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'full-auto',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: false });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain('ok');
   });
 
   it('denies a worker bash in ask mode immediately without asking', async () => {
@@ -989,7 +1050,8 @@ describe('runTurn', () => {
     expect(finished).toMatchObject({ isError: true });
     const output = finished?.type === 'tool.finished' ? finished.output : '';
     expect(output).toContain('bash');
-    expect(output).toContain('requires approval in ask mode');
+    expect(output).toContain('cannot request approval');
+    expect(output).toContain('#535');
     expect(approvals).toBe(0);
     expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
   });
