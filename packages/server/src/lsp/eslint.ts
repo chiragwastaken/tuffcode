@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { relative, resolve } from 'node:path';
+import { realpath } from 'node:fs/promises';
+import { isAbsolute, relative, resolve } from 'node:path';
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { scrubbedEnv } from '../git/runGit.js';
 import type { LspDiagnostic } from './diagnostics.js';
@@ -141,7 +142,37 @@ export function createEslintProvider(options: EslintProviderOptions): EslintProv
   const timeoutMs = options.timeoutMs ?? ESLINT_TIMEOUT_MS;
   const runCommand = options.runCommand ?? defaultRunner;
   const commands = new Map<string, string | null>();
+  const roots = new Map<string, string>();
   const cache = new Map<string, LspDiagnostic[]>();
+
+  /**
+   * A worktree arrives spelled the way its owner named it, which can be a symlink
+   * (macOS `/var`, a linked checkout) or a Windows 8.3 short path, while the file path
+   * arrives already resolved, or the other way round. `relative()` across the two
+   * spellings walks out of the tree, so both forms are compared before the file is
+   * declared outside the worktree and ESLint goes silent.
+   */
+  async function realRoot(worktree: string): Promise<string> {
+    const cached = roots.get(worktree);
+    if (cached !== undefined) return cached;
+    let root: string;
+    try {
+      root = await realpath(worktree);
+    } catch {
+      root = resolve(worktree);
+    }
+    roots.set(worktree, root);
+    return root;
+  }
+
+  async function relativeToRoot(root: string, filePath: string): Promise<string | null> {
+    const real = await realRoot(root);
+    for (const base of real === root ? [root] : [root, real]) {
+      const rel = relative(base, filePath);
+      if (rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)) return rel;
+    }
+    return null;
+  }
 
   async function commandFor(root: string): Promise<string | null> {
     const cached = commands.get(root);
@@ -160,8 +191,8 @@ export function createEslintProvider(options: EslintProviderOptions): EslintProv
     async diagnosticsFor(input) {
       if (languageForPath(input.filePath) === null) return null;
       const root = resolve(input.worktree);
-      const rel = relative(root, input.filePath);
-      if (rel.length === 0 || rel.startsWith('..')) return null;
+      const rel = await relativeToRoot(root, input.filePath);
+      if (rel === null) return null;
       const command = await commandFor(root);
       if (command === null) return null;
       const key = `${root}\u0000${rel}\u0000${createHash('sha256').update(input.text).digest('hex')}`;
