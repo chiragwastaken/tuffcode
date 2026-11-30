@@ -83,7 +83,10 @@ export function heapProbePlan(row, platform = process.platform) {
       action: 'skip',
       port: null,
       node: true,
-      note: 'no inspector on win32; start the app with --inspect=<port>',
+      note:
+        row.role === 'server'
+          ? 'no inspector on win32; start the app with TUFFCODE_BENCH_INSPECT_PORT=<port> so the server fork gets --inspect=127.0.0.1:<port>'
+          : 'no inspector on win32; start the app with --inspect=<port>',
     };
   }
   if (flags.signalPort === null) {

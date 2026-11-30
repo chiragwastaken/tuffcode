@@ -34,10 +34,13 @@
  * launch number. Without `--exe` the app has to be running already; start it with a
  * fresh TUFFCODE_HOME, TUFFCODE_USER_DATA, LOCALAPPDATA and APPDATA so the numbers are
  * not inflated by a profile with years of history. Start it with
- * `--remote-debugging-port=0` so the renderer heap can be measured; the main and server
- * heaps are read through a Node inspector that this script opens with SIGUSR1 on POSIX.
- * With `--exe` the script creates that profile itself under the system temp directory and
- * only ever stops the processes it launched from that executable's directory.
+ * `--remote-debugging-port=0` so the renderer heap can be measured. To measure the
+ * server heap on any platform, start it with `TUFFCODE_BENCH_INSPECT_PORT=<port>`: that
+ * gives the server fork its own loopback inspector, which this script closes after
+ * reading it. On POSIX the main heap is also readable through SIGUSR1 or
+ * `--inspect=<port>`. With `--exe` the script creates that profile itself under the
+ * system temp directory, picks both inspector ports itself, and only ever stops the
+ * processes it launched from that executable's directory.
  */
 import { execFileSync, spawn } from 'node:child_process';
 import {
@@ -49,7 +52,7 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { connect } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -77,6 +80,18 @@ const maxHeapMb = Number(option('--max-heap-mb', '64'));
 const maxInitialKb = Number(option('--max-initial-kb', '1500'));
 const maxFirstLaunchMs = Number(option('--max-first-launch-ms', '2800'));
 const maxWarmMedianMs = Number(option('--max-warm-median-ms', '400'));
+
+/**
+ * Inspectors this run caused to open, port to pid. The benchmark only asks the server
+ * fork for one through TUFFCODE_BENCH_INSPECT_PORT, and the `--exe` launcher passes the
+ * main port, so both are closed before the script exits.
+ */
+const ownedInspectors = new Map();
+/** Benchmark-caused ports that may not have a sampled pid yet. */
+const benchInspectorPorts = new Set();
+/** The child this run launched, so a signal can stop its whole tree. */
+let activeChild = null;
+let shuttingDown = false;
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -251,6 +266,22 @@ function portInUse(port) {
   });
 }
 
+/** Asks the kernel for an unused loopback port, for the two inspectors a launch opens. */
+function freePort() {
+  return new Promise((resolvePort, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address !== null ? address.port : 0;
+      server.close(() => {
+        if (port > 0) resolvePort(port);
+        else reject(new Error('bench-memory: the kernel returned no free port'));
+      });
+    });
+  });
+}
+
 async function inspectorTargets(port) {
   const response = await fetch(`http://127.0.0.1:${String(port)}/json/list`, {
     signal: AbortSignal.timeout(1500),
@@ -382,6 +413,73 @@ async function closeInspector(port, pid) {
   }
 }
 
+/** Closes every inspector this run caused to open, verifying each pid first. */
+async function closeOwnedInspectors() {
+  const entries = [...ownedInspectors];
+  ownedInspectors.clear();
+  for (const [port, pid] of entries) await closeInspector(port, pid);
+}
+
+/**
+ * Best-effort cleanup for an exit outside `attachHeaps`: close the owned inspectors,
+ * then any server inspector the process list still shows. The fork only carries one when
+ * the benchmark variable was set, so a server inspector is benchmark-owned.
+ */
+async function cleanupInspectors() {
+  await closeOwnedInspectors();
+  const ports = new Set(benchInspectorPorts);
+  const envPort = Number(process.env['TUFFCODE_BENCH_INSPECT_PORT'] ?? '');
+  if (Number.isInteger(envPort) && envPort > 0) ports.add(envPort);
+  let rows = [];
+  try {
+    rows = sample();
+  } catch {
+    rows = [];
+  }
+  for (const row of rows) {
+    if (row.role !== 'server') continue;
+    const plan = heapProbePlan(row);
+    if (plan.action === 'connect' && plan.port !== null) ports.add(plan.port);
+  }
+  for (const port of ports) {
+    if (!(await portInUse(port))) continue;
+    const row = rows.find((entry) => {
+      if (entry.role !== 'server') return false;
+      const plan = heapProbePlan(entry);
+      return plan.action === 'connect' && plan.port === port;
+    });
+    if (row !== undefined) await closeInspector(port, row.pid);
+  }
+  benchInspectorPorts.clear();
+}
+
+/** Stops a launched tree, closes the inspectors, then exits. Signals and errors use it. */
+async function exitWithCleanup(code) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  if (activeChild !== null) stop(activeChild);
+  try {
+    await cleanupInspectors();
+  } finally {
+    process.exit(code);
+  }
+}
+
+process.on('SIGINT', () => {
+  void exitWithCleanup(130);
+});
+process.on('SIGTERM', () => {
+  void exitWithCleanup(143);
+});
+process.on('uncaughtException', (error) => {
+  console.error(error instanceof Error ? (error.stack ?? error.message) : String(error));
+  void exitWithCleanup(1);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error(reason instanceof Error ? (reason.stack ?? reason.message) : String(reason));
+  void exitWithCleanup(1);
+});
+
 /** Reads heapUsed over an inspector that must answer as the given pid. */
 async function readNodeHeap(port, pid) {
   const targets = await inspectorTargets(port);
@@ -406,6 +504,13 @@ async function readNodeHeap(port, pid) {
   }
 }
 
+/** Adds the fork flag to a server note so a failure names the actionable switch. */
+function withServerHint(row, note) {
+  if (row.role !== 'server') return note;
+  const restart = process.platform === 'win32' ? ' and restart the app after a run closes it' : '';
+  return `${note}; set TUFFCODE_BENCH_INSPECT_PORT=<port> so the server fork gets its own inspector${restart}`;
+}
+
 /**
  * Reads heapUsed from a Node process. The plan decides whether to connect to an
  * inspector the app opened or to open one with SIGUSR1; a Chromium role never reaches
@@ -415,20 +520,32 @@ async function readNodeHeap(port, pid) {
 async function nodeHeapMb(row) {
   const plan = heapProbePlan(row);
   if (plan.action === 'skip') return { heapMb: null, note: plan.note };
+  if (plan.action === 'connect' && row.role === 'server') {
+    // The fork only carries an inspector when the benchmark asked for one, so this run
+    // owns that port and closes it after reading.
+    ownedInspectors.set(plan.port, row.pid);
+  }
 
   try {
     return { heapMb: await readNodeHeap(plan.port, row.pid), note: null };
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     if (error.foreign === true) {
-      return { heapMb: null, note: error.message };
+      return { heapMb: null, note: withServerHint(row, message) };
     }
-    if (plan.action !== 'signal') {
-      return { heapMb: null, note: error instanceof Error ? error.message : String(error) };
-    }
-    if (await portInUse(plan.port)) {
+    if (plan.action === 'connect') {
+      // The fork's inspector may have been closed by an earlier benchmark run. On POSIX
+      // SIGUSR1 reopens it on the configured port; win32 has no such signal.
+      if (process.platform === 'win32' || (await portInUse(plan.port))) {
+        return { heapMb: null, note: withServerHint(row, message) };
+      }
+    } else if (await portInUse(plan.port)) {
       return {
         heapMb: null,
-        note: `port ${String(plan.port)} answered but not as pid ${String(row.pid)}`,
+        note: withServerHint(
+          row,
+          `port ${String(plan.port)} answered but not as pid ${String(row.pid)}`,
+        ),
       };
     }
   }
@@ -452,7 +569,10 @@ async function nodeHeapMb(row) {
   if (!listening) {
     // The signal may have landed late; close only an inspector that answers as this pid.
     await closeInspector(plan.port, row.pid);
-    return { heapMb: null, note: `the inspector did not open on port ${String(plan.port)}` };
+    return {
+      heapMb: null,
+      note: withServerHint(row, `the inspector did not open on port ${String(plan.port)}`),
+    };
   }
   try {
     return { heapMb: await readNodeHeap(plan.port, row.pid), note: null };
@@ -529,28 +649,33 @@ async function rendererHeapMb(rows) {
  * measured one after the other because both use the default inspector port.
  */
 async function attachHeaps(rows) {
-  if (rows.length === 0) return;
-  for (const row of rows) {
-    if (row.role === 'renderer') continue;
-    if (row.role !== 'main' && row.role !== 'server') {
-      // Chromium helpers have no Node heap to read, and SIGUSR1 would terminate them.
-      row.heapMb = null;
-      row.heapNote = `${row.role} is not a Node process`;
-      continue;
+  try {
+    if (rows.length === 0) return;
+    for (const row of rows) {
+      if (row.role === 'renderer') continue;
+      if (row.role !== 'main' && row.role !== 'server') {
+        // Chromium helpers have no Node heap to read, and SIGUSR1 would terminate them.
+        row.heapMb = null;
+        row.heapNote = `${row.role} is not a Node process`;
+        continue;
+      }
+      const measured = await nodeHeapMb(row);
+      row.heapMb = measured.heapMb;
+      row.heapNote = measured.note;
     }
-    const measured = await nodeHeapMb(row);
-    row.heapMb = measured.heapMb;
-    row.heapNote = measured.note;
-  }
-  const renderer = await rendererHeapMb(rows);
-  let rendererSeen = false;
-  for (const row of rows) {
-    if (row.role !== 'renderer') continue;
-    // The page target belongs to one renderer process. A second renderer, which only
-    // exists when a view is docked, is left unmeasured rather than given that number.
-    row.heapMb = rendererSeen ? null : renderer.heapMb;
-    row.heapNote = rendererSeen ? 'a second renderer process was not measured' : renderer.note;
-    rendererSeen = true;
+    const renderer = await rendererHeapMb(rows);
+    let rendererSeen = false;
+    for (const row of rows) {
+      if (row.role !== 'renderer') continue;
+      // The page target belongs to one renderer process. A second renderer, which only
+      // exists when a view is docked, is left unmeasured rather than given that number.
+      row.heapMb = rendererSeen ? null : renderer.heapMb;
+      row.heapNote = rendererSeen ? 'a second renderer process was not measured' : renderer.note;
+      rendererSeen = true;
+    }
+  } finally {
+    // Every inspector this run caused is closed here, including after a failed read.
+    await closeOwnedInspectors();
   }
 }
 
@@ -670,21 +795,45 @@ function createProfile() {
 async function launchAndTime(profile) {
   // The renderer only exposes CDP when the port is set at launch. Port 0 lets Chromium
   // pick one and record it in DevToolsActivePort under the user data directory.
-  const child = spawn(exePath, ['--remote-debugging-port=0'], {
-    env: {
-      ...process.env,
-      TUFFCODE_HOME: profile.home,
-      TUFFCODE_USER_DATA: profile.userData,
-      LOCALAPPDATA: profile.localAppData,
-      APPDATA: profile.appData,
+  // The two inspector ports are chosen here: main takes one on the command line and the
+  // server fork takes the other through TUFFCODE_BENCH_INSPECT_PORT, both on loopback.
+  const mainInspectPort = await freePort();
+  let serverInspectPort = await freePort();
+  while (serverInspectPort === mainInspectPort) serverInspectPort = await freePort();
+  const child = spawn(
+    exePath,
+    ['--remote-debugging-port=0', `--inspect=127.0.0.1:${String(mainInspectPort)}`],
+    {
+      env: {
+        ...process.env,
+        // `packages/shared/src/paths.ts` reads XDG_DATA_HOME first on posix and HOME or
+        // USERPROFILE for the home fallback. Without them a Linux run writes into the
+        // real data directory. Windows keeps LOCALAPPDATA and APPDATA.
+        HOME: profile.home,
+        USERPROFILE: profile.home,
+        TUFFCODE_HOME: profile.home,
+        TUFFCODE_USER_DATA: profile.userData,
+        XDG_DATA_HOME: profile.localAppData,
+        LOCALAPPDATA: profile.localAppData,
+        APPDATA: profile.appData,
+        TUFFCODE_BENCH_INSPECT_PORT: String(serverInspectPort),
+      },
+      stdio: 'ignore',
     },
-    stdio: 'ignore',
-  });
+  );
+  activeChild = child;
+  benchInspectorPorts.add(mainInspectPort);
+  benchInspectorPorts.add(serverInspectPort);
+  if (child.pid !== undefined) ownedInspectors.set(mainInspectPort, child.pid);
   try {
     const ms = await waitForHealth(profile.home, 120_000, Date.now());
-    return { child, ms };
+    return { child, ms, mainInspectPort, serverInspectPort };
   } catch (error) {
     stop(child);
+    activeChild = null;
+    ownedInspectors.delete(mainInspectPort);
+    benchInspectorPorts.delete(mainInspectPort);
+    benchInspectorPorts.delete(serverInspectPort);
     throw error;
   }
 }
@@ -716,7 +865,11 @@ if (exePath !== null) {
       idleProcesses = await sampleWithPrivate();
     } else {
       stop(launched.child);
+      activeChild = null;
       await waitForExit(launched.child.pid);
+      ownedInspectors.delete(launched.mainInspectPort);
+      benchInspectorPorts.delete(launched.mainInspectPort);
+      benchInspectorPorts.delete(launched.serverInspectPort);
     }
   }
 }
@@ -801,7 +954,10 @@ const violations = check
     })
   : [];
 
-if (keptChild !== null) stop(keptChild);
+if (keptChild !== null) {
+  stop(keptChild);
+  activeChild = null;
+}
 
 if (json) {
   console.log(JSON.stringify(report, null, 2));
