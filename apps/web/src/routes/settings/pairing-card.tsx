@@ -52,7 +52,7 @@ export function PairingCard({ pairing, now, busy, refreshWaitMs, onRefresh }: Pa
         </span>
         <span className="font-mono text-sm tracking-widest text-foreground">{live.code}</span>
         <span className="break-all text-muted-foreground">{live.url}</span>
-        <span className="text-muted-foreground">
+        <span data-testid="pairing-countdown" className="text-muted-foreground">
           Expires in {formatPairingCountdown(remaining)}. The code works once.
         </span>
         <div className="flex flex-wrap gap-2 pt-1">
