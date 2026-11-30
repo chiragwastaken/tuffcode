@@ -12,6 +12,7 @@ import { ActivityContext } from './ActivityContext';
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../../store/app-store';
+import { selectThread } from '../../store/device-registry';
 import { useCouncilStatus } from '../council/use-council-status';
 import {
   SUBAGENT_STATUS_LABEL,
@@ -64,7 +65,7 @@ function useLiveClock(active: boolean): number {
  * and the work waiting on the user or a slot.
  */
 export function ActivityPanel({ threadId, showPrompt = false }: ActivityPanelProps) {
-  const executionMode = useAppStore((state) => state.threads[threadId]?.executionMode);
+  const executionMode = useAppStore((state) => selectThread(state, threadId)?.executionMode);
   if (executionMode === 'council') return <CouncilActivityPanel threadId={threadId} showPrompt={showPrompt} />;
   return <ActivityBody threadId={threadId} council={null} councilResolving={false} showPrompt={showPrompt} />;
 }
@@ -116,7 +117,7 @@ function ActivityBody({ threadId, council, councilResolving, showPrompt = false 
     ),
   );
   const openSubagent = useAppStore((state) => state.openSubagent);
-  const threadStatus = useAppStore((state) => state.threads[threadId]?.status);
+  const threadStatus = useAppStore((state) => selectThread(state, threadId)?.status);
 
   // Seed open questions from the server so a reload still offers the answer box for a
   // child blocked right now. A question that already arrived by event keeps its copy.

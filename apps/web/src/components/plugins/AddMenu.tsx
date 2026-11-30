@@ -19,6 +19,7 @@ import { useState, type FormEvent } from 'react';
 import { toast } from 'sonner';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { selectActiveThread, selectProjects } from '../../store/device-registry';
 import { setPendingDraft } from '../thread/composer-drafts';
 import { FormField } from '../settings/form-field';
 import { createSkillPrompt } from './plugins-model';
@@ -36,9 +37,8 @@ export function AddMenu({ onUpload, onAddMarketplace }: AddMenuProps) {
   const rpc = useRpc();
   const navigate = useNavigate();
   const settings = useAppStore((state) => state.settings);
-  const projects = useAppStore((state) => state.projects);
-  const activeThreadId = useAppStore((state) => state.activeThreadId);
-  const threads = useAppStore((state) => state.threads);
+  const projects = useAppStore(selectProjects);
+  const activeThread = useAppStore(selectActiveThread);
   const upsertThread = useAppStore((state) => state.upsertThread);
   const [dialog, setDialog] = useState<'connector' | 'marketplace' | null>(null);
   const canPick = window.tuffcode?.pickFile !== undefined;
@@ -49,8 +49,7 @@ export function AddMenu({ onUpload, onAddMarketplace }: AddMenuProps) {
   }
 
   async function createWithAi(): Promise<void> {
-    const projectId =
-      (activeThreadId === null ? undefined : threads[activeThreadId]?.projectId) ?? projects[0]?.id;
+    const projectId = activeThread?.projectId ?? projects[0]?.id;
     if (projectId === undefined || !settings?.defaultProviderId || !settings.defaultModelId) {
       toast.error('Add a project and set a default model first.');
       return;

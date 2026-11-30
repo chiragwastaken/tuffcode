@@ -6,6 +6,7 @@ import { useState } from 'react';
 import { toast } from 'sonner';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { selectThread } from '../../store/device-registry';
 import {
   GOAL_STATE_LABEL,
   GOAL_STATE_TONE,
@@ -30,7 +31,7 @@ export interface CouncilThreadBoardProps {
 export function CouncilThreadBoard({ threadId }: CouncilThreadBoardProps) {
   const rpc = useRpc();
   const navigate = useNavigate();
-  const projectId = useAppStore((state) => state.threads[threadId]?.projectId);
+  const projectId = useAppStore((state) => selectThread(state, threadId)?.projectId);
   const { status, error, loading, reload } = useCouncilStatus(threadId);
   const [open, setOpen] = useState(true);
   const [selectedNode, setSelectedNode] = useState<BoardNode | null>(null);

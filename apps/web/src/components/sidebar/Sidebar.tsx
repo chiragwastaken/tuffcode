@@ -6,30 +6,36 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import { useAddProject } from '../../hooks/use-add-project';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { localDeviceId, selectProjects, selectThreads } from '../../store/device-registry';
 import { attentionCount } from '../inbox/inbox-model';
 import { useInbox } from '../inbox/use-inbox';
 import { requestInspectorTab } from '../inspector/panel-requests';
 import { childForThread } from '../subagents/subagent-model';
 import { requestThreadDelete, requestThreadRename } from '../thread/thread-dialogs';
+import { DeviceSwitcher } from './DeviceSwitcher';
 import { NewThreadDialog } from './NewThreadDialog';
 import { RemoveProjectDialog } from './RemoveProjectDialog';
 import { SearchDialog } from './SearchDialog';
 import { SidebarList, type SidebarItemActions } from './SidebarList';
 import {
-  buildSidebarItems,
-  groupThreadsByProject,
+  buildDeviceSidebarItems,
+  groupThreadsByDevice,
   isCouncilChild,
-  needsVirtualization,
+  needsDeviceVirtualization,
   readCollapsedProjects,
   writeCollapsedProjects,
 } from './sidebar-model';
 
 export function Sidebar({ phone = false }: { phone?: boolean }) {
-  const projects = useAppStore((state) => state.projects);
-  const threadsById = useAppStore((state) => state.threads);
+  const devices = useAppStore((state) => state.devices);
+  const activeDeviceId = useAppStore((state) => state.activeDeviceId);
+  const localId = useAppStore(localDeviceId);
+  const projects = useAppStore(selectProjects);
+  const threadsById = useAppStore(selectThreads);
   const activeThreadId = useAppStore((state) => state.activeThreadId);
   const upsertThread = useAppStore((state) => state.upsertThread);
   const setActiveThread = useAppStore((state) => state.setActiveThread);
+  const setActiveDevice = useAppStore((state) => state.setActiveDevice);
   const openSubagent = useAppStore((state) => state.openSubagent);
 
   const rpc = useRpc();
@@ -49,15 +55,26 @@ export function Sidebar({ phone = false }: { phone?: boolean }) {
   const [newThreadProjectId, setNewThreadProjectId] = useState<string | null>(null);
   const [removeTarget, setRemoveTarget] = useState<Project | null>(null);
 
-  const groups = useMemo(
-    () => groupThreadsByProject(projects, Object.values(threadsById)),
-    [projects, threadsById],
+  const deviceGroups = useMemo(() => groupThreadsByDevice(devices), [devices]);
+  // The local device keeps today's bare project id, so an existing collapse
+  // preference still applies; a peer's ids are qualified so the two cannot collide.
+  const collapseKeyFor = useCallback(
+    (deviceId: string, projectId: string) =>
+      deviceId === localId ? projectId : `${deviceId}:${projectId}`,
+    [localId],
   );
-  const isCollapsed = useCallback((projectId: string) => collapsed.has(projectId), [collapsed]);
-  const items = useMemo(() => buildSidebarItems(groups, isCollapsed), [groups, isCollapsed]);
+  const isCollapsed = useCallback(
+    (deviceId: string, projectId: string) =>
+      collapsed.has(collapseKeyFor(deviceId, projectId)),
+    [collapsed, collapseKeyFor],
+  );
+  const items = useMemo(
+    () => buildDeviceSidebarItems(deviceGroups, activeDeviceId, isCollapsed),
+    [deviceGroups, activeDeviceId, isCollapsed],
+  );
   // The virtualizer positions rows from the desktop row heights, so the phone
   // drawer renders the whole list instead of misplacing taller rows.
-  const virtual = !phone && needsVirtualization(groups);
+  const virtual = !phone && needsDeviceVirtualization(deviceGroups, activeDeviceId);
   /** New chat preselects the project of the open thread, else the most recent project. */
   const newChatProjectId =
     (activeThreadId === null ? undefined : threadsById[activeThreadId]?.projectId) ?? projects[0]?.id ?? null;
@@ -80,15 +97,33 @@ export function Sidebar({ phone = false }: { phone?: boolean }) {
     [navigate, setActiveThread, upsertThread],
   );
 
-  const handleToggleProject = useCallback((projectId: string) => {
-    setCollapsed((previous) => {
-      const next = new Set(previous);
-      if (next.has(projectId)) next.delete(projectId);
-      else next.add(projectId);
-      writeCollapsedProjects(typeof window === 'undefined' ? null : window.localStorage, next);
-      return next;
-    });
-  }, []);
+  const handleToggleProject = useCallback(
+    (projectId: string) => {
+      // Only the selected device's projects are visible, so its id qualifies the key.
+      const deviceId = useAppStore.getState().activeDeviceId;
+      if (deviceId === null) return;
+      const key = collapseKeyFor(deviceId, projectId);
+      setCollapsed((previous) => {
+        const next = new Set(previous);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        writeCollapsedProjects(typeof window === 'undefined' ? null : window.localStorage, next);
+        return next;
+      });
+    },
+    [collapseKeyFor],
+  );
+
+  const handleSelectDevice = useCallback(
+    (deviceId: string) => {
+      if (useAppStore.getState().activeDeviceId === deviceId) return;
+      setActiveDevice(deviceId);
+      // The index route redirects to that device's newest thread, so the URL never
+      // keeps pointing at a thread the new device does not own.
+      void navigate({ to: '/' });
+    },
+    [navigate, setActiveDevice],
+  );
 
   const handleSelectThread = useCallback(
     (threadId: string) => setActiveThread(threadId),
@@ -169,6 +204,7 @@ export function Sidebar({ phone = false }: { phone?: boolean }) {
       onToggleProject: handleToggleProject,
       onNewThread: handleNewThread,
       onRemoveProject: handleRemoveProject,
+      onSelectDevice: handleSelectDevice,
     }),
     [
       activeThreadId,
@@ -177,6 +213,7 @@ export function Sidebar({ phone = false }: { phone?: boolean }) {
       handleOpenThread,
       handleRemoveProject,
       handleSelectThread,
+      handleSelectDevice,
       handleToggleProject,
       projectPathFor,
     ],
@@ -230,7 +267,9 @@ export function Sidebar({ phone = false }: { phone?: boolean }) {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
   const removeThreadCount = removeTarget
-    ? (groups.find((group) => group.project.id === removeTarget.id)?.threads.length ?? 0)
+    ? (deviceGroups
+        .find((entry) => entry.device.id === activeDeviceId)
+        ?.groups.find((group) => group.project.id === removeTarget.id)?.threads.length ?? 0)
     : 0;
 
   return (
@@ -289,9 +328,10 @@ export function Sidebar({ phone = false }: { phone?: boolean }) {
         </Link>
       </nav>
 
-      {projects.length === 0 ? <div className="min-h-0 flex-1" /> : <SidebarList items={items} virtual={virtual} actions={actions} />}
+      {items.length === 0 ? <div className="min-h-0 flex-1" /> : <SidebarList items={items} virtual={virtual} actions={actions} />}
 
       <div className="shrink-0 border-t border-sidebar-border p-2">
+        <DeviceSwitcher />
         <Button
           data-testid="sidebar-add-project"
           variant="ghost"

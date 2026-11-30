@@ -7,6 +7,18 @@ import {
   windowControlsInsetStyle,
 } from './shell-layout';
 import type { Project, Thread } from '@tuffcode/contracts';
+import type { DeviceEntry } from '../store/device-registry';
+
+function device(id: string, projects: Project[], threads: Thread[]): DeviceEntry {
+  return {
+    id,
+    label: id,
+    platform: 'linux',
+    connected: true,
+    projects,
+    threads: Object.fromEntries(threads.map((entry) => [entry.id, entry])),
+  };
+}
 
 function project(id: string, lastOpenedAt: string | null = null): Project {
   return {
@@ -43,7 +55,7 @@ function thread(id: string, projectId: string, updatedAt: string): Thread {
 
 describe('resolveRootView', () => {
   it('shows the workspace empty state when no project is open', () => {
-    expect(resolveRootView({ projects: [], threads: {}, activeThreadId: null })).toEqual({
+    expect(resolveRootView({ devices: [], activeDeviceId: null, activeThreadId: null })).toEqual({
       kind: 'empty-workspace',
     });
   });
@@ -51,11 +63,13 @@ describe('resolveRootView', () => {
   it('redirects to the active thread', () => {
     expect(
       resolveRootView({
-        projects: [project('proj_1')],
-        threads: {
-          thr_a: thread('thr_a', 'proj_1', '2026-01-02T00:00:00.000Z'),
-          thr_b: thread('thr_b', 'proj_1', '2026-01-03T00:00:00.000Z'),
-        },
+        devices: [
+          device('local', [project('proj_1')], [
+            thread('thr_a', 'proj_1', '2026-01-02T00:00:00.000Z'),
+            thread('thr_b', 'proj_1', '2026-01-03T00:00:00.000Z'),
+          ]),
+        ],
+        activeDeviceId: 'local',
         activeThreadId: 'thr_a',
       }),
     ).toEqual({ kind: 'redirect', projectId: 'proj_1', threadId: 'thr_a' });
@@ -64,11 +78,13 @@ describe('resolveRootView', () => {
   it('falls back to the most recently updated thread', () => {
     expect(
       resolveRootView({
-        projects: [project('proj_1')],
-        threads: {
-          thr_a: thread('thr_a', 'proj_1', '2026-01-02T00:00:00.000Z'),
-          thr_b: thread('thr_b', 'proj_1', '2026-01-05T00:00:00.000Z'),
-        },
+        devices: [
+          device('local', [project('proj_1')], [
+            thread('thr_a', 'proj_1', '2026-01-02T00:00:00.000Z'),
+            thread('thr_b', 'proj_1', '2026-01-05T00:00:00.000Z'),
+          ]),
+        ],
+        activeDeviceId: 'local',
         activeThreadId: null,
       }),
     ).toEqual({ kind: 'redirect', projectId: 'proj_1', threadId: 'thr_b' });
@@ -77,11 +93,13 @@ describe('resolveRootView', () => {
   it('ignores the active thread when its project is gone', () => {
     expect(
       resolveRootView({
-        projects: [project('proj_1')],
-        threads: {
-          stale: thread('stale', 'proj_removed', '2026-01-09T00:00:00.000Z'),
-          live: thread('live', 'proj_1', '2026-01-02T00:00:00.000Z'),
-        },
+        devices: [
+          device('local', [project('proj_1')], [
+            thread('stale', 'proj_removed', '2026-01-09T00:00:00.000Z'),
+            thread('live', 'proj_1', '2026-01-02T00:00:00.000Z'),
+          ]),
+        ],
+        activeDeviceId: 'local',
         activeThreadId: 'stale',
       }),
     ).toEqual({ kind: 'redirect', projectId: 'proj_1', threadId: 'live' });
@@ -90,11 +108,29 @@ describe('resolveRootView', () => {
   it('asks for a thread when the project has none', () => {
     expect(
       resolveRootView({
-        projects: [project('proj_1')],
-        threads: {},
+        devices: [device('local', [project('proj_1')], [])],
+        activeDeviceId: 'local',
         activeThreadId: null,
       }),
     ).toEqual({ kind: 'no-threads' });
+  });
+
+  it('resolves the active thread inside the selected device only', () => {
+    const local = device('local', [project('proj_local')], [
+      thread('thr_local', 'proj_local', '2026-01-09T00:00:00.000Z'),
+    ]);
+    const peer = device('peer', [project('proj_peer')], [
+      thread('thr_peer', 'proj_peer', '2026-01-02T00:00:00.000Z'),
+    ]);
+
+    // The local thread is newer, but it is not on the selected device.
+    expect(
+      resolveRootView({
+        devices: [local, peer],
+        activeDeviceId: 'peer',
+        activeThreadId: 'thr_local',
+      }),
+    ).toEqual({ kind: 'redirect', projectId: 'proj_peer', threadId: 'thr_peer' });
   });
 });
 

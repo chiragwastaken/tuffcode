@@ -1,6 +1,7 @@
 import type { Project, Thread } from '@tuffcode/contracts';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { useRef } from 'react';
+import { DeviceGroupHeader } from './DeviceGroupHeader';
 import { ProjectGroupHeader } from './ProjectGroupHeader';
 import { ChildThreadRow, ThreadRow } from './ThreadRow';
 import {
@@ -22,6 +23,7 @@ export interface SidebarItemActions {
   onToggleProject: (projectId: string) => void;
   onNewThread: (projectId: string) => void;
   onRemoveProject: (project: Project) => void;
+  onSelectDevice: (deviceId: string) => void;
 }
 
 export interface SidebarListProps {
@@ -87,6 +89,15 @@ function VirtualSidebarList({ items, actions }: Omit<SidebarListProps, 'virtual'
 
 function SidebarItemView({ item, actions }: { item: SidebarItem; actions: SidebarItemActions }) {
   switch (item.kind) {
+    case 'device':
+      return (
+        <DeviceGroupHeader
+          device={item.device}
+          threadCount={item.threadCount}
+          active={item.active}
+          onSelect={actions.onSelectDevice}
+        />
+      );
     case 'project':
       return (
         <ProjectGroupHeader
@@ -124,6 +135,12 @@ function SidebarItemView({ item, actions }: { item: SidebarItem; actions: Sideba
       return (
         <p className="flex h-8 items-center px-3 text-xs text-sidebar-muted-foreground">
           No threads yet
+        </p>
+      );
+    case 'device-empty':
+      return (
+        <p className="flex h-8 items-center px-3 text-xs text-sidebar-muted-foreground">
+          No chats on this device
         </p>
       );
   }

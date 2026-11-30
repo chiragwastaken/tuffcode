@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
 import type { TrayReport } from '../../types';
+import { selectThreads } from '../../store/device-registry';
 import {
   hasRunningThread,
   keepAwakeFor,
@@ -42,7 +43,7 @@ export function useNotifications(): void {
   const previous = useRef(new Map<string, ThreadStatus>());
 
   useEffect(() => {
-    const seed = useAppStore.getState().threads;
+    const seed = selectThreads(useAppStore.getState());
     for (const thread of Object.values(seed)) previous.current.set(thread.id, thread.status);
     return rpc.onEvent((event) => {
       const state = useAppStore.getState();
@@ -52,7 +53,7 @@ export function useNotifications(): void {
         if (shouldNotify(settings, focused)) {
           const request = notificationFor(event, {
             settings,
-            threads: state.threads,
+            threads: selectThreads(state),
             previousStatus: previous.current,
           });
           if (request !== null) window.tuffcode.notify(request);
@@ -64,13 +65,13 @@ export function useNotifications(): void {
   }, [rpc]);
 
   const keepAwake = useAppStore((state) => state.settings?.keepAwake ?? false);
-  const anyRunning = useAppStore((state) => hasRunningThread(state.threads));
+  const anyRunning = useAppStore((state) => hasRunningThread(selectThreads(state)));
   useEffect(() => {
     window.tuffcode?.setKeepAwake?.(keepAwakeFor(keepAwake, anyRunning));
   }, [anyRunning, keepAwake]);
 
   const settings = useAppStore((state) => state.settings);
-  const threads = useAppStore((state) => state.threads);
+  const threads = useAppStore((state) => selectThreads(state));
   const lastTrayReport = useRef<string | null>(null);
 
   // The store updates on every streamed frame, so compare the payload and report only

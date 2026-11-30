@@ -15,12 +15,13 @@ import { resolveRootView } from './components/shell-layout';
 import { PluginsPage } from './routes/plugins/plugins-page';
 import { SettingsPage } from './routes/settings/settings-page';
 import { useAppStore } from './store/app-store';
+import { selectProjects, selectThread } from './store/device-registry';
 
 function WorkspaceIndex() {
-  const projects = useAppStore((state) => state.projects);
-  const threads = useAppStore((state) => state.threads);
+  const devices = useAppStore((state) => state.devices);
+  const activeDeviceId = useAppStore((state) => state.activeDeviceId);
   const activeThreadId = useAppStore((state) => state.activeThreadId);
-  const view = resolveRootView({ projects, threads, activeThreadId });
+  const view = resolveRootView({ devices, activeDeviceId, activeThreadId });
 
   switch (view.kind) {
     case 'empty-workspace':
@@ -48,9 +49,9 @@ function WorkspaceIndex() {
 
 function ThreadRoute() {
   const { projectId, threadId } = threadRoute.useParams();
-  const thread = useAppStore((state) => state.threads[threadId]);
+  const thread = useAppStore((state) => selectThread(state, threadId));
   const projectName = useAppStore(
-    (state) => state.projects.find((project) => project.id === projectId)?.name,
+    (state) => selectProjects(state).find((project) => project.id === projectId)?.name,
   );
   const setActiveThread = useAppStore((state) => state.setActiveThread);
 

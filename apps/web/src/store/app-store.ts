@@ -19,6 +19,16 @@ import type {
 } from '@tuffcode/contracts';
 import { create } from 'zustand';
 import type { BootstrapInfo, ConnectionStatus } from '../types';
+import {
+  LOCAL_DEVICE_FALLBACK_ID,
+  deviceForThread,
+  emptyLocalDevice,
+  localDevice,
+  localDeviceId,
+  mostRecentlyUpdatedThread,
+  withLocalDevice,
+  type DeviceEntry,
+} from './device-registry';
 
 export const MAX_EVENTS_PER_THREAD = 5000;
 
@@ -473,8 +483,13 @@ export interface RpcRequester {
 export interface AppState {
   connection: ConnectionStatus;
   bootstrap: BootstrapInfo | null;
-  projects: Project[];
-  threads: Record<string, Thread>;
+  /**
+   * Every machine whose chats the sidebar can show. The local device is seeded from
+   * bootstrap and holds the live socket data; a peer is a snapshot added later.
+   */
+  devices: DeviceEntry[];
+  /** The device whose chats are shown; `activeThreadId` is resolved inside it. */
+  activeDeviceId: string | null;
   events: Record<string, ThreadEventRow[]>;
   messages: Record<string, Message[]>;
   settings: Settings | null;
@@ -507,6 +522,8 @@ export interface AppState {
   setSettings(settings: Settings): void;
   upsertProvider(provider: ProviderView): void;
   setActiveThread(threadId: string | null): void;
+  /** Shows another device's chats and resolves the active thread inside it. */
+  setActiveDevice(deviceId: string): void;
   subagentStarted(input: SubagentStartedInput): void;
   subagentEvent(input: SubagentEventInput): void;
   subagentFinished(input: SubagentFinishedInput): void;
@@ -535,8 +552,8 @@ const initialState = {
   diagnostics: {} as Record<string, DiagnosticsFileSummary[]>,
   connection: 'connecting' as ConnectionStatus,
   bootstrap: null,
-  projects: [] as Project[],
-  threads: {} as Record<string, Thread>,
+  devices: [] as DeviceEntry[],
+  activeDeviceId: null,
   events: {} as Record<string, ThreadEventRow[]>,
   messages: {} as Record<string, Message[]>,
   settings: null,
@@ -553,7 +570,35 @@ export function createAppStore() {
   return create<AppState>()((set) => ({
     ...initialState,
 
-    setBootstrap: (bootstrap) => set({ bootstrap }),
+    setBootstrap: (bootstrap) =>
+      set((state) => {
+        const id = bootstrap.deviceId ?? localDeviceId(state);
+        const existing = state.devices.find((device) => device.id === id);
+        // A preload that predates the device id seeds the fallback entry. A later
+        // bootstrap carrying the real id moves that data instead of leaving a ghost.
+        const fallback =
+          existing === undefined && bootstrap.deviceId !== undefined && state.devices.length === 1
+            ? state.devices.find((device) => device.id === LOCAL_DEVICE_FALLBACK_ID)
+            : undefined;
+        const source = existing ?? fallback;
+        const local: DeviceEntry = {
+          ...emptyLocalDevice(id, bootstrap),
+          label: source?.label ?? 'This device',
+          projects: source?.projects ?? [],
+          threads: source?.threads ?? {},
+        };
+        const others = state.devices.filter((device) => device.id !== id && device !== fallback);
+        return {
+          bootstrap,
+          devices: [local, ...others],
+          activeDeviceId:
+            state.activeDeviceId === null ||
+            state.activeDeviceId === id ||
+            state.activeDeviceId === fallback?.id
+              ? id
+              : state.activeDeviceId,
+        };
+      }),
 
     setConnection: (connection) => set({ connection }),
 
@@ -565,32 +610,34 @@ export function createAppStore() {
         rpc.request('providers.list', {}),
       ]);
 
-      set({
-        projects,
-        threads: Object.fromEntries(threads.map((thread) => [thread.id, thread])),
+      set((state) => ({
+        ...withLocalDevice(state, (device) => ({
+          ...device,
+          projects,
+          threads: Object.fromEntries(threads.map((thread) => [thread.id, thread])),
+        })),
         settings,
         providers,
-      });
+      }));
     },
 
     upsertProject: (project) =>
-      set((state) => {
-        const index = state.projects.findIndex((entry) => entry.id === project.id);
-        if (index === -1) return { projects: [...state.projects, project] };
-        const projects = state.projects.slice();
-        projects[index] = project;
-        return { projects };
-      }),
+      set((state) =>
+        withLocalDevice(state, (device) => {
+          const index = device.projects.findIndex((entry) => entry.id === project.id);
+          if (index === -1) return { ...device, projects: [...device.projects, project] };
+          const projects = device.projects.slice();
+          projects[index] = project;
+          return { ...device, projects };
+        }),
+      ),
 
     removeProject: (projectId) =>
       set((state) => {
         const removedThreadIds = new Set(
-          Object.values(state.threads)
+          Object.values(localDevice(state).threads)
             .filter((thread) => thread.projectId === projectId)
             .map((thread) => thread.id),
-        );
-        const threads = Object.fromEntries(
-          Object.entries(state.threads).filter(([threadId]) => !removedThreadIds.has(threadId)),
         );
         const events = Object.fromEntries(
           Object.entries(state.events).filter(([threadId]) => !removedThreadIds.has(threadId)),
@@ -609,8 +656,15 @@ export function createAppStore() {
           ? { open: false, activeChildId: null }
           : state.subagentPane;
         return {
-          projects: state.projects.filter((project) => project.id !== projectId),
-          threads,
+          ...withLocalDevice(state, (device) => ({
+            ...device,
+            projects: device.projects.filter((project) => project.id !== projectId),
+            threads: Object.fromEntries(
+              Object.entries(device.threads).filter(
+                ([threadId]) => !removedThreadIds.has(threadId),
+              ),
+            ),
+          })),
           events,
           messages,
           subagents,
@@ -623,14 +677,15 @@ export function createAppStore() {
       }),
 
     upsertThread: (thread) =>
-      set((state) => ({
-        threads: { ...state.threads, [thread.id]: thread },
-      })),
+      set((state) =>
+        withLocalDevice(state, (device) => ({
+          ...device,
+          threads: { ...device.threads, [thread.id]: thread },
+        })),
+      ),
 
     removeThread: (threadId) =>
       set((state) => {
-        const threads = { ...state.threads };
-        delete threads[threadId];
         const events = { ...state.events };
         delete events[threadId];
         const messages = { ...state.messages };
@@ -644,7 +699,11 @@ export function createAppStore() {
         const activeChildId = state.subagentPane.activeChildId;
         const activeChildGone = activeChildId !== null && subagents[activeChildId] === undefined;
         return {
-          threads,
+          ...withLocalDevice(state, (device) => {
+            const threads = { ...device.threads };
+            delete threads[threadId];
+            return { ...device, threads };
+          }),
           events,
           messages,
           subagents,
@@ -666,15 +725,18 @@ export function createAppStore() {
           merged === null ? [...list, event] : [...list.slice(0, -1), merged];
         const next = trimThreadEvents(appended);
 
-        const thread = state.threads[threadId];
-        const threads =
+        const thread = localDevice(state).threads[threadId];
+        const advanced =
           thread && event.seq > thread.lastSeq
-            ? { ...state.threads, [threadId]: { ...thread, lastSeq: event.seq } }
-            : state.threads;
+            ? withLocalDevice(state, (device) => ({
+                ...device,
+                threads: { ...device.threads, [threadId]: { ...thread, lastSeq: event.seq } },
+              }))
+            : null;
 
         return {
           events: { ...state.events, [threadId]: next },
-          threads,
+          ...advanced,
         };
       }),
 
@@ -708,7 +770,29 @@ export function createAppStore() {
         return { providers };
       }),
 
-    setActiveThread: (activeThreadId) => set({ activeThreadId }),
+    setActiveThread: (threadId) =>
+      set((state) => {
+        if (threadId === null) return { activeThreadId: null };
+        // A thread id is qualified by its device: opening one from another device
+        // selects that device so the router and palette resolve it there.
+        const owner = deviceForThread(state.devices, threadId);
+        return {
+          activeThreadId: threadId,
+          ...(owner === undefined ? {} : { activeDeviceId: owner.id }),
+        };
+      }),
+
+    setActiveDevice: (deviceId) =>
+      set((state) => {
+        const device = state.devices.find((entry) => entry.id === deviceId);
+        if (device === undefined) return {};
+        const kept =
+          state.activeThreadId === null ? undefined : device.threads[state.activeThreadId];
+        return {
+          activeDeviceId: device.id,
+          activeThreadId: kept?.id ?? mostRecentlyUpdatedThread(device.threads)?.id ?? null,
+        };
+      }),
 
     subagentStarted: (input) =>
       set((state) => {

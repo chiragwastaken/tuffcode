@@ -21,6 +21,7 @@ import {
 import { useElementSize } from '../../hooks/use-element-size';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { selectThread } from '../../store/device-registry';
 import {
   GOAL_STATE_LABEL,
   REVIEW_VERDICT_TONE,
@@ -129,7 +130,7 @@ export function CouncilBoard({
   const providers = useAppStore((state) => state.providers);
   const goalThreadId = status?.goal.threadId ?? null;
   const goalThread = useAppStore((state) =>
-    goalThreadId === null ? undefined : state.threads[goalThreadId],
+    goalThreadId === null ? undefined : selectThread(state, goalThreadId),
   );
   const plannerModel = useMemo(
     () =>

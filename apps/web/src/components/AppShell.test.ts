@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project, Thread } from '@tuffcode/contracts';
 import type { RpcClient } from '../rpc/client';
 import { useAppStore } from '../store/app-store';
+import { selectProjects, selectThreads, type DeviceEntry } from '../store/device-registry';
 import { reconnectFromShell } from './AppShell';
 
 const PROJECT = {
@@ -37,8 +38,19 @@ function fakeRpc() {
   return { reconnect: vi.fn(), request };
 }
 
+function localDevice(projects: Project[] = [], threads: Record<string, Thread> = {}): DeviceEntry {
+  return {
+    id: 'local',
+    label: 'This device',
+    platform: 'linux',
+    connected: true,
+    projects,
+    threads,
+  };
+}
+
 beforeEach(() => {
-  useAppStore.setState({ projects: [], threads: {} });
+  useAppStore.setState({ bootstrap: null, devices: [], activeDeviceId: null });
 });
 
 describe('reconnectFromShell', () => {
@@ -49,12 +61,12 @@ describe('reconnectFromShell', () => {
 
     expect(rpc.reconnect).toHaveBeenCalledTimes(1);
     expect(rpc.request).toHaveBeenCalledTimes(4);
-    expect(useAppStore.getState().projects).toHaveLength(1);
-    expect(useAppStore.getState().threads['thr_1']).toBeDefined();
+    expect(selectProjects(useAppStore.getState())).toHaveLength(1);
+    expect(selectThreads(useAppStore.getState())['thr_1']).toBeDefined();
   });
 
   it('does not re-fetch when the store already has projects', async () => {
-    useAppStore.setState({ projects: [PROJECT] });
+    useAppStore.setState({ devices: [localDevice([PROJECT])], activeDeviceId: 'local' });
     const rpc = fakeRpc();
 
     await reconnectFromShell(rpc as unknown as Pick<RpcClient, 'reconnect' | 'request'>);

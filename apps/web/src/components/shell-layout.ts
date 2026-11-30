@@ -1,4 +1,4 @@
-import type { Project, Thread } from '@tuffcode/contracts';
+import { resolveActiveDevice, type DeviceEntry } from '../store/device-registry';
 
 /** The part of the titlebar the window controls overlay leaves to the page. */
 export interface TitlebarArea {
@@ -44,8 +44,8 @@ export type RootView =
   | { kind: 'no-threads' };
 
 export interface RootViewInput {
-  projects: Project[];
-  threads: Record<string, Thread>;
+  devices: readonly DeviceEntry[];
+  activeDeviceId: string | null;
   activeThreadId: string | null;
 }
 
@@ -54,7 +54,16 @@ export interface RootViewInput {
  * last opened (or most recently updated) thread when one exists, and a no-threads
  * hint in between. Threads whose project was removed are ignored.
  */
-export function resolveRootView({ projects, threads, activeThreadId }: RootViewInput): RootView {
+export function resolveRootView({
+  devices,
+  activeDeviceId,
+  activeThreadId,
+}: RootViewInput): RootView {
+  // The thread id is qualified by the selected device, so a bare id from another
+  // device never wins here.
+  const device = resolveActiveDevice(devices, activeDeviceId);
+  const projects = device?.projects ?? [];
+  const threads = device?.threads ?? {};
   if (projects.length === 0) return { kind: 'empty-workspace' };
 
   const projectIds = new Set(projects.map((project) => project.id));

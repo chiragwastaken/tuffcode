@@ -5,6 +5,7 @@ import { FolderGit2, MessageSquare, Search, TextSearch } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import { selectProjects, selectThreads } from '../../store/device-registry';
 
 export interface SearchDialogProps {
   open: boolean;
@@ -27,8 +28,8 @@ const DEBOUNCE_MS = 200;
 export function SearchDialog({ open, onOpenChange }: SearchDialogProps) {
   const rpc = useRpc();
   const navigate = useNavigate();
-  const projects = useAppStore((state) => state.projects);
-  const threads = useAppStore((state) => state.threads);
+  const projects = useAppStore(selectProjects);
+  const threads = useAppStore(selectThreads);
   const setActiveThread = useAppStore((state) => state.setActiveThread);
   const [query, setQuery] = useState('');
   const [remote, setRemote] = useState<RpcResult<'threads.search'>>([]);
