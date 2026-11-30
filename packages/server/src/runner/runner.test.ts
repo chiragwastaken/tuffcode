@@ -20,8 +20,9 @@ import { RpcError } from '../errors.js';
 import { planPrompt } from '../prompt/service.js';
 import { createSecretBridge } from '../secrets/bridge.js';
 import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
-import { clearThread } from '../threads.js';
+import { clearThread, COMPACT_KEEP_MESSAGES, compactThread } from '../threads.js';
 import { createRunner, INTERRUPTED_MARKER, recordTurnStart, type Runner } from './runner.js';
+import { HANDOFF_SUMMARY_HEADING } from './turn-options.js';
 
 const ISO = '2026-11-24T10:00:00.000Z';
 
@@ -804,6 +805,40 @@ describe('thread runner', () => {
 
     f.adapter.push({ type: 'turn.finished', turnId, reason: 'complete' });
     await ended;
+  });
+
+  it('replays the compact digest to the model on the next turn', async () => {
+    const f = setup();
+    const base = Date.parse(ISO);
+    for (let index = 0; index < COMPACT_KEEP_MESSAGES + 2; index += 1) {
+      f.ctx.repos.messages.add({
+        id: `msg_t${index}_user`,
+        threadId: 'thr_a',
+        role: 'user',
+        content: index === 0 ? 'folded marker' : `retained marker ${index}`,
+        createdAt: new Date(base + index * 1000).toISOString(),
+      });
+    }
+    const compacted = await compactThread(f.ctx.repos, 'thr_a');
+    expect(compacted).toEqual({ removed: 2, kept: COMPACT_KEEP_MESSAGES });
+    expect(f.ctx.repos.messages.list('thr_a').some((message) => message.role === 'system')).toBe(
+      true,
+    );
+
+    // `/compact` disposes the session, so the next turn starts fresh and rebuilds its
+    // history from the rows that remain. The digest is the only record of the folded
+    // rows, so it must arrive under its own heading.
+    await f.runner.send('thr_a', 'next question');
+
+    const system = f.adapter.sends[0]?.ctx.systemPrompt ?? '';
+    expect(system).toContain(HANDOFF_SUMMARY_HEADING);
+    expect(system).toContain('Compacted 2 earlier messages.');
+    expect(system).toContain('- user: folded marker');
+    expect(system).toContain('- user: retained marker 9');
+    // The folded row is replayed once, through the digest, never as its own line.
+    expect(system.split('folded marker').length - 1).toBe(1);
+    expect(system).not.toContain('- system:');
+    f.adapter.end();
   });
 
   it('does not duplicate the user row when the turn start is replayed', async () => {

@@ -5,6 +5,7 @@ import { isInside } from '@tuffcode/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readStoredAttachment, storeAttachmentBytes } from './attachments/store.js';
 import { addProject } from './projects.js';
+import { buildHandoffDigest, HANDOFF_SUMMARY_HEADING } from './runner/turn-options.js';
 import {
   addTestProvider,
   createTestContext,
@@ -13,6 +14,7 @@ import {
   type TestContext,
 } from './test-support.js';
 import {
+  COMPACT_DIGEST_LIMIT,
   COMPACT_KEEP_MESSAGES,
   clearThread,
   compactThread,
@@ -314,5 +316,250 @@ describe('threads service', () => {
 
     expect(result.removed).toBe(1);
     expect(await readStoredAttachment(id)).toBeNull();
+  });
+
+  it('leaves the digest row a reload reads and never touches the event log', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    for (let index = 0; index < COMPACT_KEEP_MESSAGES + 3; index += 1) {
+      const turnId = `turn_${index}`;
+      ctx.repos.messages.add({
+        id: `msg_${turnId}_user`,
+        threadId: thread.id,
+        role: 'user',
+        content: `prompt ${index}`,
+        createdAt: new Date(base + index * 2).toISOString(),
+      });
+      ctx.repos.messages.add({
+        id: `msg_${turnId}_assistant`,
+        threadId: thread.id,
+        role: 'assistant',
+        content: `answer ${index}`,
+        createdAt: new Date(base + index * 2 + 1).toISOString(),
+      });
+      ctx.repos.events.append(
+        thread.id,
+        'turn.finished',
+        { type: 'turn.finished', turnId, reason: 'complete' },
+        new Date(base + index * 2 + 1).toISOString(),
+      );
+    }
+    const eventsBefore = ctx.repos.events.since(thread.id, 0, 100);
+
+    const result = await compactThread(ctx.repos, thread.id);
+
+    expect(result.removed).toBe(14);
+    const rows = ctx.repos.messages.list(thread.id);
+    // A reload calls messages.list again, so the digest has to be a stored row.
+    expect(rows).toHaveLength(COMPACT_KEEP_MESSAGES + 1);
+    const digest = rows.find((message) => message.role === 'system');
+    expect(digest?.content.startsWith('Compacted 14 earlier messages.')).toBe(true);
+    expect(digest?.content).toContain('- user: prompt 0');
+    expect(digest?.content).not.toContain('- system:');
+    expect(digest?.content).not.toContain('Summary truncated');
+    expect(rows.filter((message) => message.role === 'user').map((message) => message.content)).toEqual([
+      'prompt 7',
+      'prompt 8',
+      'prompt 9',
+      'prompt 10',
+    ]);
+    // The renderer hides the folded turns; the log itself stays append-only.
+    expect(ctx.repos.events.since(thread.id, 0, 100)).toEqual(eventsBefore);
+  });
+
+  it('folds a whole turn when the keep boundary would split it', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    let index = 0;
+    for (const turn of [1, 2, 3, 4]) {
+      for (const role of ['user', 'assistant'] as const) {
+        ctx.repos.messages.add({
+          id: `msg_turn${turn}_${role}`,
+          threadId: thread.id,
+          role,
+          content: `${role} ${turn}`,
+          createdAt: new Date(base + index * 1000).toISOString(),
+        });
+        index += 1;
+      }
+    }
+    ctx.repos.messages.add({
+      id: 'msg_turn5_user',
+      threadId: thread.id,
+      role: 'user',
+      content: 'user 5',
+      createdAt: new Date(base + index * 1000).toISOString(),
+    });
+
+    const result = await compactThread(ctx.repos, thread.id);
+
+    // The naive cut at index 1 would keep turn 1's answer and fold only its prompt,
+    // hiding the answer without any digest line to replace it.
+    expect(result).toEqual({ removed: 2, kept: 7 });
+    const stored = ctx.repos.messages.list(thread.id);
+    const digest = stored.find((message) => message.role === 'system');
+    expect(digest?.content).toContain('- user: user 1');
+    expect(digest?.content).toContain('- assistant: assistant 1');
+    expect(
+      stored.filter((message) => message.role !== 'system').map((message) => message.content),
+    ).toEqual([
+      'user 2',
+      'assistant 2',
+      'user 3',
+      'assistant 3',
+      'user 4',
+      'assistant 4',
+      'user 5',
+    ]);
+  });
+
+  it('carries a previous digest whole into the next compact', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    let index = 0;
+    const addRow = (role: 'user' | 'assistant', content: string, createdAt: number): void => {
+      ctx.repos.messages.add({
+        id: `msg_row${index}_${role}`,
+        threadId: thread.id,
+        role,
+        content,
+        createdAt: new Date(createdAt).toISOString(),
+      });
+      index += 1;
+    };
+    // The marker ends the last folded row, so it can only survive a second compact
+    // if the previous digest is carried whole instead of collapsed to 100 characters.
+    for (let row = 0; row < 20; row += 1) {
+      const tail = row === 11 ? ' TAIL_MARKER' : '';
+      addRow(
+        row % 2 === 0 ? 'user' : 'assistant',
+        `row ${row} ${'z'.repeat(40)}${tail}`,
+        base + row * 1000,
+      );
+    }
+
+    const first = await compactThread(ctx.repos, thread.id);
+    expect(first).toEqual({ removed: 12, kept: 8 });
+    const firstDigest = ctx.repos.messages
+      .list(thread.id)
+      .find((message) => message.role === 'system');
+    if (firstDigest === undefined) throw new Error('first digest missing');
+    expect(firstDigest.content.endsWith('TAIL_MARKER')).toBe(true);
+
+    // Later messages sort after the digest, as real messages written after a compact do.
+    const after = Date.parse(firstDigest.createdAt);
+    for (let row = 0; row < 9; row += 1) {
+      addRow(
+        row % 2 === 0 ? 'user' : 'assistant',
+        `later ${row} ${'w'.repeat(40)}`,
+        after + (row + 1) * 1000,
+      );
+    }
+
+    await compactThread(ctx.repos, thread.id);
+
+    const rows = ctx.repos.messages.list(thread.id);
+    const digests = rows.filter((message) => message.role === 'system');
+    expect(digests).toHaveLength(1);
+    const digest = digests[0]?.content ?? '';
+    expect(digest).toContain('TAIL_MARKER');
+    expect(digest).toContain('Compacted 12 earlier messages.');
+    expect(digest).not.toContain('- system:');
+    expect(digest).not.toContain('Summary truncated');
+    expect(digest.length).toBeLessThanOrEqual(COMPACT_DIGEST_LIMIT);
+
+    // The next fresh session reads the same stored row through the handoff summary.
+    const handoff = buildHandoffDigest(rows) ?? '';
+    expect(handoff).toContain('TAIL_MARKER');
+    expect(handoff).toContain('Compacted 12 earlier messages.');
+  });
+
+  it('keeps one digest when a compact follows a single new turn', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    let index = 0;
+    const addRow = (role: 'user' | 'assistant', content: string, createdAt: number): void => {
+      ctx.repos.messages.add({
+        id: `msg_row${index}_${role}`,
+        threadId: thread.id,
+        role,
+        content,
+        createdAt: new Date(createdAt).toISOString(),
+      });
+      index += 1;
+    };
+    for (let row = 0; row < COMPACT_KEEP_MESSAGES + 2; row += 1) {
+      addRow(row % 2 === 0 ? 'user' : 'assistant', `row ${row}`, base + row * 1000);
+    }
+
+    await compactThread(ctx.repos, thread.id);
+    const firstDigest = ctx.repos.messages
+      .list(thread.id)
+      .find((message) => message.role === 'system');
+    if (firstDigest === undefined) throw new Error('first digest missing');
+
+    // One new turn, written after the digest. The digest sorts last by createdAt, so
+    // the naive cut at `length - COMPACT_KEEP_MESSAGES` keeps it in the tail and the
+    // second compact appends a second digest row, which the renderer replays twice.
+    const after = Date.parse(firstDigest.createdAt);
+    addRow('user', 'next prompt', after);
+    addRow('assistant', 'next answer', after + 1);
+
+    await compactThread(ctx.repos, thread.id);
+
+    const rows = ctx.repos.messages.list(thread.id);
+    expect(rows.filter((message) => message.role === 'system')).toHaveLength(1);
+    const handoff = buildHandoffDigest(rows) ?? '';
+    // One summary section, not one per compact: the previous digest is carried inside.
+    expect(handoff.split(HANDOFF_SUMMARY_HEADING)).toHaveLength(2);
+    expect(handoff).toContain('Compacted 9 earlier messages.');
+    expect(handoff).toContain('Compacted 2 earlier messages.');
+    expect(handoff).not.toContain('- system:');
+  });
+
+  it('marks a digest partial when the carried digest cannot fit', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    const carried = `Compacted 99 earlier messages.\n${'q'.repeat(COMPACT_DIGEST_LIMIT - 40)}`;
+    ctx.repos.messages.add({
+      id: 'msg_old_digest',
+      threadId: thread.id,
+      role: 'system',
+      content: carried,
+      createdAt: new Date(base).toISOString(),
+    });
+    for (let row = 0; row < 10; row += 1) {
+      ctx.repos.messages.add({
+        id: `msg_row${row}_${row % 2 === 0 ? 'user' : 'assistant'}`,
+        threadId: thread.id,
+        role: row % 2 === 0 ? 'user' : 'assistant',
+        content: `row ${row} ${'z'.repeat(40)}`,
+        createdAt: new Date(base + (row + 1) * 1000).toISOString(),
+      });
+    }
+
+    await compactThread(ctx.repos, thread.id);
+
+    const digest = ctx.repos.messages
+      .list(thread.id)
+      .find((message) => message.role === 'system');
+    expect(digest?.content).toContain('Summary truncated');
+    expect(digest?.content.length).toBeLessThanOrEqual(COMPACT_DIGEST_LIMIT);
+  });
+
+  it('treats an empty or short thread as a no-op', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+
+    expect(await compactThread(ctx.repos, thread.id)).toEqual({ removed: 0, kept: 0 });
+
+    ctx.repos.messages.add({
+      id: 'msg_turn_1_user',
+      threadId: thread.id,
+      role: 'user',
+      content: 'only message',
+      createdAt: new Date().toISOString(),
+    });
+    expect(await compactThread(ctx.repos, thread.id)).toEqual({ removed: 0, kept: 1 });
+    expect(ctx.repos.messages.list(thread.id).map((message) => message.role)).toEqual(['user']);
   });
 });

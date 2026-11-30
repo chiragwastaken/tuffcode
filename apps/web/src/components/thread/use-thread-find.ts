@@ -13,7 +13,8 @@ export type FindField =
   | 'tool-output'
   | 'approval'
   | 'notice'
-  | 'subagent';
+  | 'subagent'
+  | 'summary';
 
 /** One literal occurrence of the query in the timeline model. */
 export interface FindMatch {
@@ -112,6 +113,8 @@ function fieldsOf(block: TimelineBlock, ancestors: readonly string[] = []): Fiel
           },
         ];
       });
+    case 'summary':
+      return [{ field: 'summary', text: block.item.text, expandKeys: uniqueKeys(ancestors) }];
     case 'tools':
       return block.tools.flatMap((tool) => {
         const keys = uniqueKeys([...ancestors, block.key, tool.key]);

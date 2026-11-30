@@ -14,6 +14,7 @@ import { updateThread } from '../threads.js';
 import { createRunner, type Runner } from './runner.js';
 import {
   HANDOFF_HEADING,
+  HANDOFF_SUMMARY_HEADING,
   buildHandoffDigest,
   handoffChildren,
   isCouncilThread,
@@ -79,6 +80,32 @@ describe('handoff digest', () => {
     expect(digest).not.toContain('raw output');
     expect(digest).toContain('...');
     expect(digest.length).toBeLessThan(1000);
+  });
+
+  it('replays the compact digest whole under its own heading', () => {
+    const digest =
+      buildHandoffDigest([
+        message('user', 'earlier prompt', 0),
+        message('system', 'Compacted 2 earlier messages.\n- user: folded prompt', 1),
+        message('assistant', 'earlier answer', 2),
+      ]) ?? '';
+    expect(digest).toContain(HANDOFF_SUMMARY_HEADING);
+    expect(digest).toContain('Compacted 2 earlier messages.');
+    expect(digest).toContain('earlier prompt');
+    expect(digest).toContain('earlier answer');
+    // A digest is a section, never a one-line system message row.
+    expect(digest).not.toContain('- system:');
+  });
+
+  it('reserves the newest digest even when the message budget is spent', () => {
+    const messages = [
+      ...Array.from({ length: 20 }, (_, index) =>
+        message('user', `filler ${index} ${'x'.repeat(200)}`, index),
+      ),
+      message('system', 'Compacted 40 earlier messages.\n- user: the only record', 21),
+    ];
+    const digest = buildHandoffDigest(messages, 200) ?? '';
+    expect(digest).toContain('the only record');
   });
 
   it('keeps one line per child so a compaction cannot lose a report', () => {

@@ -110,6 +110,19 @@ export interface SubagentGroupItem {
   children: SubagentItem[];
 }
 
+/**
+ * The digest a compact wrote: a `system` message row that summarizes the prompts and
+ * answers folded out of the transcript. It renders as one card above the rows the
+ * compact kept, and it is display only, so it never reaches the model.
+ */
+export interface SummaryItem {
+  kind: 'summary';
+  key: string;
+  messageId: string;
+  text: string;
+  createdAt: string;
+}
+
 export type TimelineItem =
   | UserItem
   | AssistantItem
@@ -119,7 +132,8 @@ export type TimelineItem =
   | ApprovalItem
   | NoticeItem
   | SubagentItem
-  | SubagentGroupItem;
+  | SubagentGroupItem
+  | SummaryItem;
 
 /**
  * The child fields the timeline reads. A store `SubagentChild` satisfies this, and
@@ -262,6 +276,53 @@ function userItem(message: LocalUserMessage): UserItem {
   };
 }
 
+function summaryItem(message: Message): SummaryItem {
+  return {
+    kind: 'summary',
+    key: `summary-${message.id}`,
+    messageId: message.id,
+    text: message.content,
+    createdAt: message.createdAt,
+  };
+}
+
+/**
+ * Turns whose prompt a compact folded away: they still have events but no user
+ * message row. The digest row is what marks a thread as compacted, so a thread that
+ * never compacted keeps rendering a turn whose row is momentarily missing.
+ *
+ * Only events at or before the newest digest belong to a folded turn. A compact
+ * refuses a live turn, so anything newer was started after the compact and must keep
+ * rendering even while its echo has no turn id yet: the echo is created with
+ * `turnId: null` and learns its turn only from the send response, so an event can
+ * beat that response on the wire.
+ */
+function foldedTurns(
+  events: readonly ThreadEventRow[],
+  users: readonly LocalUserMessage[],
+  digests: readonly Message[],
+  superseded: ReadonlySet<string>,
+): ReadonlySet<string> {
+  const folded = new Set<string>();
+  const compactedAt = digests.reduce(
+    (latest, message) => (message.createdAt > latest ? message.createdAt : latest),
+    '',
+  );
+  if (compactedAt.length === 0) return folded;
+  const prompted = new Set<string>();
+  for (const message of users) {
+    if (message.turnId !== null) prompted.add(message.turnId);
+  }
+  for (const event of events) {
+    const payload = event.payload;
+    if (!('turnId' in payload)) continue;
+    if (superseded.has(payload.turnId)) continue;
+    if (event.createdAt > compactedAt) continue;
+    if (!prompted.has(payload.turnId)) folded.add(payload.turnId);
+  }
+  return folded;
+}
+
 /**
  * The last-resort order for a row that names no turn the replay covers. It only
  * ever compares against events, and only for rows whose turn has no anchor.
@@ -311,6 +372,18 @@ export function groupTimeline({
   const users = mergeUserMessages(persistedUsers, userMessages).filter(
     (message) => message.turnId === null || !superseded.has(message.turnId),
   );
+
+  const digests = messages.filter((message) => message.role === 'system');
+  const folded = foldedTurns(events, users, digests, superseded);
+  // A compact deletes message rows and leaves the event log intact, so the replay
+  // would otherwise render a folded turn's answer and tools without its prompt.
+  const visibleEvents =
+    folded.size === 0
+      ? events
+      : events.filter((event) => {
+          const payload = event.payload;
+          return !('turnId' in payload) || !folded.has(payload.turnId);
+        });
 
   for (const message of users) {
     if (message.turnId === null) {
@@ -400,7 +473,7 @@ export function groupTimeline({
   // event and an assistant row after its turn's last one.
   const firstEventIndex = new Map<string, number>();
   const lastEventIndex = new Map<string, number>();
-  events.forEach((event, index) => {
+  visibleEvents.forEach((event, index) => {
     const payload = event.payload;
     if (!('turnId' in payload)) return;
     if (!firstEventIndex.has(payload.turnId)) firstEventIndex.set(payload.turnId, index);
@@ -411,7 +484,8 @@ export function groupTimeline({
     .filter((message) => message.role === 'user' || message.role === 'assistant')
     .filter((message) => {
       const turnId = turnIdForMessage(message);
-      return turnId === null || !superseded.has(turnId);
+      if (turnId === null) return true;
+      return !superseded.has(turnId) && !folded.has(turnId);
     })
     .toSorted((left, right) => {
       if (left.createdAt === right.createdAt) return left.id.localeCompare(right.id);
@@ -442,7 +516,7 @@ export function groupTimeline({
 
   const entries: (Message | ThreadEventRow)[] = [];
   let nextLoose = 0;
-  for (const [index, event] of events.entries()) {
+  for (const [index, event] of visibleEvents.entries()) {
     while (nextLoose < loose.length) {
       const message = loose[nextLoose];
       if (message === undefined || !precedesEvent(message, event)) break;
@@ -614,12 +688,17 @@ export function groupTimeline({
   }
   for (const message of pending) items.push(userItem(message));
 
-  closeStaleStreaming(items, events, superseded);
+  closeStaleStreaming(items, visibleEvents, superseded);
 
-  return collapseRunningSubagents(
-    collapseToolRuns(placeSubagentItems(items, subagents, events)),
-    threadId,
-  );
+  // The digest summarizes everything before the rows the compact kept, so it sits
+  // above them however its own `createdAt` compares with theirs.
+  return [
+    ...digests.map(summaryItem),
+    ...collapseRunningSubagents(
+      collapseToolRuns(placeSubagentItems(items, subagents, events)),
+      threadId,
+    ),
+  ];
 }
 
 /** Harness tool the parent calls to delegate; its result names the child id. */

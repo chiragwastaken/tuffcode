@@ -19,6 +19,7 @@ import {
   StepsRow,
   SubagentGroupRowBlock,
   SubagentRowBlock,
+  SummaryRow,
   TimelineExpansionProvider,
   TimelineFindProvider,
   ToolGroup,
@@ -109,6 +110,8 @@ function renderBlock(
       return <SubagentRowBlock block={block} />;
     case 'subagent-group':
       return <SubagentGroupRowBlock block={block} />;
+    case 'summary':
+      return <SummaryRow item={block.item} />;
   }
 }
 
