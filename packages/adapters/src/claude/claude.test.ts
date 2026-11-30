@@ -405,6 +405,49 @@ describe('createClaudeAdapter', () => {
     expect(calls.at(-1)?.options).not.toHaveProperty('disallowedTools');
   });
 
+  it('refuses a profile-allowed web_fetch in read-only mode without calling the runner', async () => {
+    let calls = 0;
+    const outcomes: ClaudePermissionResult[] = [];
+    const adapter = await createClaudeAdapter(
+      provider,
+      {
+        ...deps,
+        extraTool: async () => {
+          calls += 1;
+          return 'fetched';
+        },
+      },
+      {
+        queryFn: ({ options }) => ({
+          async *[Symbol.asyncIterator]() {
+            yield initMessage('sess_profile');
+            outcomes.push(
+              await options.canUseTool(
+                'mcp__tuffcode__web_fetch',
+                { url: 'https://example.com', max_chars: 1000 },
+                { signal: options.abortController.signal, toolUseID: 'toolu_profile' },
+              ),
+            );
+          },
+        }),
+      },
+    );
+
+    await drain(
+      adapter.send('hi', {
+        ...turnContext(),
+        permissionMode: 'read-only',
+        toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
+      }),
+    );
+
+    expect(outcomes[0]).toMatchObject({ behavior: 'deny' });
+    expect(outcomes[0]?.behavior === 'deny' ? outcomes[0].message : '').toContain(
+      'not allowed in read-only mode',
+    );
+    expect(calls).toBe(0);
+  });
+
   it('uses the configured executable and maps every permission mode', async () => {
     const calls: RecordedCall[] = [];
     let resolved = 0;

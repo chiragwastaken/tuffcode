@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdapterDeps, AdapterEvent, AdapterLogger, TurnContext } from '@tuffcode/contracts';
+import { SUBAGENT_TOOL_PROFILES } from '@tuffcode/prompt';
 import type { AnthropicMessage, AnthropicRequestBody, MessagesStreamer } from './client.js';
 import { compactHistory, mapStopReason, runTurn } from './loop.js';
 import { createToolSessionState } from '../openai/tools.js';
@@ -922,6 +923,50 @@ describe('runTurn', () => {
     );
 
     expect(client.requests[0]?.toolOptions?.extra).toBe(false);
+  });
+
+  it('refuses a profile-allowed web_fetch in read-only mode without calling the runner', async () => {
+    let calls = 0;
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async () => {
+        calls += 1;
+        return 'fetched';
+      },
+    };
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          {
+            id: 'toolu_web',
+            name: 'web_fetch',
+            args: { url: 'https://example.com', max_chars: 1000 },
+          },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'read-only',
+          toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: true });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain(
+      'not allowed in read-only mode',
+    );
+    expect(calls).toBe(0);
   });
 });
 

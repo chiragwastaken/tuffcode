@@ -823,7 +823,7 @@ describe('tool profile', () => {
     await expect(readFile(join(root, 'src/a.ts'), 'utf8')).rejects.toThrow();
   });
 
-  it('runs a write inside the profile without asking', async () => {
+  it('asks before a profile-allowed write in ask mode', async () => {
     let approvals = 0;
     const client = new FakeClient([streamOf(writePayload('docs/a.md')), streamOf(stop())]);
     const events = await collect(
@@ -842,8 +842,51 @@ describe('tool profile', () => {
     );
     const finished = events.find((event) => event.type === 'tool.finished');
     expect(finished).toMatchObject({ isError: false });
-    expect(approvals).toBe(0);
+    expect(approvals).toBe(1);
     expect(await readFile(join(root, 'docs/a.md'), 'utf8')).toBe('body');
+  });
+
+  it('refuses a profile-allowed web_fetch in read-only mode without calling the runner', async () => {
+    let calls = 0;
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async () => {
+        calls += 1;
+        return 'fetched';
+      },
+    };
+    const client = new FakeClient([
+      streamOf(
+        multiToolCallPayload([
+          {
+            id: 'call_web',
+            name: 'web_fetch',
+            args: { url: 'https://example.com', max_chars: 1000 },
+          },
+        ]),
+      ),
+      streamOf(stop()),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'read-only',
+          toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: true });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain(
+      'not allowed in read-only mode',
+    );
+    expect(calls).toBe(0);
   });
 });
 

@@ -138,9 +138,9 @@ function planToolCall(
       decision: null,
     };
   }
-  // A child's profile is the outer boundary and its verdict is final: a profile-allowed
-  // call must not become an approval, because nothing answers a child's approval.
-  const profiled = ctx.toolProfile !== undefined;
+  // A child's profile is the outer boundary, but it is not the whole ladder: a
+  // profile-allowed call still follows the permission mode, so read-only refuses
+  // whatever the profile says and a profile-forbidden call refuses in every mode.
   if (ctx.toolProfile !== undefined) {
     const verdict = profileAllows(name, args ?? {}, ctx.toolProfile, ctx.cwd);
     if (!verdict.allowed) {
@@ -154,9 +154,9 @@ function planToolCall(
   }
   let decision: PermissionDecision;
   if (name === SUBAGENT_TOOL_NAME) {
-    decision = profiled ? 'allow' : classifySubagentTool(ctx.permissionMode, args ?? {});
+    decision = classifySubagentTool(ctx.permissionMode, args ?? {});
   } else if (isExtraToolName(name)) {
-    decision = profiled ? 'allow' : classifyExtraTool(name, args ?? {}, ctx.permissionMode);
+    decision = classifyExtraTool(name, args ?? {}, ctx.permissionMode);
   } else if (!isToolName(name)) {
     return {
       args,
@@ -172,7 +172,7 @@ function planToolCall(
       decision: null,
     };
   } else {
-    decision = profiled ? 'allow' : classifyTool(name, args ?? {}, ctx.permissionMode);
+    decision = classifyTool(name, args ?? {}, ctx.permissionMode);
   }
   if (decision === 'deny') {
     return {

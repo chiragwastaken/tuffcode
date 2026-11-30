@@ -238,21 +238,29 @@ class ClaudeAdapter implements AdapterSession {
           ...(ctx.permissionMode === 'full-auto' ? { allowDangerouslySkipPermissions: true } : {}),
           ...(disallowed.length > 0 ? { disallowedTools: disallowed } : {}),
           canUseTool: (toolName, input, options) => {
-            // A child's profile decides first: a refused call never reaches the approval
-            // path, and an allowed one runs, because nothing answers a child's approval.
+            // A child's profile decides first, but it is not the whole ladder: a
+            // profile-allowed Tuffcode tool still follows the permission mode, so
+            // read-only refuses whatever the profile says.
+            let profileChecked = false;
             if (ctx.toolProfile !== undefined) {
               const mapped = claudeHarnessToolName(toolName);
               if (mapped !== null) {
+                profileChecked = true;
                 const verdict = profileAllows(mapped, input, ctx.toolProfile, ctx.cwd);
                 if (!verdict.allowed) {
                   return Promise.resolve({ behavior: 'deny' as const, message: verdict.reason });
                 }
-                return Promise.resolve({ behavior: 'allow' as const });
               }
             }
             // Tuffcode's own tools follow the harness ladder: reads and the task list
             // never ask, spawning and stopping children do in ask mode.
             const decision = classifyTuffcodeTool(toolName, input, ctx.permissionMode);
+            if (decision === null) {
+              // A profile-checked vendor built-in has no Tuffcode classifier, so its
+              // profile verdict is the only rule that applies.
+              if (profileChecked) return Promise.resolve({ behavior: 'allow' as const });
+              return this.requestApproval(turn, queue, toolName, input, options);
+            }
             if (decision === 'allow') return Promise.resolve({ behavior: 'allow' as const });
             if (decision === 'deny') {
               return Promise.resolve({
