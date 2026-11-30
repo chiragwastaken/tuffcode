@@ -158,6 +158,25 @@ async function waitFor<T>(probe: () => T | undefined, label = 'condition'): Prom
   throw new Error(`timed out waiting for ${label}`);
 }
 
+/**
+ * Like `waitFor`, but yields to the timer queue. The retry backoff is a real timeout,
+ * and a microtask-only loop would starve it.
+ */
+async function waitForTimer<T>(probe: () => T | undefined, label = 'condition'): Promise<T> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    const value = probe();
+    if (value !== undefined) return value;
+    // The package targets ES2023, which has no Promise.withResolvers.
+    let resolve!: () => void;
+    const tick = new Promise<void>((done) => {
+      resolve = done;
+    });
+    setTimeout(resolve, 10);
+    await tick;
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
 async function openSession(
   deps: AdapterDeps = makeDeps(),
 ): Promise<{ fake: FakeChild; session: AdapterSession }> {
@@ -864,6 +883,129 @@ describe('dynamic tools', () => {
       output: expect.stringContaining('todo: 1 pending'),
       isError: false,
     });
+
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('retries a transient subagent spawn twice, then answers the success', async () => {
+    let attempts = 0;
+    const spawnSubagent = vi.fn(async () => {
+      attempts += 1;
+      if (attempts <= 2) throw new Error('worktree creation failed');
+      return { childId: 'sub_1', status: 'running' as const };
+    });
+    const { fake, session } = await openSession(makeToolDeps({ spawnSubagent }));
+    const ctx = makeContext('turn-1', {
+      permissionMode: 'full-auto',
+      toolOptions: ALL_TOOL_OPTIONS,
+    });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    await answerThreadAndTurn(fake, threadFrame);
+
+    fake.stdout.write(
+      frame({
+        id: 903,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          callId: 'call_12',
+          tool: 'subagent',
+          arguments: { action: 'spawn', type: 'explorer', task: 'map the repo' },
+        },
+      }),
+    );
+    const response = await waitForTimer(() => fake.writes.find((entry) => entry.id === 903));
+
+    expect(response.result).toMatchObject({
+      contentItems: [{ type: 'inputText', text: expect.stringContaining('subagent sub_1') }],
+      success: true,
+    });
+    expect(spawnSubagent).toHaveBeenCalledTimes(3);
+    expect(attempts).toBe(3);
+
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('answers a refused subagent spawn after one attempt', async () => {
+    const spawnSubagent = vi.fn(async () => {
+      const error = new Error('subagents cannot spawn their own subagents');
+      Object.assign(error, { code: 'permission-denied' });
+      throw error;
+    });
+    const { fake, session } = await openSession(makeToolDeps({ spawnSubagent }));
+    const ctx = makeContext('turn-1', {
+      permissionMode: 'full-auto',
+      toolOptions: ALL_TOOL_OPTIONS,
+    });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    await answerThreadAndTurn(fake, threadFrame);
+
+    fake.stdout.write(
+      frame({
+        id: 904,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          callId: 'call_13',
+          tool: 'subagent',
+          arguments: { action: 'spawn', type: 'explorer', task: 'map the repo' },
+        },
+      }),
+    );
+    const response = await waitFor(() => fake.writes.find((entry) => entry.id === 904));
+
+    expect(response.result).toEqual({
+      errorMessage: 'subagents cannot spawn their own subagents',
+      success: false,
+    });
+    expect(spawnSubagent).toHaveBeenCalledTimes(1);
+
+    await finishTurn(fake, turn);
+    await session.dispose();
+  });
+
+  it('stops retrying a dynamic tool when the turn is aborted', async () => {
+    const controller = new AbortController();
+    let attempts = 0;
+    const spawnSubagent = vi.fn(async () => {
+      attempts += 1;
+      controller.abort();
+      throw new Error('worktree creation failed');
+    });
+    const { fake, session } = await openSession(makeToolDeps({ spawnSubagent }));
+    const ctx = makeContext('turn-1', {
+      permissionMode: 'full-auto',
+      toolOptions: ALL_TOOL_OPTIONS,
+      signal: controller.signal,
+    });
+    const { turn, threadFrame } = await startTurn(fake, session, ctx);
+    await answerThreadAndTurn(fake, threadFrame);
+
+    fake.stdout.write(
+      frame({
+        id: 905,
+        method: 'item/tool/call',
+        params: {
+          threadId: 'th_1',
+          turnId: 'codex-turn-1',
+          callId: 'call_14',
+          tool: 'subagent',
+          arguments: { action: 'spawn', type: 'explorer', task: 'map the repo' },
+        },
+      }),
+    );
+    const response = await waitFor(() => fake.writes.find((entry) => entry.id === 905));
+
+    expect(response.result).toEqual({
+      errorMessage: 'worktree creation failed',
+      success: false,
+    });
+    expect(spawnSubagent).toHaveBeenCalledTimes(1);
+    expect(attempts).toBe(1);
 
     await finishTurn(fake, turn);
     await session.dispose();

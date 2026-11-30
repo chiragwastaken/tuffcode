@@ -118,6 +118,26 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * The codes a server port raises for a refusal or a validation failure (the shared
+ * `RpcErrorCode` set). Those are the model's or the user's to resolve, so a retry cannot
+ * change the answer. Any other thrown value is an execution failure a retry may clear.
+ */
+const PORT_REFUSAL_CODES: Readonly<Record<string, true>> = {
+  unauthorized: true,
+  'bad-request': true,
+  'not-found': true,
+  conflict: true,
+  'permission-denied': true,
+  internal: true,
+};
+
+function isPortRefusal(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === 'string' && PORT_REFUSAL_CODES[code] === true;
+}
+
 function requireString(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.length === 0) {
     throw new Error(field + ' must be a non-empty string');
@@ -1252,7 +1272,7 @@ async function subagentTool(
       });
       return ok(capOutput(output));
     } catch (error) {
-      return fail(errorMessage(error));
+      return fail(errorMessage(error), !isPortRefusal(error));
     }
   }
   if (deps.spawnSubagent === undefined) {
@@ -1281,7 +1301,9 @@ async function subagentTool(
       `subagent ${spawned.childId} (${args.type}) ${spawned.status}. Call subagent with action wait to collect its summary, status to check progress, or message to steer it.`,
     );
   } catch (error) {
-    return fail(errorMessage(error));
+    // A port refusal (nested spawn, read-only turn, no owning thread) is final; a raw
+    // execution failure such as a worktree or database error is worth another attempt.
+    return fail(errorMessage(error), !isPortRefusal(error));
   }
 }
 

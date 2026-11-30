@@ -1338,3 +1338,89 @@ describe('post-write diagnostics', () => {
     expect(calls).toBe(0);
   });
 });
+
+describe('subagent tool retryability', () => {
+  function refusal(message: string, code: string): Error {
+    const error = new Error(message);
+    Object.assign(error, { code });
+    return error;
+  }
+
+  it('marks a raw spawn failure retryable', async () => {
+    const withPort: AdapterDeps = {
+      ...deps,
+      spawnSubagent: async () => {
+        throw new Error('worktree creation failed');
+      },
+    };
+
+    const result = await executeTool(
+      'subagent',
+      { action: 'spawn', type: 'explorer', task: 'map the repo' },
+      context(),
+      createToolSessionState(),
+      withPort,
+    );
+
+    expect(result).toEqual({ output: 'worktree creation failed', isError: true, retryable: true });
+  });
+
+  it('does not mark a port refusal retryable', async () => {
+    const withPort: AdapterDeps = {
+      ...deps,
+      spawnSubagent: async () => {
+        throw refusal('subagents cannot spawn their own subagents', 'permission-denied');
+      },
+    };
+
+    const result = await executeTool(
+      'subagent',
+      { action: 'spawn', type: 'explorer', task: 'map the repo' },
+      context(),
+      createToolSessionState(),
+      withPort,
+    );
+
+    expect(result).toEqual({
+      output: 'subagents cannot spawn their own subagents',
+      isError: true,
+    });
+  });
+
+  it('marks a raw control failure retryable and a refusal final', async () => {
+    const raw: AdapterDeps = {
+      ...deps,
+      subagentControl: async () => {
+        throw new Error('child process is not reachable');
+      },
+    };
+    const refused: AdapterDeps = {
+      ...deps,
+      subagentControl: async () => {
+        throw refusal('no such child: sub_9', 'not-found');
+      },
+    };
+
+    const retryable = await executeTool(
+      'subagent',
+      { action: 'status', id: 'sub_9' },
+      context(),
+      createToolSessionState(),
+      raw,
+    );
+    const final = await executeTool(
+      'subagent',
+      { action: 'status', id: 'sub_9' },
+      context(),
+      createToolSessionState(),
+      refused,
+    );
+
+    expect(retryable).toEqual({
+      output: 'child process is not reachable',
+      isError: true,
+      retryable: true,
+    });
+    expect(final).toEqual({ output: 'no such child: sub_9', isError: true });
+  });
+});
