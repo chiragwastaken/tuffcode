@@ -40,6 +40,7 @@ import { CommandPalette } from './menu/CommandPalette';
 import { MenuProvider } from './menu/Menu';
 import { useNotifications } from './notifications/use-notifications';
 import { DockToolbar } from './shell/DockToolbar';
+import { WindowControls } from './shell/WindowControls';
 import { Sidebar } from './sidebar/Sidebar';
 import { ThreadActionDialogs } from './thread/thread-action-dialogs';
 import { ThreadModeSwitch } from './thread/ThreadModeSwitch';
@@ -427,6 +428,7 @@ export function AppShell() {
                 <Settings strokeWidth={1.75} />
               </Link>
             )}
+            <WindowControls />
           </div>
         </header>
 

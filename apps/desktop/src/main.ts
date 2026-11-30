@@ -10,6 +10,7 @@ import {
   Notification,
   powerSaveBlocker,
   shell,
+  type IpcMainInvokeEvent,
   type OpenDialogOptions,
 } from 'electron';
 import { dbPath, serverJsonPath, tuffcodeHome } from '@tuffcode/shared';
@@ -25,6 +26,9 @@ import {
   PICK_FILE_CHANNEL,
   PICK_FOLDER_CHANNEL,
   SET_THEME_CHANNEL,
+  WINDOW_CLOSE_CHANNEL,
+  WINDOW_MINIMIZE_CHANNEL,
+  WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
   attachSecretBridge,
   createRetainer,
   deliverNotification,
@@ -195,6 +199,11 @@ const notificationDelivery: NotificationDelivery = {
   },
 };
 
+function windowFromEvent(event: IpcMainInvokeEvent): BrowserWindow | null {
+  const window = BrowserWindow.fromWebContents(event.sender);
+  return window === null || window.isDestroyed() ? null : window;
+}
+
 function registerIpcHandlers(): void {
   ipcMain.handle(BOOTSTRAP_CHANNEL, (): BootstrapInfo => {
     if (bootstrap === null) throw new Error('The Tuffcode server is not ready yet.');
@@ -283,6 +292,23 @@ function registerIpcHandlers(): void {
       BrowserWindow.getFocusedWindow() ?? BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
     if (target === null || target.isDestroyed()) return;
     applyThemeChrome(target, resolved);
+  });
+
+  // Caption controls for the frameless window; each handler resolves after the window
+  // transition so the renderer can keep the button disabled meanwhile.
+  ipcMain.handle(WINDOW_MINIMIZE_CHANNEL, (event): void => {
+    windowFromEvent(event)?.minimize();
+  });
+
+  ipcMain.handle(WINDOW_TOGGLE_MAXIMIZE_CHANNEL, (event): void => {
+    const target = windowFromEvent(event);
+    if (target === null) return;
+    if (target.isMaximized()) target.unmaximize();
+    else target.maximize();
+  });
+
+  ipcMain.handle(WINDOW_CLOSE_CHANNEL, (event): void => {
+    windowFromEvent(event)?.close();
   });
 }
 
