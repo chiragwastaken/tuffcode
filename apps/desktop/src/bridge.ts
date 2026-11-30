@@ -1,5 +1,5 @@
 import type { Logger } from '@tuffcode/shared';
-import type { SecretStore } from './secrets';
+import type { SecretStatus, SecretStore } from './secrets';
 
 export interface BootstrapInfo {
   port: number;
@@ -7,6 +7,8 @@ export interface BootstrapInfo {
   version: string;
   platform: string;
   home: string;
+  /** Backend and remedy for the secret store; never contains a secret value. */
+  secrets: SecretStatus;
 }
 
 export type Theme = 'dark' | 'light' | 'system';
@@ -29,6 +31,17 @@ export interface NotifyRequest {
   silent?: boolean;
 }
 
+/**
+ * What the renderer reports for the tray. Ids and booleans only: the tray never needs a
+ * path, a URL or a secret, and the main process resolves the pairing link itself.
+ */
+export interface TrayReport {
+  runningThreadIds: string[];
+  keepInTray: boolean;
+  remoteEnabled: boolean;
+  awaitingApproval: boolean;
+}
+
 /** The options one notification is constructed with. */
 export interface NotificationShowOptions {
   title: string;
@@ -39,14 +52,28 @@ export interface NotificationShowOptions {
 /** The Electron surface needed to deliver one notification; faked in tests. */
 export interface NotificationDelivery {
   isSupported(): boolean;
-  /** Constructs the notification, wires its click to `route`, and shows it. */
-  show(options: NotificationShowOptions, route: string | undefined): void;
+  /**
+   * Constructs the notification, wires its click to `route`, shows it, and resolves once
+   * the daemon reports `show` or `failed`. The implementation must keep the object alive
+   * until `close` or `click`, because the libnotify action handler dies with it.
+   */
+  show(
+    options: NotificationShowOptions,
+    route: string | undefined,
+  ): Promise<NotificationShowOutcome>;
+}
+
+/** What the daemon said about one notification. */
+export interface NotificationShowOutcome {
+  shown: boolean;
+  error?: string;
 }
 
 /**
- * What actually happened to a test notification. `shown` means the notification was
- * constructed and `show()` returned; it does not mean a banner became visible,
- * because Windows Focus Assist and quiet hours can still suppress it.
+ * What actually happened to a test notification. `shown` means the daemon emitted its
+ * show event; it does not mean the user saw a banner, because Windows Focus Assist and
+ * quiet hours can still suppress it. A missing or failing daemon resolves `shown: false`
+ * with its error.
  */
 export interface NotifyTestResult {
   supported: boolean;
@@ -75,6 +102,14 @@ export interface TuffcodeBridge {
   notifyTest(request: NotifyRequest): Promise<NotifyTestResult>;
   setKeepAwake(on: boolean): void;
   openExternal(url: string): void;
+  /** Caption controls for frameless windows; each resolves once the window changed. */
+  minimizeWindow(): Promise<void>;
+  toggleMaximizeWindow(): Promise<void>;
+  closeWindow(): Promise<void>;
+  /** Tray state from the renderer; ids and booleans only, never paths or secrets. */
+  reportTrayState(report: TrayReport): void;
+  /** Main asks the renderer to interrupt every running turn. */
+  onTrayStopAll(callback: (threadIds: string[]) => void): () => void;
 }
 
 export const BOOTSTRAP_CHANNEL = 'bootstrap:get';
@@ -87,6 +122,11 @@ export const NOTIFY_TEST_CHANNEL = 'notify:test';
 export const KEEP_AWAKE_CHANNEL = 'power:keep-awake';
 export const OPEN_EXTERNAL_CHANNEL = 'shell:open-external';
 export const PICK_FILE_CHANNEL = 'dialog:pick-file';
+export const WINDOW_MINIMIZE_CHANNEL = 'window:minimize';
+export const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'window:toggle-maximize';
+export const WINDOW_CLOSE_CHANNEL = 'window:close';
+export const TRAY_STATE_CHANNEL = 'tray:state';
+export const TRAY_STOP_ALL_CHANNEL = 'tray:stop-all';
 
 /** Menu action prefix for a notification click: the renderer navigates to the rest. */
 export const NAVIGATE_ACTION_PREFIX = 'navigate:';
@@ -116,21 +156,50 @@ export function parseNotifyRequest(value: unknown): NotifyRequest | null {
   };
 }
 
+/** Thread ids are short and opaque; the tray only needs the list, not anything else. */
+const TRAY_THREAD_ID = /^[A-Za-z0-9_-]{1,120}$/;
+const MAX_TRAY_RUNS = 200;
+
 /**
- * Delivers one already-validated notification and reports what happened. The click
+ * Validates a tray report from the renderer. Booleans default to false when absent, and
+ * a malformed or oversized id list is rejected so the tray menu cannot be flooded.
+ */
+export function parseTrayReport(value: unknown): TrayReport | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const ids = record['runningThreadIds'];
+  if (!Array.isArray(ids) || ids.length > MAX_TRAY_RUNS) return null;
+  if (!ids.every((id): id is string => typeof id === 'string' && TRAY_THREAD_ID.test(id))) {
+    return null;
+  }
+  return {
+    runningThreadIds: ids,
+    keepInTray: record['keepInTray'] === true,
+    remoteEnabled: record['remoteEnabled'] === true,
+    awaitingApproval: record['awaitingApproval'] === true,
+  };
+}
+
+/**
+ * Delivers one already-validated notification and reports what the daemon did. The click
  * route is forwarded untouched; only `parseNotifyRequest` may produce one.
  */
-export function deliverNotification(
+export async function deliverNotification(
   request: NotifyRequest,
   delivery: NotificationDelivery,
-): NotifyTestResult {
+): Promise<NotifyTestResult> {
   if (!delivery.isSupported()) return { supported: false, shown: false };
   try {
-    delivery.show(
+    const outcome = await delivery.show(
       { title: request.title, body: request.body, silent: request.silent === true },
       request.route,
     );
-    return { supported: true, shown: true };
+    if (outcome.shown) return { supported: true, shown: true };
+    return {
+      supported: true,
+      shown: false,
+      ...(outcome.error === undefined ? {} : { error: outcome.error }),
+    };
   } catch (error) {
     return {
       supported: true,
@@ -138,6 +207,42 @@ export function deliverNotification(
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+export interface Retainer<T> {
+  /** Keeps `value` alive and returns its id; the oldest entry is evicted past `limit`. */
+  retain(value: T): number;
+  release(id: number): void;
+  size(): number;
+}
+
+/**
+ * Bounded strong references for native-backed objects. Electron binds a notification's
+ * libnotify action handler to the C++ object and disconnects it in the destructor, so a
+ * collected Notification drops its click.
+ */
+export function createRetainer<T>(limit: number): Retainer<T> {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error('the retainer limit must be a positive integer');
+  }
+  const entries = new Map<number, T>();
+  let nextId = 0;
+  return {
+    retain(value) {
+      nextId += 1;
+      entries.set(nextId, value);
+      while (entries.size > limit) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+      return nextId;
+    },
+    release(id) {
+      entries.delete(id);
+    },
+    size: () => entries.size,
+  };
 }
 
 /** Only web links leave the app; file:, javascript: and custom schemes are refused. */
@@ -206,6 +311,35 @@ const MISSING_KEY_ERROR = 'The secret request is missing its key.';
 const MISSING_VALUE_ERROR = 'The secret request is missing its value.';
 const GET_FAILED_ERROR = 'The secret could not be read.';
 const SET_FAILED_ERROR = 'The secret could not be stored.';
+const TIMEOUT_ERROR = 'The secret store did not answer in time. Unlock the keyring and try again.';
+const SECRET_TIMEOUT_MS = 15_000;
+
+/** Resolves with `work`, or rejects with the timeout error without blocking the loop. */
+function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  const timer = setTimeout(() => {
+    reject(new Error(TIMEOUT_ERROR));
+  }, timeoutMs);
+  timer.unref();
+  void work.then(
+    (value) => {
+      clearTimeout(timer);
+      resolve(value);
+    },
+    (error: unknown) => {
+      clearTimeout(timer);
+      reject(error);
+    },
+  );
+  return promise;
+}
+
+function failureReply(id: string, error: unknown, fallback: string): SecretReply {
+  if (error instanceof Error && error.message === TIMEOUT_ERROR) {
+    return { id, ok: false, error: TIMEOUT_ERROR };
+  }
+  return { id, ok: false, error: fallback };
+}
 
 function readId(message: unknown): string | null {
   if (typeof message !== 'object' || message === null || Array.isArray(message)) return null;
@@ -222,23 +356,24 @@ function unavailableReply(
   secretStore: SecretStore,
   logger: SecretBridgeLogger | undefined,
 ): SecretReply | null {
-  let available: boolean;
+  let status: SecretStatus;
   try {
-    available = secretStore.available();
+    status = secretStore.status();
   } catch {
-    available = false;
+    status = { available: false, backend: 'unknown', error: UNAVAILABLE_ERROR };
   }
-  if (available) return null;
-  logger?.warn('refused a secret request because OS encryption is unavailable', { id });
-  return { id, ok: false, error: UNAVAILABLE_ERROR };
+  if (status.available) return null;
+  logger?.warn('refused a secret request because the secret backend is unavailable', { id });
+  return { id, ok: false, error: status.error ?? UNAVAILABLE_ERROR };
 }
 
-function resolveRequest(
+async function resolveRequest(
   id: string,
   message: Record<string, unknown>,
   secretStore: SecretStore,
   logger: SecretBridgeLogger | undefined,
-): SecretReply {
+  timeoutMs: number,
+): Promise<SecretReply> {
   const { type } = message;
 
   if (type === 'secret.get') {
@@ -251,11 +386,11 @@ function resolveRequest(
     if (unavailable !== null) return unavailable;
 
     try {
-      const value = secretStore.get(key);
+      const value = await withTimeout(secretStore.getAsync(key), timeoutMs);
       return value === undefined ? { id, ok: true } : { id, ok: true, value };
     } catch (error) {
       logger?.warn('secret read failed', { id, error: errorName(error) });
-      return { id, ok: false, error: GET_FAILED_ERROR };
+      return failureReply(id, error, GET_FAILED_ERROR);
     }
   }
 
@@ -270,11 +405,11 @@ function resolveRequest(
     if (unavailable !== null) return unavailable;
 
     try {
-      secretStore.set(key, value);
+      await withTimeout(secretStore.setAsync(key, value), timeoutMs);
       return { id, ok: true };
     } catch (error) {
       logger?.warn('secret write failed', { id, error: errorName(error) });
-      return { id, ok: false, error: SET_FAILED_ERROR };
+      return failureReply(id, error, SET_FAILED_ERROR);
     }
   }
 
@@ -287,19 +422,26 @@ function resolveRequest(
  * are accepted; everything else is answered with `ok: false`. Values are never logged and
  * never echoed back, and no reply is sent for a message that has no usable id.
  */
-export function handleChildMessage(
+export async function handleChildMessage(
   child: SecretBridgeChild,
   message: unknown,
   secretStore: SecretStore,
   logger?: SecretBridgeLogger,
-): SecretReply | null {
+  timeoutMs = SECRET_TIMEOUT_MS,
+): Promise<SecretReply | null> {
   const id = readId(message);
   if (id === null) {
     logger?.warn('ignored a secret message without a usable id');
     return null;
   }
 
-  const reply = resolveRequest(id, message as Record<string, unknown>, secretStore, logger);
+  const reply = await resolveRequest(
+    id,
+    message as Record<string, unknown>,
+    secretStore,
+    logger,
+    timeoutMs,
+  );
   try {
     // Electron's utilityProcess message port has no targetOrigin; the rule targets window.postMessage.
     // oxlint-disable-next-line unicorn/require-post-message-target-origin
@@ -317,6 +459,10 @@ export function attachSecretBridge(
   logger?: SecretBridgeLogger,
 ): void {
   host.on('message', (message) => {
-    handleChildMessage(host, message, secretStore, logger);
+    // The reply is posted when the async store call settles; other messages and IPC
+    // keep running while a locked keyring prompt is open.
+    void handleChildMessage(host, message, secretStore, logger).catch((error: unknown) => {
+      logger?.warn('secret request failed', { error: errorName(error) });
+    });
   });
 }

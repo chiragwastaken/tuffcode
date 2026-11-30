@@ -27,6 +27,7 @@ const KEYS = ['updateChannel', 'checkUpdatesOnStart'] as const;
 const CHANNEL_OPTIONS: readonly SelectOption[] = [
   { value: 'stable', label: 'Stable' },
   { value: 'beta', label: 'Beta' },
+  { value: 'nightly', label: 'Nightly' },
 ];
 
 const RELEASE_NOTES_URL = 'https://github.com/tuffcode-net/tuffcode/releases';
@@ -80,7 +81,7 @@ export function UpdatesSection() {
           <SettingsRow
             label="Channel"
             htmlFor="updates-channel"
-            description="Stable installs published releases only. Beta also installs prerelease builds, which may be unfinished."
+            description="Stable installs published releases only. Beta also installs prerelease builds. Nightly follows every build, and those builds may be broken."
           >
             <Select
               id="updates-channel"
@@ -113,6 +114,16 @@ export function UpdatesSection() {
             </label>
           </SettingsRow>
         </div>
+
+        {channel === 'nightly' ? (
+          <p
+            data-testid="updates-nightly-warning"
+            className="border-t border-border px-4 py-3 text-xs leading-5 text-warning-foreground"
+          >
+            Nightly builds may be broken. Switch back to Stable to be offered the next stable
+            release again.
+          </p>
+        ) : null}
       </Card>
 
       <Card>

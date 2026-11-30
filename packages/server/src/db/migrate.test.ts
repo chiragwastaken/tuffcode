@@ -23,7 +23,7 @@ describe('db migrations', () => {
       const versions = db.prepare('SELECT version FROM schema_migrations').all();
       expect(versions).toHaveLength(expected.length);
       expect(versions.map((row) => row['version'])).toEqual(expected);
-      expect(expected.at(-1)).toBe(18);
+      expect(expected.at(-1)).toBe(21);
 
       expect(db.prepare('PRAGMA journal_mode').get()?.['journal_mode']).toBe('wal');
       expect(db.prepare('PRAGMA foreign_keys').get()?.['foreign_keys']).toBe(1);
@@ -56,6 +56,8 @@ describe('db migrations', () => {
         'subagents',
         'subagent_reports',
         'mcp_servers',
+        'turn_usage',
+        'peers',
       ]) {
         expect(tables).toContain(table);
       }
@@ -263,8 +265,17 @@ describe('db migrations', () => {
         'old comment',
         now,
       );
+      insert(
+        'INSERT INTO checkpoints (id, thread_id, ref, label, commit_sha, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        'ckp_old',
+        'thr_old',
+        'refs/tuffcode/thr_old/ckp_old',
+        'old checkpoint',
+        'abc123',
+        now,
+      );
 
-      expect(migrate(db)).toEqual([12, 13, 14, 15, 16, 17, 18]);
+      expect(migrate(db)).toEqual([12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
       // A second start must be a no-op, not a re-run that fails on an existing column.
       expect(migrate(db)).toEqual([]);
 
@@ -273,10 +284,17 @@ describe('db migrations', () => {
         id: 'thr_old',
         title: 'Old thread',
       });
-      expect(db.prepare('SELECT content, attachments FROM messages').get()).toEqual({
+      expect(db.prepare('SELECT content, attachments, turn_id FROM messages').get()).toEqual({
         content: 'old prompt',
         attachments: null,
+        turn_id: null,
       });
+      expect(db.prepare('SELECT turn_id FROM checkpoints').get()).toEqual({ turn_id: null });
+      const repos = createRepos(db);
+      expect(repos.messages.list('thr_old').map((message) => message.turnId)).toEqual([null]);
+      // The turn row predates linkage, so its old prompt is never attributed to it.
+      expect(repos.messages.listByTurn('thr_old', 'turn_old')).toEqual([]);
+      expect(repos.checkpoints.list('thr_old').map((entry) => entry.turnId)).toEqual([null]);
       expect(db.prepare('SELECT delivered_at FROM review_comments').get()).toEqual({
         delivered_at: null,
       });
@@ -323,7 +341,14 @@ describe('db migrations', () => {
       const now = new Date().toISOString();
       const remoteMigration = MIGRATIONS.find((entry) => entry.name === 'remote-access');
       if (remoteMigration === undefined) throw new Error('the remote migration is missing');
-      for (const migration of MIGRATIONS.filter((entry) => entry.name !== 'remote-access')) {
+      const turnLinkage = MIGRATIONS.find((entry) => entry.name === 'turn-linkage');
+      if (turnLinkage === undefined) throw new Error('the turn linkage migration is missing');
+      const turnUsage = MIGRATIONS.find((entry) => entry.name === 'turn-usage');
+      if (turnUsage === undefined) throw new Error('the turn usage migration is missing');
+      const peers = MIGRATIONS.find((entry) => entry.name === 'peers');
+      if (peers === undefined) throw new Error('the peers migration is missing');
+      // The database a previous release shipped holds everything through version 17.
+      for (const migration of MIGRATIONS.filter((entry) => entry.version <= 17)) {
         db.exec(migration.sql);
         db.prepare('INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)').run(
           migration.version,
@@ -343,7 +368,12 @@ describe('db migrations', () => {
         now,
       );
 
-      expect(migrate(db)).toEqual([remoteMigration.version]);
+      expect(migrate(db)).toEqual([
+        remoteMigration.version,
+        turnLinkage.version,
+        turnUsage.version,
+        peers.version,
+      ]);
       expect(db.prepare('SELECT name FROM projects WHERE id = ?').get('prj_keep')?.['name']).toBe(
         'Keep me',
       );

@@ -6,16 +6,20 @@ import type {
   ServerEvent,
   ThreadStatus,
   TurnContext,
+  TurnToolOptions,
 } from '@tuffcode/contracts';
 import { BASE_SYSTEM_PROMPT } from '@tuffcode/prompt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { storeAttachmentBytes } from '../attachments/store.js';
+import { runCommand } from '../commands/run.js';
 import type { ProviderRecord } from '../db/repos/index.js';
 import { createEventBus, type EventBus } from '../events.js';
 import { planPrompt } from '../prompt/service.js';
 import { createSecretBridge } from '../secrets/bridge.js';
 import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
+import { clearThread, COMPACT_KEEP_MESSAGES, compactThread } from '../threads.js';
 import { createRunner, INTERRUPTED_MARKER, recordTurnStart, type Runner } from './runner.js';
+import { HANDOFF_SUMMARY_HEADING } from './turn-options.js';
 
 const ISO = '2026-11-24T10:00:00.000Z';
 
@@ -40,6 +44,13 @@ interface FakeAdapterOptions {
   interrupt?: 'boundary' | 'failure' | 'silent';
   /** Park dispose until the test releases it, to model a slow teardown. */
   holdDispose?: boolean;
+  /** Server tools this session can execute; defaults to every tool. */
+  serverTools?: TurnToolOptions;
+  /**
+   * Leave the live stream open after dispose, so a test can deliver the boundary a real
+   * adapter may still emit once its teardown finished.
+   */
+  keepStreamOnDispose?: boolean;
 }
 
 /**
@@ -52,6 +63,7 @@ class FakeAdapter implements AdapterSession {
   readonly id = 'sess_fake';
   readonly providerId = 'prv_test';
   readonly capabilities = { tools: true, approvals: true, resume: false, models: false };
+  readonly serverTools: TurnToolOptions;
   readonly sends: SendCall[] = [];
   readonly approvals: { approvalId: string; decision: ApprovalChoice }[] = [];
   interrupts = 0;
@@ -62,12 +74,23 @@ class FakeAdapter implements AdapterSession {
   private readonly interruptMode: 'boundary' | 'failure' | 'silent';
   private readonly disposeGate: { promise: Promise<void>; resolve: () => void } | null;
   private readonly disposeStarted: { promise: Promise<void>; resolve: () => void } | null;
+  private readonly keepStreamOnDispose: boolean;
   private lastTurnId = 'turn_unknown';
 
   constructor(options: FakeAdapterOptions = {}) {
     this.interruptMode = options.interrupt ?? 'boundary';
+    this.serverTools = options.serverTools ?? {
+      subagent: true,
+      extra: true,
+      todo: true,
+      skill: true,
+      webFetch: true,
+      webSearch: true,
+      mcp: true,
+    };
     this.disposeGate = options.holdDispose === true ? Promise.withResolvers<void>() : null;
     this.disposeStarted = options.holdDispose === true ? Promise.withResolvers<void>() : null;
+    this.keepStreamOnDispose = options.keepStreamOnDispose === true;
   }
 
   /** Resolves once dispose was entered and captured its stream. */
@@ -163,6 +186,7 @@ class FakeAdapter implements AdapterSession {
     const stream = this.streams.at(-1);
     this.disposeStarted?.resolve();
     if (this.disposeGate !== null) await this.disposeGate.promise;
+    if (this.keepStreamOnDispose) return;
     if (stream === undefined) return;
     stream.closed = true;
     FakeAdapter.wake(stream);
@@ -251,6 +275,11 @@ describe('thread runner', () => {
       adapter?: FakeAdapter;
       /** Parks adapter creation for the calls it answers, to hold a turn mid-assembly. */
       adapterGate?: (call: number) => Promise<void> | undefined;
+      /**
+       * Makes the runner's settings dependency throw while it returns true, to fail a
+       * queued start at a point after the clear that still owns its slot.
+       */
+      settingsThrows?: () => boolean;
     } = {},
   ): Fixture {
     const ctx = createTestContext();
@@ -294,7 +323,10 @@ describe('thread runner', () => {
       bus,
       logger: silentLogger(),
       secrets: createSecretBridge(undefined),
-      settings: () => ctx.repos.settings.get(),
+      settings: () => {
+        if (options.settingsThrows?.() === true) throw new Error('settings unavailable');
+        return ctx.repos.settings.get();
+      },
       createAdapter: async (provider, secret) => {
         adapterCalls.push({ provider, secret });
         const parked = options.adapterGate?.(adapterCalls.length);
@@ -345,6 +377,21 @@ describe('thread runner', () => {
     );
     await ended;
 
+    // The event carried only inputTokens: every other count and the cost are pinned to
+    // their defaults, so the behavior holds before and after #89 adds the fields.
+    const usage = f.ctx.repos.turnUsage.listByThread('thr_a');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]).toMatchObject({
+      turnId,
+      inputTokens: 5,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      costUsd: null,
+      costSource: 'unknown',
+    });
+
     const rows = f.ctx.repos.events.since('thr_a', 0, 100);
     expect(rows.map((row) => row.type)).toEqual([
       'turn.started',
@@ -373,6 +420,56 @@ describe('thread runner', () => {
     const messages = f.ctx.repos.messages.list('thr_a');
     expect(messages.map((message) => message.role)).toEqual(['user', 'assistant']);
     expect(messages[1]?.content).toBe('hello world');
+  });
+
+  it('replaces cumulative usage frames with one row of the last values', async () => {
+    const f = setup();
+    const ended = waitForTurnEnd(f.bus);
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+
+    const first = {
+      type: 'usage',
+      turnId,
+      inputTokens: 100,
+      cachedInputTokens: 40,
+      cacheWriteInputTokens: 5,
+      outputTokens: 20,
+      reasoningOutputTokens: 8,
+      costUsd: 0.01,
+    } as unknown as AdapterEvent;
+    const second = {
+      type: 'usage',
+      turnId,
+      inputTokens: 150,
+      cachedInputTokens: 60,
+      cacheWriteInputTokens: 7,
+      outputTokens: 30,
+      reasoningOutputTokens: 12,
+      costUsd: 0.02,
+    } as unknown as AdapterEvent;
+
+    f.adapter.push({ type: 'turn.started', turnId }, first, second, {
+      type: 'turn.finished',
+      turnId,
+      reason: 'complete',
+    });
+    await ended;
+
+    const rows = f.ctx.repos.turnUsage.listByThread('thr_a');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      turnId,
+      threadId: 'thr_a',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      inputTokens: 150,
+      cachedInputTokens: 60,
+      cacheWriteInputTokens: 7,
+      outputTokens: 30,
+      reasoningOutputTokens: 12,
+      costUsd: 0.02,
+      costSource: 'reported',
+    });
   });
 
   it('stamps a review comment delivered only when the turn completes', async () => {
@@ -422,7 +519,12 @@ describe('thread runner', () => {
 
     const sent = f.ctx.repos.messages.list('thr_a');
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toMatchObject({ id: `msg_${turnId}_user`, role: 'user', content: 'hello' });
+    expect(sent[0]).toMatchObject({
+      id: `msg_${turnId}_user`,
+      role: 'user',
+      content: 'hello',
+      turnId,
+    });
 
     f.adapter.push(
       { type: 'text.delta', turnId, text: 'a' },
@@ -433,6 +535,7 @@ describe('thread runner', () => {
 
     const stored = f.ctx.repos.messages.list('thr_a');
     expect(stored.map((message) => message.role)).toEqual(['user', 'assistant']);
+    expect(stored.map((message) => message.turnId)).toEqual([turnId, turnId]);
     expect(stored[1]).toMatchObject({ id: `msg_${turnId}_assistant`, content: 'ab' });
   });
 
@@ -667,6 +770,40 @@ describe('thread runner', () => {
     await ended;
   });
 
+  it('replays the compact digest to the model on the next turn', async () => {
+    const f = setup();
+    const base = Date.parse(ISO);
+    for (let index = 0; index < COMPACT_KEEP_MESSAGES + 2; index += 1) {
+      f.ctx.repos.messages.add({
+        id: `msg_t${index}_user`,
+        threadId: 'thr_a',
+        role: 'user',
+        content: index === 0 ? 'folded marker' : `retained marker ${index}`,
+        createdAt: new Date(base + index * 1000).toISOString(),
+      });
+    }
+    const compacted = await compactThread(f.ctx.repos, 'thr_a');
+    expect(compacted).toEqual({ removed: 2, kept: COMPACT_KEEP_MESSAGES });
+    expect(f.ctx.repos.messages.list('thr_a').some((message) => message.role === 'system')).toBe(
+      true,
+    );
+
+    // `/compact` disposes the session, so the next turn starts fresh and rebuilds its
+    // history from the rows that remain. The digest is the only record of the folded
+    // rows, so it must arrive under its own heading.
+    await f.runner.send('thr_a', 'next question');
+
+    const system = f.adapter.sends[0]?.ctx.systemPrompt ?? '';
+    expect(system).toContain(HANDOFF_SUMMARY_HEADING);
+    expect(system).toContain('Compacted 2 earlier messages.');
+    expect(system).toContain('- user: folded marker');
+    expect(system).toContain('- user: retained marker 9');
+    // The folded row is replayed once, through the digest, never as its own line.
+    expect(system.split('folded marker').length - 1).toBe(1);
+    expect(system).not.toContain('- system:');
+    f.adapter.end();
+  });
+
   it('does not duplicate the user row when the turn start is replayed', async () => {
     const f = setup();
     const { turnId } = await f.runner.send('thr_a', 'hello');
@@ -713,6 +850,10 @@ describe('thread runner', () => {
     expect(queued.turnId).not.toBe(first.turnId);
     // One row per message: the queued text is persisted at send time, not at delivery.
     expect(f.ctx.repos.messages.list('thr_a')).toHaveLength(2);
+    expect(f.ctx.repos.messages.list('thr_a').map((message) => message.turnId)).toEqual([
+      first.turnId,
+      queued.turnId,
+    ]);
     expect(f.adapter.sends.map((call) => call.text)).toEqual(['first']);
 
     const ended = waitForTurnEnd(f.bus);
@@ -732,6 +873,11 @@ describe('thread runner', () => {
 
     expect(f.turnStatus(queued.turnId)).toBe('complete');
     expect(f.ctx.repos.messages.list('thr_a')).toHaveLength(3);
+    expect(f.ctx.repos.messages.list('thr_a').map((message) => message.turnId)).toEqual([
+      first.turnId,
+      queued.turnId,
+      queued.turnId,
+    ]);
   });
 
   it('starts one turn when two sends arrive together', async () => {
@@ -1229,6 +1375,86 @@ describe('thread runner', () => {
     expect(f.ctx.repos.messages.list('thr_a')[1]?.content).toBe(`half${INTERRUPTED_MARKER}`);
   });
 
+  it('leaves a cleared thread empty when a late turn boundary arrives after the delete', async () => {
+    // The window the command guard cannot see: a live run whose thread row is not yet
+    // running. The adapter keeps its stream open past dispose, like a teardown that still
+    // emits one boundary after the session was dropped.
+    const adapter = new FakeAdapter({ interrupt: 'silent', keepStreamOnDispose: true });
+    const f = setup({ adapter });
+    const { turnId } = await f.runner.send('thr_a', 'long job');
+    f.ctx.repos.threads.update('thr_a', { status: 'idle', updatedAt: ISO });
+
+    // Exactly what /clear does: dispose the run, then delete the transcript.
+    const cleared = await runCommand(
+      { repos: f.ctx.repos, runner: f.runner },
+      { threadId: 'thr_a', input: '/clear' },
+    );
+    expect(cleared.kind).toBe('ui');
+
+    adapter.push({ type: 'turn.finished', turnId, reason: 'interrupted' });
+    adapter.end();
+    // The run's finally emits its context update once the late boundary is consumed.
+    await vi.waitFor(() => expect(contextEvents(f.events)).toHaveLength(2));
+
+    expect(f.ctx.repos.messages.list('thr_a')).toEqual([]);
+    expect(finishPayloads(f)).toEqual([]);
+    expect(f.ctx.repos.events.count('thr_a')).toBe(0);
+    expect(f.ctx.repos.turns.get(turnId)).toBeUndefined();
+  });
+
+  it('writes nothing into a cleared thread when the adapter never arrives', async () => {
+    const gate = Promise.withResolvers<void>();
+    const f = setup({ adapterGate: (call) => (call === 1 ? gate.promise : undefined) });
+    const pending = f.runner.send('thr_a', 'long job');
+    await vi.waitFor(() => expect(f.adapterCalls).toHaveLength(1));
+
+    // The turn row exists while the thread row still reads idle: the clear window.
+    const cleared = await runCommand(
+      { repos: f.ctx.repos, runner: f.runner },
+      { threadId: 'thr_a', input: '/clear' },
+    );
+    expect(cleared.kind).toBe('ui');
+
+    // A provider that fails after the clear must not settle into the emptied thread.
+    gate.reject(new Error('provider went away'));
+    await expect(pending).rejects.toThrow('adapter creation failed');
+
+    expect(f.ctx.repos.events.count('thr_a')).toBe(0);
+    expect(f.ctx.repos.messages.list('thr_a')).toEqual([]);
+    expect(f.ctx.repos.turns.listActive()).toEqual([]);
+  });
+
+  it('writes nothing for a queued message that fails after its thread was cleared', async () => {
+    // The queued start owns the slot when it reaches settings, so an injected failure
+    // there is the exceptional throw after the clear that failQueued has to fence.
+    let failStart = false;
+    const f = setup({ settingsThrows: () => failStart });
+    const first = await f.runner.send('thr_a', 'first');
+    const queued = await f.runner.send('thr_a', 'queued after the clear');
+    expect(queued.queued).toBe(true);
+
+    // The clear window: the live run is still attached while the row reads idle.
+    // clearThread is called directly because /clear also drops the backlog, and this
+    // test needs the queued entry to survive into the delivery that follows the clear.
+    f.ctx.repos.threads.update('thr_a', { status: 'idle', updatedAt: ISO });
+    await clearThread(f.ctx.repos, 'thr_a');
+
+    // The live run settles and hands the thread to the queued message, whose start fails.
+    failStart = true;
+    f.adapter.push({ type: 'turn.finished', turnId: first.turnId, reason: 'complete' });
+    await vi.waitFor(() => expect(f.runner.listActive()).toHaveLength(0));
+
+    expect(f.ctx.repos.messages.list('thr_a').filter((message) => message.role === 'user')).toEqual(
+      [],
+    );
+    expect(f.ctx.repos.turns.get(queued.turnId)).toBeUndefined();
+    expect(storedEvents(f).filter((row) => row.type === 'error')).toEqual([]);
+    // The cleared thread keeps only the boundary the live run wrote before the handover.
+    expect(finishPayloads(f)).toEqual([
+      { type: 'turn.finished', turnId: first.turnId, reason: 'complete' },
+    ]);
+  });
+
   it('lets an immediate send start a fresh turn after an interrupt', async () => {
     const f = setup();
     const first = await f.runner.send('thr_a', 'one');
@@ -1519,6 +1745,36 @@ describe('thread runner', () => {
 
     expect(f.ctx.repos.brain.get(rule.id)?.useCount).toBe(1);
     expect(f.ctx.repos.brain.get(memory.id)?.useCount).toBe(1);
+    f.adapter.end();
+  });
+
+  it('withholds the config-tool skill when the session cannot run the tool', async () => {
+    const adapter = new FakeAdapter({
+      serverTools: {
+        subagent: false,
+        extra: false,
+        todo: false,
+        skill: false,
+        webFetch: false,
+        webSearch: false,
+        mcp: false,
+      },
+    });
+    const f = setup({ adapter });
+    await f.runner.send('thr_a', 'add this MCP server with this token');
+
+    const system = f.adapter.sends[0]?.ctx.systemPrompt ?? '';
+    expect(system).not.toContain('### Skill: edit-tuffcode');
+    expect(system).not.toContain('`config` tool');
+    expect(f.adapter.sends[0]?.ctx.toolOptions).toEqual({
+      subagent: false,
+      extra: false,
+      todo: false,
+      skill: false,
+      webFetch: false,
+      webSearch: false,
+      mcp: false,
+    });
     f.adapter.end();
   });
 

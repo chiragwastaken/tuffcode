@@ -52,6 +52,8 @@ export function measureContext(
           ? { ...section, tokens: section.tokens + extraImages }
           : section,
       );
+  // The compact digest is a `system` row, and the next fresh session replays it in
+  // the handoff summary, so it costs tokens and belongs in the conversation half.
   const messages = all.filter((message) => message.id !== options.excludeMessageId);
   const harnessHistory = harnessToolOutputs(
     repos.events.since(thread.id, 0, HARNESS_HISTORY_EVENT_LIMIT),
