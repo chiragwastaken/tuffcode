@@ -53,6 +53,7 @@ import { connect } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { budgetViolations } from './bench-memory-budget.mjs';
 import { heapProbePlan, roleOf } from './bench-memory-probe.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -76,17 +77,6 @@ const maxHeapMb = Number(option('--max-heap-mb', '64'));
 const maxInitialKb = Number(option('--max-initial-kb', '1500'));
 const maxFirstLaunchMs = Number(option('--max-first-launch-ms', '2800'));
 const maxWarmMedianMs = Number(option('--max-warm-median-ms', '400'));
-
-/**
- * Measured on this host (Linux 6.8, Electron 44.11.5, llvmpipe) and recorded in
- * `.tuffcode-ops/audits/memory-attribution.md`. The floor is a blank window with no app
- * code, so a private budget below it can never pass, and a total near it is the
- * framework rather than the app. These are Linux USS measurements; the breach message
- * labels them and no other platform borrows them.
- */
-const LINUX_BLANK_ELECTRON_PRIVATE_MB = 190.0;
-const LINUX_WITH_THREAD_PRIVATE_MB = 271.0;
-const LINUX_WITHOUT_THREAD_PRIVATE_MB = 252.7;
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -586,6 +576,15 @@ function loadSample(path) {
     if (heapMb !== null && !Number.isFinite(heapMb)) {
       throw new Error(`bench-memory: sample row ${String(index)} has an invalid heapMb`);
     }
+    // A recorded sample may carry the reason its heap was unreadable; keep it so the
+    // check failure names the real cause instead of blaming the sample format.
+    let heapNote = null;
+    if (heapMb === null) {
+      heapNote =
+        typeof row.heapNote === 'string' && row.heapNote !== ''
+          ? row.heapNote
+          : 'not in the sample';
+    }
     return {
       pid,
       name: typeof row.name === 'string' ? row.name : 'sample',
@@ -594,7 +593,7 @@ function loadSample(path) {
       workingSetMb,
       privateMb,
       heapMb,
-      heapNote: heapMb === null ? 'not in the sample' : null,
+      heapNote,
     };
   });
 }
@@ -786,60 +785,21 @@ const report = {
   chunks: chunks.slice(0, 15),
 };
 
-/**
- * The recorded framework floor is a Linux USS measurement. Printing it on Windows would
- * compare two different counters, so each platform gets its own line.
- */
-function privateFloorNote() {
-  if (process.platform === 'linux') {
-    return `  blank Electron 44.11.5 window on Linux: ${LINUX_BLANK_ELECTRON_PRIVATE_MB.toFixed(1)} MB private (USS); Tuffcode measured ${LINUX_WITH_THREAD_PRIVATE_MB.toFixed(1)} MB with a thread open and ${LINUX_WITHOUT_THREAD_PRIVATE_MB.toFixed(1)} MB with none`;
-  }
-  if (process.platform === 'win32') {
-    return '  no Windows private-bytes floor is recorded; compare this total with the previous run on the same host';
-  }
-  return '  no private-bytes floor is recorded for this platform';
-}
-
-/** One line per exceeded budget; memory and startup metrics only count when measured. */
-function budgetViolations() {
-  const violations = [];
-  const compare = (label, value, limit, unit) => {
-    if (value === null) return;
-    if (value <= limit) return;
-    violations.push(`bench-memory: over budget: ${label} ${value} ${unit} > ${limit} ${unit}`);
-  };
-  if (idleProcesses.length > 0) {
-    if (totalPrivateMb === null) {
-      violations.push(
-        'bench-memory: private bytes were not measured for every process; the private budget could not run',
-      );
-    } else if (totalPrivateMb > maxPrivateMb) {
-      const breakdown = idleProcesses
-        .map((row) => `${row.role} ${String(row.privateMb)} MB (pid ${String(row.pid)})`)
-        .join(', ');
-      violations.push(
-        [
-          `bench-memory: over budget: total private ${String(totalPrivateMb)} MB > ${String(maxPrivateMb)} MB`,
-          `  private by process: ${breakdown}`,
-          privateFloorNote(),
-        ].join('\n'),
-      );
-    }
-    for (const row of idleProcesses) {
-      if (typeof row.heapMb !== 'number') continue;
-      compare(`${row.role} (pid ${String(row.pid)}) JS heap`, row.heapMb, maxHeapMb, 'MB');
-    }
-  }
-  if (initial.length === 0) {
-    violations.push('bench-memory: no built renderer chunks found; run a build first');
-  }
-  compare('largest initial chunk', largest?.kb ?? 0, maxInitialKb, 'kB');
-  compare('first launch', firstLaunchMs, maxFirstLaunchMs, 'ms');
-  compare('warm median', warmMedianMs, maxWarmMedianMs, 'ms');
-  return violations;
-}
-
-const violations = check ? budgetViolations() : [];
+const violations = check
+  ? budgetViolations({
+      rows: idleProcesses,
+      totalPrivateMb,
+      initial,
+      largestKb: largest?.kb ?? 0,
+      firstLaunchMs,
+      warmMedianMs,
+      maxPrivateMb,
+      maxHeapMb,
+      maxInitialKb,
+      maxFirstLaunchMs,
+      maxWarmMedianMs,
+    })
+  : [];
 
 if (keptChild !== null) stop(keptChild);
 
