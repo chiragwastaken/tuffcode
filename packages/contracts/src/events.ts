@@ -76,6 +76,12 @@ export const AdapterEventSchema = z.discriminatedUnion('type', [
     turnId: IdSchema,
     inputTokens: z.number().int().nonnegative().optional(),
     outputTokens: z.number().int().nonnegative().optional(),
+    /** Input tokens the provider served from its prompt cache. */
+    cachedInputTokens: z.number().int().nonnegative().optional(),
+    /** Input tokens this turn wrote into the prompt cache. */
+    cacheWriteInputTokens: z.number().int().nonnegative().optional(),
+    /** Output tokens the model spent on reasoning, when the provider separates them. */
+    reasoningOutputTokens: z.number().int().nonnegative().optional(),
     costUsd: z.number().nonnegative().optional(),
   }),
   z.object({

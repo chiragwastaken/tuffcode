@@ -53,9 +53,6 @@ const installDir = exePath === null ? null : dirname(exePath);
 const runs = Number(option('--runs', exePath === null ? '0' : '4'));
 const keepProfile = args.includes('--keep-profile');
 
-/** Processes whose name is the packaged app, the dev app or the bundled server. */
-const NAME_PATTERN = /tuffcode/i;
-
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
 /** Splits an Electron command line into the role it plays in the tree. */
@@ -102,19 +99,36 @@ function sampleWindows() {
 }
 
 function samplePosix() {
-  const output = execFileSync('ps', ['-axo', 'pid=,rss=,comm='], { encoding: 'utf8' });
+  // `comm` is only the executable basename, so the dev name filter and the `--type=`
+  // roles could never match. Full args carry both the executable path and the switches.
+  const output = execFileSync('ps', ['-axo', 'pid=,rss=,args='], { encoding: 'utf8' });
+  const devBinary = /node_modules[/\\]electron[/\\]dist[/\\]electron$/;
+  const matches = (row) => {
+    if (exePath !== null) {
+      // A packaged tree shares one executable; an extracted AppImage lives under a
+      // mount directory, so compare the path prefix rather than a bare basename.
+      return row.executable === exePath || row.executable.startsWith(`${installDir}/`);
+    }
+    // A dev tree runs the Electron binary from this workspace's node_modules; its
+    // renderer, GPU and utility children use the same executable path.
+    return row.executable.startsWith(`${root}/`) && devBinary.test(row.executable);
+  };
   return output
     .split('\n')
-    .map((line) => line.trim().split(/\s+/, 3))
-    .filter(([pid, rss, command]) => {
-      if (!pid || !rss || !command) return false;
-      return exePath === null ? NAME_PATTERN.test(command) : command.startsWith(installDir);
-    })
-    .map(([pid, rss, command]) => ({
-      pid: Number(pid),
-      name: command.split('/').pop() ?? command,
-      role: roleOf(command),
-      workingSetMb: Math.round((Number(rss) / 1024) * 10) / 10,
+    .map((line) => /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line))
+    .filter((match) => match !== null)
+    .map((match) => ({
+      pid: Number(match[1]),
+      rss: Number(match[2]),
+      command: match[3],
+      executable: match[3].split(/\s+/)[0],
+    }))
+    .filter(matches)
+    .map((row) => ({
+      pid: row.pid,
+      name: row.executable.split('/').pop() ?? row.executable,
+      role: roleOf(row.command),
+      workingSetMb: Math.round((row.rss / 1024) * 10) / 10,
     }));
 }
 
@@ -232,8 +246,14 @@ async function launchAndTime(profile) {
   const child = spawn(exePath, [], {
     env: {
       ...process.env,
+      // `packages/shared/src/paths.ts` reads XDG_DATA_HOME first on posix and HOME or
+      // USERPROFILE for the home fallback. Without them a Linux run writes into the
+      // real data directory. Windows keeps LOCALAPPDATA and APPDATA.
+      HOME: profile.home,
+      USERPROFILE: profile.home,
       TUFFCODE_HOME: profile.home,
       TUFFCODE_USER_DATA: profile.userData,
+      XDG_DATA_HOME: profile.localAppData,
       LOCALAPPDATA: profile.localAppData,
       APPDATA: profile.appData,
     },

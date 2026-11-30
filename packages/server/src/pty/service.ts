@@ -171,7 +171,7 @@ export class TerminalService {
       rows,
       cwd,
       env: terminalEnv(),
-      useConptyDll: true,
+      ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
     });
     let resolveExit!: () => void;
     const exited = new Promise<void>((resolve) => {

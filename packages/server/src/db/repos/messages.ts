@@ -1,10 +1,12 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { Attachment, Message, MessageRole } from '@tuffcode/contracts';
-import { asRow, text, type SqlRow } from '../rows.js';
+import { asRow, nullableText, text, type SqlRow } from '../rows.js';
 
 export interface AddMessageInput {
   id: string;
   threadId: string;
+  /** The turn that wrote this row; omitted for rows that belong to no turn. */
+  turnId?: string;
   role: MessageRole;
   content: string;
   /** What the user attached; omitted for assistant and tool rows. */
@@ -20,8 +22,15 @@ export interface MessagesRepo {
    */
   addIfAbsent(input: AddMessageInput): Message;
   list(threadId: string, limit?: number): Message[];
+  /** The rows one turn wrote, oldest first; rows from before turn linkage are absent. */
+  listByTurn(threadId: string, turnId: string): Message[];
   /** Deletes every message of one thread; returns the number of rows removed. */
   removeByThread(threadId: string): number;
+  /**
+   * Deletes the rows that sort after `(createdAt, id)` in one thread. The boundary row
+   * itself stays, so a rewind cut is exact and repeatable.
+   */
+  removeAfter(threadId: string, createdAt: string, id: string): number;
   /** Deletes the given message ids; returns the number of rows removed. */
   removeMany(ids: readonly string[]): number;
   /** Stored attachment ids referenced by one thread's messages. */
@@ -37,7 +46,7 @@ export function likePattern(query: string): string {
   return `%${query.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
 }
 
-const MESSAGE_COLUMNS = 'id, thread_id, role, content, attachments, created_at';
+const MESSAGE_COLUMNS = 'id, thread_id, turn_id, role, content, attachments, created_at';
 
 /** Parses the stored JSON array; a malformed value never fails a transcript read. */
 function parseAttachments(value: unknown): Attachment[] | undefined {
@@ -56,6 +65,7 @@ function mapMessage(row: SqlRow): Message {
   return {
     id: text(row, 'id'),
     threadId: text(row, 'thread_id'),
+    turnId: nullableText(row, 'turn_id'),
     role: text(row, 'role') as MessageRole,
     content: text(row, 'content'),
     ...(attachments === undefined ? {} : { attachments }),
@@ -83,16 +93,22 @@ function serializeAttachments(attachments: readonly Attachment[] | undefined): s
 
 export function createMessagesRepo(db: DatabaseSync): MessagesRepo {
   const insert = db.prepare(
-    'INSERT INTO messages (id, thread_id, role, content, attachments, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    'INSERT INTO messages (id, thread_id, turn_id, role, content, attachments, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
   );
   const insertIgnore = db.prepare(
-    'INSERT OR IGNORE INTO messages (id, thread_id, role, content, attachments, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    'INSERT OR IGNORE INTO messages (id, thread_id, turn_id, role, content, attachments, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
   );
   const selectOne = db.prepare(`SELECT ${MESSAGE_COLUMNS} FROM messages WHERE id = ?`);
   const selectByThread = db.prepare(
     `SELECT ${MESSAGE_COLUMNS} FROM messages WHERE thread_id = ? ORDER BY created_at ASC, rowid ASC LIMIT ?`,
   );
+  const selectByTurn = db.prepare(
+    `SELECT ${MESSAGE_COLUMNS} FROM messages WHERE thread_id = ? AND turn_id = ? ORDER BY created_at ASC, rowid ASC`,
+  );
   const deleteByThread = db.prepare('DELETE FROM messages WHERE thread_id = ?');
+  const deleteAfter = db.prepare(
+    'DELETE FROM messages WHERE thread_id = ? AND (created_at > ? OR (created_at = ? AND id > ?))',
+  );
   const deleteOne = db.prepare('DELETE FROM messages WHERE id = ?');
   const selectAttachmentIdsByThread = db.prepare(
     'SELECT attachments FROM messages WHERE thread_id = ? AND attachments IS NOT NULL',
@@ -115,6 +131,7 @@ export function createMessagesRepo(db: DatabaseSync): MessagesRepo {
       insert.run(
         input.id,
         input.threadId,
+        input.turnId ?? null,
         input.role,
         input.content,
         serializeAttachments(input.attachments),
@@ -126,6 +143,7 @@ export function createMessagesRepo(db: DatabaseSync): MessagesRepo {
       insertIgnore.run(
         input.id,
         input.threadId,
+        input.turnId ?? null,
         input.role,
         input.content,
         serializeAttachments(input.attachments),
@@ -137,7 +155,11 @@ export function createMessagesRepo(db: DatabaseSync): MessagesRepo {
       selectByThread
         .all(threadId, Math.max(1, Math.floor(limit)))
         .map((row) => mapMessage(asRow(row))),
+    listByTurn: (threadId, turnId) =>
+      selectByTurn.all(threadId, turnId).map((row) => mapMessage(asRow(row))),
     removeByThread: (threadId) => Number(deleteByThread.run(threadId).changes),
+    removeAfter: (threadId, createdAt, id) =>
+      Number(deleteAfter.run(threadId, createdAt, createdAt, id).changes),
     removeMany: (ids) => {
       let removed = 0;
       for (const id of ids) removed += Number(deleteOne.run(id).changes);
