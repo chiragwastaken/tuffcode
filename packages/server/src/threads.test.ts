@@ -5,7 +5,7 @@ import { isInside } from '@tuffcode/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readStoredAttachment, storeAttachmentBytes } from './attachments/store.js';
 import { addProject } from './projects.js';
-import { buildHandoffDigest } from './runner/turn-options.js';
+import { buildHandoffDigest, HANDOFF_SUMMARY_HEADING } from './runner/turn-options.js';
 import {
   addTestProvider,
   createTestContext,
@@ -472,6 +472,49 @@ describe('threads service', () => {
     const handoff = buildHandoffDigest(rows) ?? '';
     expect(handoff).toContain('TAIL_MARKER');
     expect(handoff).toContain('Compacted 12 earlier messages.');
+  });
+
+  it('keeps one digest when a compact follows a single new turn', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const base = Date.parse('2026-01-01T00:00:00.000Z');
+    let index = 0;
+    const addRow = (role: 'user' | 'assistant', content: string, createdAt: number): void => {
+      ctx.repos.messages.add({
+        id: `msg_row${index}_${role}`,
+        threadId: thread.id,
+        role,
+        content,
+        createdAt: new Date(createdAt).toISOString(),
+      });
+      index += 1;
+    };
+    for (let row = 0; row < COMPACT_KEEP_MESSAGES + 2; row += 1) {
+      addRow(row % 2 === 0 ? 'user' : 'assistant', `row ${row}`, base + row * 1000);
+    }
+
+    await compactThread(ctx.repos, thread.id);
+    const firstDigest = ctx.repos.messages
+      .list(thread.id)
+      .find((message) => message.role === 'system');
+    if (firstDigest === undefined) throw new Error('first digest missing');
+
+    // One new turn, written after the digest. The digest sorts last by createdAt, so
+    // the naive cut at `length - COMPACT_KEEP_MESSAGES` keeps it in the tail and the
+    // second compact appends a second digest row, which the renderer replays twice.
+    const after = Date.parse(firstDigest.createdAt);
+    addRow('user', 'next prompt', after);
+    addRow('assistant', 'next answer', after + 1);
+
+    await compactThread(ctx.repos, thread.id);
+
+    const rows = ctx.repos.messages.list(thread.id);
+    expect(rows.filter((message) => message.role === 'system')).toHaveLength(1);
+    const handoff = buildHandoffDigest(rows) ?? '';
+    // One summary section, not one per compact: the previous digest is carried inside.
+    expect(handoff.split(HANDOFF_SUMMARY_HEADING)).toHaveLength(2);
+    expect(handoff).toContain('Compacted 9 earlier messages.');
+    expect(handoff).toContain('Compacted 2 earlier messages.');
+    expect(handoff).not.toContain('- system:');
   });
 
   it('marks a digest partial when the carried digest cannot fit', async () => {

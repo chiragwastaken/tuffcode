@@ -934,6 +934,9 @@ export function SubagentGroupRowBlock({ block }: { block: SubagentGroupBlock }) 
       onOpen={actions.open}
       onStop={actions.stop}
     />
+  );
+}
+
 /** The compact digest: what a folded stretch of the transcript became. */
 export function SummaryRow({ item }: { item: SummaryItem }) {
   return (

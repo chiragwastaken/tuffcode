@@ -108,6 +108,8 @@ export interface SubagentGroupItem {
   kind: 'subagent-group';
   key: string;
   children: SubagentItem[];
+}
+
 /**
  * The digest a compact wrote: a `system` message row that summarizes the prompts and
  * answers folded out of the transcript. It renders as one card above the rows the
@@ -697,6 +699,195 @@ export function groupTimeline({
       threadId,
     ),
   ];
+}
+
+/** Harness tool the parent calls to delegate; its result names the child id. */
+const SUBAGENT_TOOL_NAME = 'subagent';
+
+interface SpawnTool {
+  turnId: string;
+  task: string;
+  output: string;
+}
+
+function spawnTask(input: unknown): string {
+  if (input === null || typeof input !== 'object') return '';
+  const task = (input as Record<string, unknown>)['task'];
+  return typeof task === 'string' ? task.trim() : '';
+}
+
+/**
+ * Attributes each child to the parent turn that spawned it. The spawn tool's output
+ * names the child id once the call settles; while it still runs, the task text is
+ * the only match. Unmatched children stay unattributed and are placed at the end,
+ * so a delegated child is never invisible.
+ */
+function spawnTurns(
+  events: readonly ThreadEventRow[],
+  children: readonly SubagentTimelineInput[],
+): Map<string, string> {
+  const tools: SpawnTool[] = [];
+  const byCall = new Map<string, SpawnTool>();
+
+  for (const row of events) {
+    const payload = row.payload;
+    if (payload.type === 'tool.started' && payload.name === SUBAGENT_TOOL_NAME) {
+      const tool: SpawnTool = {
+        turnId: payload.turnId,
+        task: spawnTask(payload.input),
+        output: '',
+      };
+      tools.push(tool);
+      byCall.set(payload.toolCallId, tool);
+      continue;
+    }
+    if (payload.type === 'tool.delta') {
+      const tool = byCall.get(payload.toolCallId);
+      if (tool !== undefined) tool.output += payload.text;
+      continue;
+    }
+    if (payload.type === 'tool.finished') {
+      const tool = byCall.get(payload.toolCallId);
+      if (tool !== undefined) tool.output = payload.output;
+    }
+  }
+
+  const assigned = new Map<string, string>();
+  const claimed = new Set<number>();
+
+  for (const child of children) {
+    const at = tools.findIndex((tool) => tool.output.includes(child.childId));
+    const tool = tools[at];
+    if (tool === undefined) continue;
+    assigned.set(child.childId, tool.turnId);
+    claimed.add(at);
+  }
+
+  for (const child of children) {
+    if (assigned.has(child.childId)) continue;
+    const task = (child.task ?? '').trim();
+    if (task.length === 0) continue;
+    const at = tools.findIndex((tool, index) => !claimed.has(index) && tool.task === task);
+    const tool = tools[at];
+    if (tool === undefined) continue;
+    assigned.set(child.childId, tool.turnId);
+    claimed.add(at);
+  }
+
+  return assigned;
+}
+
+/**
+ * Puts each child's row after the last row of the turn that spawned it, in spawn
+ * order. A child whose spawn row is not in the loaded log joins the end of the
+ * timeline, which keeps it reachable instead of silently dropping it.
+ */
+function placeSubagentItems(
+  items: readonly TimelineItem[],
+  children: readonly SubagentTimelineInput[],
+  events: readonly ThreadEventRow[],
+): TimelineItem[] {
+  if (children.length === 0) return items.slice();
+
+  const turns = spawnTurns(events, children);
+  const byTurn = new Map<string, SubagentItem[]>();
+  const tail: SubagentItem[] = [];
+
+  for (const child of children) {
+    const turnId = turns.get(child.childId) ?? null;
+    const item: SubagentItem = {
+      kind: 'subagent',
+      key: `subagent-${child.childId}`,
+      childId: child.childId,
+      turnId,
+      type: child.type,
+      status: child.status,
+      task: child.task ?? '',
+      summary: child.summary ?? null,
+    };
+    if (turnId === null) {
+      tail.push(item);
+      continue;
+    }
+    const list = byTurn.get(turnId);
+    if (list === undefined) byTurn.set(turnId, [item]);
+    else list.push(item);
+  }
+
+  const after = new Map<number, SubagentItem[]>();
+  for (const [turnId, rows] of byTurn) {
+    let at = -1;
+    items.forEach((item, index) => {
+      if ('turnId' in item && item.turnId === turnId) at = index;
+    });
+    if (at === -1) {
+      tail.push(...rows);
+      continue;
+    }
+    const list = after.get(at);
+    if (list === undefined) after.set(at, rows.slice());
+    else list.push(...rows);
+  }
+
+  const result: TimelineItem[] = [];
+  items.forEach((item, index) => {
+    result.push(item);
+    const rows = after.get(index);
+    if (rows !== undefined) result.push(...rows);
+  });
+  result.push(...tail);
+  return result;
+}
+
+/** "1 subagent" or "3 subagents" for the folded row. */
+export function subagentGroupLabel(count: number): string {
+  return count === 1 ? '1 subagent' : `${count} subagents`;
+}
+
+function isLiveSubagentItem(item: TimelineItem): item is SubagentItem {
+  return item.kind === 'subagent' && isLiveSubagentStatus(item.status);
+}
+
+/**
+ * Folds every live child into one row below the last settled child row, before any
+ * later non-agent row. Settled rows keep their position and order; when nothing has
+ * settled yet, the row takes the first live row's place. Nothing live means no row.
+ */
+export function collapseRunningSubagents(
+  items: readonly TimelineItem[],
+  threadId?: string,
+): TimelineItem[] {
+  const live: SubagentItem[] = [];
+  let lastSettled = -1;
+  let firstLive = -1;
+
+  items.forEach((item, index) => {
+    if (item.kind !== 'subagent') return;
+    if (isLiveSubagentStatus(item.status)) {
+      live.push(item);
+      if (firstLive === -1) firstLive = index;
+      return;
+    }
+    lastSettled = index;
+  });
+
+  if (live.length === 0) return items.slice();
+
+  const kept: TimelineItem[] = [];
+  let insertAt = 0;
+  items.forEach((item, index) => {
+    if (isLiveSubagentItem(item)) return;
+    kept.push(item);
+    const boundary = lastSettled >= 0 ? index <= lastSettled : index < firstLive;
+    if (boundary) insertAt = kept.length;
+  });
+
+  kept.splice(insertAt, 0, {
+    kind: 'subagent-group',
+    key: threadId === undefined ? 'subagents-live' : `subagents-live-${threadId}`,
+    children: live,
+  });
+  return kept;
 }
 
 /**

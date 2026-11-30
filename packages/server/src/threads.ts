@@ -355,7 +355,11 @@ function compactDigest(removed: readonly Message[], instructions: string): strin
  * The transcript the UI renders keeps only the recent rows; the digest preserves a
  * short record of what was removed.
  *
- * The cut lands on a prompt boundary. A kept answer whose prompt was folded would be
+ * The cut starts after the last system row. A digest row sorts last by `createdAt`, so a
+ * second compact would otherwise keep it and append a second digest, which the renderer
+ * replays as two cards. Cutting after it folds the previous digest into the new one.
+ *
+ * The cut also lands on a prompt boundary. A kept answer whose prompt was folded would be
  * hidden by the renderer and would not appear in the digest either, so the cut moves
  * forward until the first kept row is not an answer: the whole turn is folded and the
  * digest carries both halves.
@@ -371,7 +375,8 @@ export async function compactThread(
   if (messages.length <= COMPACT_KEEP_MESSAGES) {
     return { removed: 0, kept: messages.length };
   }
-  let cut = messages.length - COMPACT_KEEP_MESSAGES;
+  const lastDigest = messages.findLastIndex((message) => message.role === 'system');
+  let cut = Math.max(messages.length - COMPACT_KEEP_MESSAGES, lastDigest + 1);
   while (cut < messages.length && messages[cut]?.role === 'assistant') cut += 1;
   const removed = messages.slice(0, cut);
   const digest = compactDigest(removed, instructions.trim());
