@@ -162,7 +162,7 @@ export function isDestructiveCommand(command: string): boolean {
 const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   mcp: ['list', 'call'],
   memory: ['search', 'add'],
-  config: ['provider.add', 'provider.model.add', 'mcp.add', 'settings.set'],
+  config: ['list', 'provider.add', 'provider.model.add', 'mcp.add', 'settings.set'],
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
@@ -178,7 +178,8 @@ const ACTIONLESS_EXTRA_TOOLS: Partial<Record<ExtraToolName, true>> = {
  * Server tools are classified by what they do, not only by mode: a memory search changes
  * nothing, so it never needs approval, while the write actions follow the same ladder as
  * the file tools. `mcp list` spawns the configured binaries, so a read-only turn refuses
- * it. `config` writes settings and provider rows, so accept-edits still asks.
+ * it. `config list` only reads rows, so it never asks; `config` writes settings and
+ * provider rows, so accept-edits still asks.
  */
 export function classifyExtraTool(
   name: ExtraToolName,
@@ -198,8 +199,13 @@ export function classifyExtraTool(
   }
   const action = typeof args.action === 'string' ? args.action : '';
   if (ACTIONLESS_EXTRA_TOOLS[name] !== true && !EXTRA_TOOL_ACTIONS[name].includes(action)) {
-    return 'deny';
+    // The config runner answers an unknown action with the valid list; a denial here
+    // would report a permission error and send the model hunting for the wrong cause.
+    // No unknown action can write, because the runner validates before it touches a row.
+    return name === 'config' ? 'allow' : 'deny';
   }
+  // Reading the configured providers and servers changes nothing, so it never asks.
+  if (name === 'config' && action === 'list') return 'allow';
   if (name === 'memory' && action === 'search') return 'allow';
   if (name === 'mcp' && action === 'list') return mode === 'read-only' ? 'deny' : 'allow';
   if (mode === 'read-only') return 'deny';

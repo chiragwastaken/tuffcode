@@ -195,7 +195,7 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
     specs.push({
       name: 'config',
       description:
-        'Change Tuffcode configuration through validated services: add a provider, add a provider model, add an MCP server, or set one allowlisted setting. Pass a user-supplied credential in secret (alias apiKey) for provider.add, token for an http MCP server, or secretEnv as a JSON object for a stdio server; it goes to the OS keychain and is never echoed. Pass capabilities, args, env and secretEnv as JSON strings.',
+        'Read or change Tuffcode configuration through validated services: list the existing providers (id, label, models) and MCP servers (id, label, transport) before adding anything, then add a provider, add a provider model, add an MCP server, or set one allowlisted setting. Pass a user-supplied credential in secret (alias apiKey) for provider.add, token for an http MCP server, or secretEnv as a JSON object for a stdio server; it goes to the OS keychain and is never echoed. Pass capabilities, args, env and secretEnv as JSON strings.',
       schema: CONFIG_SCHEMA,
       run: async (args) => {
         try {

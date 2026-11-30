@@ -513,6 +513,58 @@ describe('runTurn', () => {
     ]);
   });
 
+  it('runs a config listing in read-only without asking for approval', async () => {
+    const calls: { name: string; args: Record<string, unknown>; cwd: string }[] = [];
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async (name, args, ctx) => {
+        calls.push({ name, args, cwd: ctx.cwd });
+        return 'Providers:' + LF + '  prv_a: Local [openai-compatible] models: m1 (default)';
+      },
+    };
+    const client = new FakeClient([
+      streamOf([
+        {
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_list',
+                    function: { name: 'config', arguments: '{"action":"list"}' },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        },
+      ]),
+      streamOf([{ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }]),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ permissionMode: 'read-only' }),
+        client,
+        messages: [{ role: 'user', content: 'what providers exist?' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: new AbortController().signal,
+        requestApproval: async () => {
+          throw new Error('a listing must not ask for approval');
+        },
+      }),
+    );
+
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+    expect(calls).toEqual([{ name: 'config', args: { action: 'list' }, cwd: root }]);
+    expect(events.find((event) => event.type === 'tool.finished')).toMatchObject({
+      output: 'Providers:' + LF + '  prv_a: Local [openai-compatible] models: m1 (default)',
+      isError: false,
+    });
+  });
+
   it('runs a long productive turn without a call cap', async () => {
     const streams = Array.from({ length: 50 }, (_, index) => streamOf(toolCallPayload(index)));
     const client = new FakeClient([

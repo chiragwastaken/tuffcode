@@ -983,6 +983,10 @@ describe('classifyExtraTool', () => {
     expect(decisions('mcp', { action: 'list' })).toEqual(['deny', 'allow', 'allow', 'allow']);
   });
 
+  it('allows a config listing in every mode because it only reads rows', () => {
+    expect(decisions('config', { action: 'list' })).toEqual(['allow', 'allow', 'allow', 'allow']);
+  });
+
   it('classifies the write actions across the four modes', () => {
     expect(decisions('memory', { action: 'add' })).toEqual(['deny', 'approve', 'allow', 'allow']);
     expect(decisions('mcp', { action: 'call' })).toEqual(['deny', 'approve', 'approve', 'allow']);
@@ -1030,11 +1034,13 @@ describe('classifyExtraTool', () => {
     expect(classifyExtraTool('mcp', { action: 'call' }, 'accept-edits')).toBe('approve');
   });
 
-  it('denies an unknown or missing action in every mode', () => {
+  it('denies an unknown or missing action for mcp and memory but lets config report it', () => {
     for (const mode of MODES) {
       expect(classifyExtraTool('mcp', { action: 'destroy' }, mode)).toBe('deny');
       expect(classifyExtraTool('memory', {}, mode)).toBe('deny');
-      expect(classifyExtraTool('config', { action: 'provider.delete' }, mode)).toBe('deny');
+      // The config runner names the valid actions; a denial here would read as a
+      // permission error and send the model hunting for the wrong cause.
+      expect(classifyExtraTool('config', { action: 'provider.delete' }, mode)).toBe('allow');
     }
   });
 });
