@@ -1,12 +1,12 @@
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AdapterDeps, AdapterSession } from '@tuffcode/contracts';
+import type { AdapterDeps, AdapterSession, ServerEvent } from '@tuffcode/contracts';
 import { serverJsonPath } from '@tuffcode/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, migrate, openDb } from './db/index.js';
 import { createRepos } from './db/repos/index.js';
 import { dispatch } from './rpc.js';
-import { startServer, type RunningServer } from './server.js';
+import { pruneResolvedRemoteWarnings, startServer, type RunningServer } from './server.js';
 import type { SecretPort } from './secrets/bridge.js';
 import { createTempEnv, type TempEnv } from './test-support.js';
 
@@ -335,5 +335,23 @@ describe('server bootstrap', () => {
       turnId: 'turn_a',
       reason: 'error',
     });
+  });
+});
+
+describe('remote warning replay ring', () => {
+  it('drops resolved listener warnings and keeps unrelated ones', () => {
+    const events = [
+      { kind: 'event', type: 'server.warning', payload: { code: 'remote-bind-failed', message: 'a' } },
+      { kind: 'event', type: 'server.warning', payload: { code: 'remote-reconfigure-failed', message: 'b' } },
+      { kind: 'event', type: 'server.warning', payload: { code: 'remote-firewall-hint', message: 'c' } },
+      { kind: 'event', type: 'server.warning', payload: { code: 'other', message: 'd' } },
+      { kind: 'event', type: 'server.warning', payload: { message: 'no code' } },
+    ] as ServerEvent[];
+
+    pruneResolvedRemoteWarnings(events);
+
+    expect(
+      events.map((event) => (event.type === 'server.warning' ? event.payload.code : null)),
+    ).toEqual(['other', undefined]);
   });
 });

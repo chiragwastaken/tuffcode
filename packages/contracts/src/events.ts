@@ -302,6 +302,17 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
     z.object({
       message: z.string(),
       code: z.string().optional(),
+      /**
+       * Set by the socket layer on a frame it replays from the in-memory ring. A live
+       * frame is unmarked, so a renderer can tell "the same failure replayed to a new
+       * socket" from "the same failure happening again".
+       */
+      replayed: z.boolean().optional(),
+      /**
+       * One id per server process, set on every warning frame. A new process failing is a
+       * new failure even when the text is identical, so the renderer keys suppression on it.
+       */
+      instance: z.string().optional(),
     }),
   ),
 ]);

@@ -49,6 +49,43 @@ function openSocketWithHeaders(
   return promise;
 }
 
+/**
+ * Connects while collecting frames from the first tick. A replayed warning can arrive in
+ * the same burst as the handshake, so attaching the listener after `open` would race it.
+ */
+function openCollecting(
+  url: string,
+  protocols: string[],
+): Promise<{ socket: WebSocket; frames: Frame[] }> {
+  const { promise, resolve, reject } = Promise.withResolvers<{
+    socket: WebSocket;
+    frames: Frame[];
+  }>();
+  const socket = new WebSocket(url, protocols);
+  const frames: Frame[] = [];
+  socket.on('message', (data) => frames.push(parseFrame(data)));
+  socket.once('open', () => resolve({ socket, frames }));
+  socket.once('error', reject);
+  return promise;
+}
+
+/** Collecting variant for cookie-authenticated sockets, where frames race the handshake. */
+function openCollectingWithHeaders(
+  url: string,
+  headers: Record<string, string>,
+): Promise<{ socket: WebSocket; frames: Frame[] }> {
+  const { promise, resolve, reject } = Promise.withResolvers<{
+    socket: WebSocket;
+    frames: Frame[];
+  }>();
+  const socket = new WebSocket(url, [], { headers });
+  const frames: Frame[] = [];
+  socket.on('message', (data) => frames.push(parseFrame(data)));
+  socket.once('open', () => resolve({ socket, frames }));
+  socket.once('error', reject);
+  return promise;
+}
+
 function rejectionStatus(url: string, protocol: string): Promise<number> {
   const { promise, resolve, reject } = Promise.withResolvers<number>();
   const socket = new WebSocket(url, [protocol]);
@@ -639,6 +676,131 @@ describe('websocket transport', () => {
     expect(phoneTypes).toContain('server.warning');
     expect(phoneTypes).not.toContain('terminal.data');
     expect(phoneTypes).not.toContain('provider.login.output');
+  });
+
+  it('replays a warning that predates the socket, once per connection', async () => {
+    const server = await boot();
+    // The boot-time bind failure: emitted before any renderer can connect.
+    server.bus.emit({
+      kind: 'event',
+      type: 'server.warning',
+      payload: {
+        message: 'Remote access could not listen on 0.0.0.0:4310 (EADDRINUSE).',
+        code: 'remote-bind-failed',
+      },
+    });
+
+    const first = await openCollecting(`ws://127.0.0.1:${server.port}/ws`, [
+      `tuffcode.bearer.${server.token}`,
+    ]);
+    sockets.push(first.socket);
+    // The reply is ordered after every frame the server sent on connect, so by the time
+    // it arrives a duplicated replay would already be in the collected frames.
+    expect((await rpc(first.socket, 'replay-1', 'app.health', {})).ok).toBe(true);
+    const firstWarnings = first.frames.filter((frame) => frame.type === 'server.warning');
+    expect(firstWarnings).toHaveLength(1);
+    expect(firstWarnings[0]?.payload).toMatchObject({ code: 'remote-bind-failed' });
+
+    first.socket.terminate();
+    const second = await openCollecting(`ws://127.0.0.1:${server.port}/ws`, [
+      `tuffcode.bearer.${server.token}`,
+    ]);
+    sockets.push(second.socket);
+    expect((await rpc(second.socket, 'replay-2', 'app.health', {})).ok).toBe(true);
+    expect(second.frames.filter((frame) => frame.type === 'server.warning')).toHaveLength(1);
+  });
+
+  it('replays desktop listener warnings to the desktop only, never to a paired phone', async () => {
+    const server = await boot(true);
+    const token = await pairDevice(server);
+    const desktopOnly = [
+      'remote-bind-failed',
+      'remote-reconfigure-failed',
+      'remote-firewall-hint',
+    ];
+    for (const code of desktopOnly) {
+      server.bus.emit({
+        kind: 'event',
+        type: 'server.warning',
+        payload: { message: `${code} detail`, code },
+      });
+    }
+    server.bus.emit({
+      kind: 'event',
+      type: 'server.warning',
+      payload: { message: 'a different warning', code: 'other' },
+    });
+
+    const phone = await openCollectingWithHeaders(remoteSocketUrl(server), {
+      cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    sockets.push(phone.socket);
+    expect((await rpc(phone.socket, 'phone-replay', 'app.health', {})).ok).toBe(true);
+    const phoneCodes = phone.frames
+      .filter((frame) => frame.type === 'server.warning')
+      .map((frame) => (frame.payload as { code?: string }).code);
+    expect(phoneCodes).toEqual(['other']);
+
+    const desktop = await openCollecting(`ws://127.0.0.1:${server.port}/ws`, [
+      `tuffcode.bearer.${server.token}`,
+    ]);
+    sockets.push(desktop.socket);
+    expect((await rpc(desktop.socket, 'desktop-replay', 'app.health', {})).ok).toBe(true);
+    const desktopCodes = desktop.frames
+      .filter((frame) => frame.type === 'server.warning')
+      .map((frame) => (frame.payload as { code?: string }).code);
+    // The remote listener's own boot hint may already be in the ring, so pin the tail.
+    expect(desktopCodes.slice(-4)).toEqual([...desktopOnly, 'other']);
+  });
+
+  it('does not broadcast the desktop listener warnings to a paired phone live', async () => {
+    const server = await boot(true);
+    const token = await pairDevice(server);
+    const desktopOnly = [
+      'remote-bind-failed',
+      'remote-reconfigure-failed',
+      'remote-firewall-hint',
+    ];
+
+    const phone = await openSocketWithHeaders(remoteSocketUrl(server), {
+      cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    sockets.push(phone);
+    const phoneFrames: Frame[] = [];
+    phone.on('message', (data) => phoneFrames.push(parseFrame(data)));
+    const desktop = await openCollecting(`ws://127.0.0.1:${server.port}/ws`, [
+      `tuffcode.bearer.${server.token}`,
+    ]);
+    sockets.push(desktop.socket);
+
+    // Drain the handshake replay so only live frames are left in the collectors.
+    expect((await rpc(phone, 'live-phone-1', 'app.health', {})).ok).toBe(true);
+    expect((await rpc(desktop.socket, 'live-desktop-1', 'app.health', {})).ok).toBe(true);
+    phoneFrames.length = 0;
+    desktop.frames.length = 0;
+
+    for (const code of desktopOnly) {
+      server.bus.emit({
+        kind: 'event',
+        type: 'server.warning',
+        payload: { message: `${code} live`, code },
+      });
+    }
+    server.bus.emit({
+      kind: 'event',
+      type: 'server.warning',
+      payload: { message: 'a live warning that is not desktop-only', code: 'other' },
+    });
+
+    expect((await rpc(phone, 'live-phone-2', 'app.health', {})).ok).toBe(true);
+    expect((await rpc(desktop.socket, 'live-desktop-2', 'app.health', {})).ok).toBe(true);
+
+    const codes = (frames: Frame[]) =>
+      frames
+        .filter((frame) => frame.type === 'server.warning')
+        .map((frame) => (frame.payload as { code?: string }).code);
+    expect(codes(phoneFrames)).toEqual(['other']);
+    expect(codes(desktop.frames)).toEqual([...desktopOnly, 'other']);
   });
 
   it('broadcasts server events to connected clients', async () => {
