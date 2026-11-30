@@ -1,7 +1,8 @@
-import type { AdapterDeps, TurnContext } from '@tuffcode/contracts';
+import type { AdapterDeps, ExtraToolName, TurnContext } from '@tuffcode/contracts';
 import { SUBAGENT_TOOL_NAME, isSubagentAction, isSubagentType } from '@tuffcode/prompt';
 import { z } from 'zod';
 import { profileOffers, resolveToolOptions } from './tool-policy.js';
+import { executeWithRetry } from './tool-retry.js';
 
 /**
  * Tuffcode's own tools, defined once for every adapter that can execute them. The
@@ -33,6 +34,29 @@ function defined(args: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined));
 }
 
+/**
+ * One server-owned tool call. The harness and Claude share the retry rule: a result the
+ * runner marks retryable (a transport drop, a spawn failure, a timeout) is tried again
+ * with backoff, while a permission denial or a validation error returns at once. The
+ * final `isError` reaches the provider as the tool result's error flag.
+ */
+async function runExtra(
+  runner: NonNullable<AdapterDeps['extraTool']>,
+  name: ExtraToolName,
+  args: Record<string, unknown>,
+  scope: { cwd: string; threadId?: string },
+  signal: AbortSignal,
+): Promise<ToolText> {
+  try {
+    const result = await executeWithRetry(name, () => runner(name, defined(args), scope), {
+      signal,
+    });
+    return text(result.output, result.isError);
+  } catch (error) {
+    return failure(error);
+  }
+}
+
 /** The `config` schema mirrors the prompt tool, plus the secret fields this round adds. */
 const CONFIG_SCHEMA = {
   action: z.string(),
@@ -61,7 +85,7 @@ const CONFIG_SCHEMA = {
 };
 
 const MCP_SCHEMA = {
-  action: z.string(),
+  action: z.enum(['list', 'call']),
   server: z.string().optional(),
   tool: z.string().optional(),
   arguments: z.string().optional(),
@@ -94,13 +118,7 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
         task: z.string().optional(),
         phase: z.string().optional(),
       },
-      run: async (args) => {
-        try {
-          return text(await runner('todo', defined(args), scope));
-        } catch (error) {
-          return failure(error);
-        }
-      },
+      run: async (args) => runExtra(runner, 'todo', args, scope, ctx.signal),
     });
   }
 
@@ -181,13 +199,7 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
         tags: z.string().optional(),
         importance: z.string().optional(),
       },
-      run: async (args) => {
-        try {
-          return text(await runner('memory', defined(args), scope));
-        } catch (error) {
-          return failure(error);
-        }
-      },
+      run: async (args) => runExtra(runner, 'memory', args, scope, ctx.signal),
     });
   }
 
@@ -197,13 +209,7 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
       description:
         'Read or change Tuffcode configuration through validated services: list the existing providers (id, label, models) and MCP servers (id, label, transport) before adding anything, then add a provider, add a provider model, add an MCP server, or set one allowlisted setting. Pass a user-supplied credential in secret (alias apiKey) for provider.add, token for an http MCP server, or secretEnv as a JSON object for a stdio server; it goes to the OS keychain and is never echoed. Pass capabilities, args, env and secretEnv as JSON strings.',
       schema: CONFIG_SCHEMA,
-      run: async (args) => {
-        try {
-          return text(await runner('config', defined(args), scope));
-        } catch (error) {
-          return failure(error);
-        }
-      },
+      run: async (args) => runExtra(runner, 'config', args, scope, ctx.signal),
     });
   }
 
@@ -211,15 +217,9 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
     specs.push({
       name: 'mcp',
       description:
-        'List enabled MCP servers and their tools, or call one tool on one server. Pass arguments as a JSON object string.',
+        'List enabled MCP servers and their tools, or call one tool on one server. Call action list first: every tool name it prints is callable. Then call action call with the server id from that line, the exact tool name, and arguments as a JSON object string.',
       schema: MCP_SCHEMA,
-      run: async (args) => {
-        try {
-          return text(await runner('mcp', defined(args), scope));
-        } catch (error) {
-          return failure(error);
-        }
-      },
+      run: async (args) => runExtra(runner, 'mcp', args, scope, ctx.signal),
     });
   }
 
@@ -228,13 +228,7 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
       name: 'skill',
       description: 'Load the full instructions of one skill listed under Available skills.',
       schema: { name: z.string() },
-      run: async (args) => {
-        try {
-          return text(await runner('skill', defined(args), scope));
-        } catch (error) {
-          return failure(error);
-        }
-      },
+      run: async (args) => runExtra(runner, 'skill', args, scope, ctx.signal),
     });
   }
 
@@ -243,13 +237,7 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
       name: 'web_fetch',
       description: 'Fetch one public http or https URL and return its readable text.',
       schema: { url: z.string(), max_chars: z.number().int().min(500).max(64000).optional() },
-      run: async (args) => {
-        try {
-          return text(await runner('web_fetch', defined(args), scope));
-        } catch (error) {
-          return failure(error);
-        }
-      },
+      run: async (args) => runExtra(runner, 'web_fetch', args, scope, ctx.signal),
     });
   }
 
@@ -264,13 +252,7 @@ export function tuffcodeToolSpecs(deps: AdapterDeps, ctx: TurnContext): Tuffcode
         freshness: z.enum(['day', 'week', 'month', 'year']).optional(),
         site: z.string().optional(),
       },
-      run: async (args) => {
-        try {
-          return text(await runner('web_search', defined(args), scope));
-        } catch (error) {
-          return failure(error);
-        }
-      },
+      run: async (args) => runExtra(runner, 'web_search', args, scope, ctx.signal),
     });
   }
 

@@ -62,6 +62,12 @@ export interface ToolExecResult {
    * turn has vision and otherwise name them in a text note. Never persisted or logged.
    */
   images?: ToolResultImage[];
+  /**
+   * Set only for a transient failure the harness may retry: a spawn, a timeout, a
+   * dropped transport. A validation error the model can fix, a permission denial, and
+   * a destructive action that may have partly applied stay false.
+   */
+  retryable?: boolean;
 }
 
 export type ToolExecutor = (
@@ -81,8 +87,8 @@ function ok(output: string): ToolExecResult {
   return { output, isError: false };
 }
 
-function fail(output: string): ToolExecResult {
-  return { output, isError: true };
+function fail(output: string, retryable = false): ToolExecResult {
+  return { output, isError: true, ...(retryable ? { retryable: true } : {}) };
 }
 
 /**
@@ -1295,11 +1301,15 @@ async function extraTool(
     return fail('tool arguments must be a JSON object');
   }
   try {
-    const output = await runner(name, args as Record<string, unknown>, {
+    const result = await runner(name, args as Record<string, unknown>, {
       cwd: ctx.cwd,
       ...(ctx.threadId === undefined ? {} : { threadId: ctx.threadId }),
     });
-    return ok(capOutput(output));
+    return {
+      output: capOutput(result.output),
+      isError: result.isError,
+      ...(result.retryable === true ? { retryable: true } : {}),
+    };
   } catch (error) {
     return fail(errorMessage(error));
   }

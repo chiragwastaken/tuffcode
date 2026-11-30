@@ -43,6 +43,7 @@ import {
 } from '../tool-policy.js';
 import { isExtraToolName } from '../extra-tools.js';
 import { redactToolInput } from '../redact.js';
+import { executeWithRetry, raceInterrupt } from '../tool-retry.js';
 
 const LF = String.fromCharCode(10);
 
@@ -587,13 +588,21 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
           // is reported for this call only.
           inFlight.set(
             position,
-            executeTool(
-              block.name,
-              plans[position]?.args ?? {},
-              ctx,
-              state,
-              deps,
-              deps.extraTool,
+            raceInterrupt(
+              executeWithRetry(
+                block.name,
+                () =>
+                  executeTool(
+                    block.name,
+                    plans[position]?.args ?? {},
+                    ctx,
+                    state,
+                    deps,
+                    deps.extraTool,
+                  ),
+                { signal },
+              ),
+              signal,
             ).then(
               (result) => ({ index: position, result }),
               (error: unknown) => ({
@@ -677,13 +686,13 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
             }
           }
           if (result === null) {
-            result = await executeTool(
-              call.name,
-              plan?.args ?? {},
-              ctx,
-              state,
-              deps,
-              deps.extraTool,
+            result = await raceInterrupt(
+              executeWithRetry(
+                call.name,
+                () => executeTool(call.name, plan?.args ?? {}, ctx, state, deps, deps.extraTool),
+                { signal },
+              ),
+              signal,
             );
           }
 

@@ -27,7 +27,10 @@ const ResponseSchema = z.object({
   error: z.object({ message: z.string().optional() }).optional(),
 });
 
-const ToolsResultSchema = z.object({ tools: z.array(z.unknown()).optional() });
+const ToolsResultSchema = z.object({
+  tools: z.array(z.unknown()).optional(),
+  nextCursor: z.string().optional(),
+});
 
 const ToolSchema = z.object({
   name: z.string().min(1),
@@ -37,7 +40,11 @@ const ToolSchema = z.object({
 
 const InputSchema = z.record(z.string(), z.unknown());
 
-const ContentResultSchema = z.object({ content: z.array(z.unknown()).optional() });
+const ContentResultSchema = z.object({
+  content: z.array(z.unknown()).optional(),
+  structuredContent: z.unknown().optional(),
+  isError: z.boolean().optional(),
+});
 
 const TextContentSchema = z.object({ type: z.literal('text'), text: z.string() });
 
@@ -77,12 +84,45 @@ export interface McpClientOptions {
   platform?: NodeJS.Platform;
 }
 
+/** One `tools/call` answer: the text the model reads and whether the tool failed. */
+export interface McpCallResult {
+  text: string;
+  isError: boolean;
+}
+
+/**
+ * A failure of the transport itself: spawn, child exit, request timeout, a closed
+ * client, an oversized line. These are worth retrying because the server may come
+ * back; a JSON-RPC error from a live server is not (the request itself was wrong).
+ */
+export class McpTransportError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'McpTransportError';
+  }
+}
+
+/**
+ * A response line over the cap. Deterministic for the same request, so it is not a
+ * transport failure and is never retried: ten attempts would only re-spawn and
+ * re-transfer the same line.
+ */
+export class McpLineTooLongError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'McpLineTooLongError';
+  }
+}
+
 export interface McpClient {
   initialize(): Promise<void>;
   listTools(): Promise<McpTool[]>;
-  callTool(name: string, args: Record<string, unknown>): Promise<string>;
+  callTool(name: string, args: Record<string, unknown>): Promise<McpCallResult>;
   close(): Promise<void>;
 }
+
+/** A `tools/list` page is followed to the last one, but never forever. */
+export const MAX_TOOL_PAGES = 20;
 
 interface PendingRequest {
   method: string;
@@ -107,8 +147,11 @@ function capResult(text: string): string {
   return text.length > MCP_RESULT_LIMIT ? text.slice(0, MCP_RESULT_LIMIT) : text;
 }
 
-/** Tools from a `tools/list` result; malformed entries are skipped. Shared by both transports. */
-export function parseToolsResult(raw: unknown): McpTool[] {
+/**
+ * One `tools/list` page; malformed entries are skipped. Shared by both transports.
+ * `nextCursor` is what makes a server with more tools than one page callable at all.
+ */
+export function parseToolsPage(raw: unknown): { tools: McpTool[]; nextCursor: string | null } {
   const result = ToolsResultSchema.safeParse(raw);
   const entries = result.success ? (result.data.tools ?? []) : [];
   const tools: McpTool[] = [];
@@ -122,11 +165,16 @@ export function parseToolsResult(raw: unknown): McpTool[] {
       inputSchema: inputSchema.success ? inputSchema.data : {},
     });
   }
-  return tools;
+  const cursor = result.success ? result.data.nextCursor : undefined;
+  return { tools, nextCursor: cursor === undefined || cursor.length === 0 ? null : cursor };
 }
 
-/** The text of a `tools/call` result, non-text parts as JSON, capped. */
-export function parseCallResult(raw: unknown): string {
+/**
+ * A `tools/call` result: text parts joined, a non-text part as JSON. A result with no
+ * content but `structuredContent` is serialized instead of dropped, and the MCP
+ * `isError` flag is kept so a tool failure reaches the model as a failed result.
+ */
+export function parseCallResult(raw: unknown): McpCallResult {
   const result = ContentResultSchema.safeParse(raw);
   const content = result.success ? (result.data.content ?? []) : [];
   const parts: string[] = [];
@@ -134,7 +182,14 @@ export function parseCallResult(raw: unknown): string {
     const text = TextContentSchema.safeParse(entry);
     parts.push(text.success ? text.data.text : JSON.stringify(entry));
   }
-  return capResult(parts.join(''));
+  if (parts.length === 0) {
+    const structured = result.success ? result.data.structuredContent : undefined;
+    if (structured !== undefined) parts.push(JSON.stringify(structured));
+  }
+  return {
+    text: capResult(parts.join('')),
+    isError: result.success && result.data.isError === true,
+  };
 }
 
 export function createMcpClient(server: McpServer, options: McpClientOptions = {}): McpClient {
@@ -163,8 +218,11 @@ export function createMcpClient(server: McpServer, options: McpClientOptions = {
     return ` (stderr: ${trimmed.slice(-STDERR_SUFFIX_LIMIT)})`;
   }
 
-  function rejectPending(message: string): void {
-    const error = new Error(`${message}${stderrSuffix()}`);
+  function transportError(message: string): McpTransportError {
+    return new McpTransportError(`${message}${stderrSuffix()}`);
+  }
+
+  function rejectPending(error: Error): void {
     for (const request of pending.values()) {
       clearTimeout(request.timer);
       request.reject(error);
@@ -175,20 +233,20 @@ export function createMcpClient(server: McpServer, options: McpClientOptions = {
   function shutdown(message: string): void {
     if (closed) return;
     closed = true;
-    rejectPending(message);
+    rejectPending(transportError(message));
     killProcessTree(child, platform);
   }
 
   function write(value: Record<string, unknown>): void {
-    if (closed) throw new Error(`MCP client is closed${stderrSuffix()}`);
+    if (closed) throw transportError('MCP client is closed');
     const stdin = child.stdin;
-    if (stdin === null) throw new Error('MCP server stdin is not available');
+    if (stdin === null) throw transportError('MCP server stdin is not available');
     stdin.write(`${JSON.stringify(value)}\n`);
   }
 
   function handleLine(line: string): void {
     if (line.length > MAX_LINE_BUFFER) {
-      rejectPending(LINE_TOO_LONG);
+      rejectPending(new McpLineTooLongError(LINE_TOO_LONG));
       return;
     }
     let decoded: unknown;
@@ -234,7 +292,7 @@ export function createMcpClient(server: McpServer, options: McpClientOptions = {
       // buffered. The client stays open: the next complete line works normally.
       discarding = true;
       buffer = '';
-      rejectPending(LINE_TOO_LONG);
+      rejectPending(new McpLineTooLongError(LINE_TOO_LONG));
     }
   });
 
@@ -254,7 +312,7 @@ export function createMcpClient(server: McpServer, options: McpClientOptions = {
   });
 
   function request(method: string, params: Record<string, unknown>): Promise<unknown> {
-    if (closed) return Promise.reject(new Error(`MCP client is closed${stderrSuffix()}`));
+    if (closed) return Promise.reject(transportError('MCP client is closed'));
     const id = nextId;
     nextId += 1;
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
@@ -268,7 +326,7 @@ export function createMcpClient(server: McpServer, options: McpClientOptions = {
     } catch (error) {
       pending.delete(id);
       clearTimeout(timer);
-      reject(error instanceof Error ? error : new Error('MCP write failed'));
+      reject(error instanceof Error ? error : transportError('MCP write failed'));
     }
     return promise;
   }
@@ -287,7 +345,18 @@ export function createMcpClient(server: McpServer, options: McpClientOptions = {
       return initPromise;
     },
 
-    listTools: async () => parseToolsResult(await request('tools/list', {})),
+    listTools: async () => {
+      const tools: McpTool[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < MAX_TOOL_PAGES; page += 1) {
+        const raw = await request('tools/list', cursor === null ? {} : { cursor });
+        const parsed = parseToolsPage(raw);
+        tools.push(...parsed.tools);
+        cursor = parsed.nextCursor;
+        if (cursor === null) break;
+      }
+      return tools;
+    },
 
     callTool: async (name, args) =>
       parseCallResult(await request('tools/call', { name, arguments: args })),

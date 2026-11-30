@@ -50,6 +50,13 @@ describe('allowedToolSchemas', () => {
     ).toContain('web_search');
   });
 
+  it('constrains the mcp action so the model cannot invent one', () => {
+    const mcp = allowedToolSchemas(undefined, { extra: true, mcp: true }).find(
+      (tool) => tool.name === 'mcp',
+    );
+    expect(mcp?.parameters.properties['action']?.enum).toEqual(['list', 'call']);
+  });
+
   it('keeps the subagent and extra tools outside a narrowed allowlist', () => {
     expect(
       allowedToolSchemas(['read'], { subagent: true, extra: true }).map((tool) => tool.name),

@@ -302,7 +302,7 @@ describe('ACP adapter session over an in-process fake agent', () => {
       env: {},
       extraTool: async (name, args) => {
         calls.push({ name, args });
-        return `configured ${String(args.action)}`;
+        return { output: `configured ${String(args.action)}`, isError: false };
       },
     };
   }
@@ -559,7 +559,7 @@ describe('ACP adapter session over an in-process fake agent', () => {
       env: {},
       extraTool: async () => {
         calls += 1;
-        return 'fetched';
+        return { output: 'fetched', isError: false };
       },
     };
     const { session, observed } = await openFakeSession(
@@ -598,7 +598,7 @@ describe('ACP adapter session over an in-process fake agent', () => {
       env: {},
       extraTool: async () => {
         calls += 1;
-        return 'fetched';
+        return { output: 'fetched', isError: false };
       },
     };
     const { session, observed } = await openFakeSession(
@@ -633,7 +633,7 @@ describe('ACP adapter session over an in-process fake agent', () => {
       env: {},
       extraTool: async () => {
         calls += 1;
-        return 'fetched';
+        return { output: 'fetched', isError: false };
       },
     };
     const { session, observed } = await openFakeSession(

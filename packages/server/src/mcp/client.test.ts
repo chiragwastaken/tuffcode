@@ -9,6 +9,8 @@ import {
   MCP_CLIENT_VERSION,
   MCP_PROTOCOL_VERSION,
   MCP_RESULT_LIMIT,
+  McpLineTooLongError,
+  McpTransportError,
   createMcpClient,
   type McpChild,
   type McpSpawnOptions,
@@ -229,6 +231,58 @@ describe('MCP stdio client', () => {
     await client.close();
   });
 
+  it('follows nextCursor to the last page so every tool is listed', async () => {
+    const { fake, child } = fakeChild((message, target) => {
+      if (initializer(target, message)) return;
+      if (message['method'] === 'tools/list') {
+        const cursor = (message['params'] as Record<string, unknown> | undefined)?.['cursor'];
+        if (cursor === undefined) {
+          respond(target, message, { tools: [{ name: 'alpha' }], nextCursor: 'page-2' });
+          return;
+        }
+        respond(target, message, { tools: [{ name: 'tools/beta' }, { name: 'gamma' }] });
+      }
+    });
+    const client = createMcpClient(server(), { spawnFn: () => child });
+
+    const tools = await client.listTools();
+
+    expect(tools.map((tool) => tool.name)).toEqual(['alpha', 'tools/beta', 'gamma']);
+    expect(fake.writes.map((write) => write['params'])).toEqual([{}, { cursor: 'page-2' }]);
+    await client.close();
+  });
+
+  it('keeps the MCP isError flag and serializes structuredContent', async () => {
+    let reply: Record<string, unknown> = {
+      content: [{ type: 'text', text: 'permission denied by server' }],
+      isError: true,
+    };
+    const { child } = fakeChild((message, target) => {
+      if (initializer(target, message)) return;
+      if (message['method'] === 'tools/call') respond(target, message, reply);
+    });
+    const client = createMcpClient(server(), { spawnFn: () => child });
+
+    const failed = await client.callTool('write_file', {});
+    expect(failed).toEqual({ text: 'permission denied by server', isError: true });
+
+    reply = { structuredContent: { rows: 2 } };
+    const structured = await client.callTool('count', {});
+    expect(structured).toEqual({ text: '{"rows":2}', isError: false });
+    await client.close();
+  });
+
+  it('classifies a timeout as a transport error', async () => {
+    const { child } = fakeChild((message, target) => {
+      if (initializer(target, message)) return;
+      // tools/list is never answered, so the request timer fires.
+    });
+    const client = createMcpClient(server(), { spawnFn: () => child, timeoutMs: 20 });
+
+    await expect(client.listTools()).rejects.toBeInstanceOf(McpTransportError);
+    await client.close();
+  });
+
   it('joins text content, stringifies other content and caps the result', async () => {
     let reply = [
       { type: 'text', text: 'hello' },
@@ -241,8 +295,9 @@ describe('MCP stdio client', () => {
     });
     const client = createMcpClient(server(), { spawnFn: () => child });
 
-    const text = await client.callTool('read_file', { path: 'src' });
-    expect(text).toBe('hello{"type":"image","data":{"mimeType":"image/png"}} world');
+    const result = await client.callTool('read_file', { path: 'src' });
+    expect(result.text).toBe('hello{"type":"image","data":{"mimeType":"image/png"}} world');
+    expect(result.isError).toBe(false);
     expect(fake.writes[0]).toMatchObject({
       method: 'tools/call',
       params: { name: 'read_file', arguments: { path: 'src' } },
@@ -250,7 +305,7 @@ describe('MCP stdio client', () => {
 
     reply = [{ type: 'text', text: 'x'.repeat(MCP_RESULT_LIMIT + 5_000) }];
     const capped = await client.callTool('dump', {});
-    expect(capped).toHaveLength(MCP_RESULT_LIMIT);
+    expect(capped.text).toHaveLength(MCP_RESULT_LIMIT);
     await client.close();
   });
 
@@ -335,7 +390,10 @@ describe('MCP stdio client', () => {
     });
     const client = createMcpClient(server(), { spawnFn: () => child });
 
-    await expect(client.listTools()).rejects.toThrow(tooLong);
+    const first = client.listTools();
+    // A deterministic oversized line is not a transport failure, so it is not retried.
+    await expect(first).rejects.toBeInstanceOf(McpLineTooLongError);
+    await expect(first).rejects.not.toBeInstanceOf(McpTransportError);
     await expect(client.listTools()).rejects.toThrow(tooLong);
     await expect(client.listTools()).resolves.toEqual([
       { name: 'recovered', description: '', inputSchema: {} },

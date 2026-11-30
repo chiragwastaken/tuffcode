@@ -16,6 +16,8 @@ export type ToolParameterType = 'string' | 'integer' | 'boolean';
 export interface ToolParameterSchema {
   type: ToolParameterType;
   description?: string;
+  /** The only accepted values; the provider sees this and cannot pick another. */
+  enum?: readonly string[];
   minimum?: number;
   maximum?: number;
   default?: string | number | boolean;
@@ -195,27 +197,26 @@ export interface ExtraToolSchema {
 export const MCP_TOOL: ExtraToolSchema = {
   name: 'mcp',
   description:
-    'List enabled MCP servers and their tools, or call one tool on one server. Pass arguments as a JSON object string.',
+    'List MCP servers and their tools, then call one: action list prints every callable name; action call takes that server id, the tool name, and arguments as a JSON object string.',
   parameters: {
     type: 'object',
     properties: {
       action: {
         type: 'string',
-        description:
-          'Action: list enabled servers and their tools, or call one tool on one server.',
+        enum: ['list', 'call'],
+        description: 'list shows servers and tools; call runs one.',
       },
       server: {
         type: 'string',
-        description: 'Server id from the list action. Required for call.',
+        description: 'For call: the bracketed id, or a unique label.',
       },
       tool: {
         type: 'string',
-        description: 'Tool name on that server. Required for call.',
+        description: 'For call: the exact tool name list prints.',
       },
       arguments: {
         type: 'string',
-        description:
-          'JSON object string of arguments for the MCP tool, for example {"path":"src"}. Omit when the tool takes none.',
+        description: 'For call: a JSON object string, for example {"path":"src"}. Omit if none.',
       },
     },
     required: ['action'],
