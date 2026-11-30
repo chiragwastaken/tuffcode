@@ -628,6 +628,25 @@ describe('provider model discovery', () => {
     expect(result.models[0]?.capabilities).toBeNull();
   });
 
+  it('retries a transient 502 during discovery instead of reporting no models', async () => {
+    const provider = seedProvider(ctx, 'openai-compatible', { baseUrl: 'https://gateway.test' });
+    let calls = 0;
+    const result = await discoverModels(provider, {
+      secret: null,
+      retry: { sleep: async () => undefined, random: () => 0 },
+      fetchFn: fakeFetch(async () => {
+        calls += 1;
+        return calls === 1
+          ? new Response('bad gateway', { status: 502 })
+          : new Response(JSON.stringify({ data: [{ id: 'recovered' }] }), { status: 200 });
+      }),
+    });
+
+    expect(result.models.map((model) => model.id)).toEqual(['recovered']);
+    expect(result.error).toBeUndefined();
+    expect(calls).toBe(2);
+  });
+
   it('records which discovery path wrote the refreshed rows', async () => {
     const provider = seedProvider(ctx, 'openai-compatible', { baseUrl: 'https://gateway.test' });
     await providerModels(
