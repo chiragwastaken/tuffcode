@@ -1,4 +1,11 @@
-import type { ExecutionMode, PermissionMode, Thread } from '@tuffcode/contracts';
+import type {
+  ExecutionMode,
+  Message,
+  PermissionMode,
+  Thread,
+  ThreadStatus,
+} from '@tuffcode/contracts';
+import { isLiveThreadStatus } from '@tuffcode/contracts';
 import { newId, worktreesRoot } from '@tuffcode/shared';
 import { removeStoredAttachments } from './attachments/store.js';
 import type { Repos } from './db/repos/index.js';
@@ -190,7 +197,7 @@ export function updateThread(repos: Repos, request: UpdateThreadRequest): Thread
     const provider = repos.providers.get(request.providerId);
     if (provider === undefined) throw notFound('provider not found');
     if (!provider.enabled) throw new RpcError('provider-unavailable', 'provider is disabled');
-    if (existing.status === 'running' || existing.status === 'needs-approval') {
+    if (isLiveThreadStatus(existing.status)) {
       throw conflict('stop the running turn before switching providers');
     }
     // A model id belongs to its provider, so a move must name the model on the new one.
@@ -254,8 +261,17 @@ export async function deleteThread(
 /** Messages kept verbatim when a thread is compacted; the rest fold into a digest. */
 export const COMPACT_KEEP_MESSAGES = 8;
 
-/** The digest is stored as one system row, so it stays bounded. */
-const COMPACT_DIGEST_LIMIT = 2000;
+/**
+ * The digest is stored as one system row, so it stays bounded. It must also hold a
+ * previous digest whole (itself up to this bound) plus the lines a second compact
+ * folds: that compact removes at least `COMPACT_KEEP_MESSAGES + 1` rows, about 900
+ * characters of lines, so 2000 truncated two realistic digests. 4096 covers a full
+ * previous digest plus a fresh section, and anything larger is cut with a visible note.
+ */
+export const COMPACT_DIGEST_LIMIT = 4096;
+
+/** Marks a digest whose carried history did not fit under the limit. */
+const COMPACT_PARTIAL_NOTE = '\n[Summary truncated: the earlier digest did not fit.]';
 
 export interface ClearThreadResult {
   messages: number;
@@ -263,17 +279,30 @@ export interface ClearThreadResult {
 }
 
 /**
- * Empties a thread's transcript and event log. The caller drops the cached adapter
- * session first, so the model starts without the earlier conversation either.
+ * A live turn owns the adapter stream, so rewriting the transcript under it would let
+ * the turn settle into rows that were just deleted. The refusal names the status, so
+ * the caller knows whether to wait, approve, or stop.
+ */
+function refuseLiveTurn(status: ThreadStatus, action: 'clearing' | 'compacting'): void {
+  if (isLiveThreadStatus(status)) throw conflict(`stop the ${status} turn before ${action}`);
+}
+
+/**
+ * Empties a thread's transcript, event log, and turn history. The caller drops the
+ * cached adapter session first, so the model starts without the earlier conversation
+ * either. Turn rows go too: a cleared thread that keeps a finished turn reads as if
+ * the transcript it no longer has had one.
  */
 export async function clearThread(repos: Repos, threadId: string): Promise<ClearThreadResult> {
   const thread = getThread(repos, threadId);
-  if (thread.status === 'running') throw conflict('stop the running turn before clearing');
+  refuseLiveTurn(thread.status, 'clearing');
   const candidates = repos.messages.attachmentIdsOfThread(thread.id);
-  const result = repos.transaction(() => ({
-    messages: repos.messages.removeByThread(thread.id),
-    events: repos.events.removeByThread(thread.id),
-  }));
+  const result = repos.transaction(() => {
+    const messages = repos.messages.removeByThread(thread.id);
+    const events = repos.events.removeByThread(thread.id);
+    repos.turns.removeByThread(thread.id);
+    return { messages, events };
+  });
   await pruneAttachmentBytes(repos, candidates);
   return result;
 }
@@ -289,9 +318,51 @@ function digestLine(role: string, content: string): string {
 }
 
 /**
+ * Builds one digest from the folded rows. Ordinary rows become one collapsed line
+ * each; a previous digest is the only record of the oldest folded rows, so it is
+ * carried whole under the new lines instead of being collapsed to one 100-character
+ * line. When the carried text cannot fit the limit, the digest says it is partial.
+ */
+function compactDigest(removed: readonly Message[], instructions: string): string {
+  let digest = `Compacted ${removed.length} earlier messages.`;
+  if (instructions.length > 0) digest += ` Instructions: ${instructions}`;
+  const lines: string[] = [];
+  for (const message of removed) {
+    if (message.role === 'system') continue;
+    const line = digestLine(message.role, message.content);
+    if (digest.length + line.length + 1 > COMPACT_DIGEST_LIMIT) break;
+    lines.push(line);
+  }
+  if (lines.length > 0) digest += `\n${lines.join('\n')}`;
+
+  const carried = removed
+    .filter((message) => message.role === 'system')
+    .map((message) => message.content.trim())
+    .filter((text) => text.length > 0)
+    .join('\n\n');
+  if (carried.length === 0) return digest;
+  const room = COMPACT_DIGEST_LIMIT - digest.length - 1;
+  if (carried.length <= room) return `${digest}\n${carried}`;
+  if (room <= COMPACT_PARTIAL_NOTE.length) {
+    const head = digest.slice(0, Math.max(0, COMPACT_DIGEST_LIMIT - COMPACT_PARTIAL_NOTE.length));
+    return `${head}${COMPACT_PARTIAL_NOTE}`;
+  }
+  return `${digest}\n${carried.slice(0, room - COMPACT_PARTIAL_NOTE.length)}${COMPACT_PARTIAL_NOTE}`;
+}
+
+/**
  * Folds all but the newest `COMPACT_KEEP_MESSAGES` rows into one system digest.
  * The transcript the UI renders keeps only the recent rows; the digest preserves a
  * short record of what was removed.
+ *
+ * The cut starts after the last system row. A digest row sorts last by `createdAt`, so a
+ * second compact would otherwise keep it and append a second digest, which the renderer
+ * replays as two cards. Cutting after it folds the previous digest into the new one.
+ *
+ * The cut also lands on a prompt boundary. A kept answer whose prompt was folded would be
+ * hidden by the renderer and would not appear in the digest either, so the cut moves
+ * forward until the first kept row is not an answer: the whole turn is folded and the
+ * digest carries both halves.
  */
 export async function compactThread(
   repos: Repos,
@@ -299,22 +370,16 @@ export async function compactThread(
   instructions = '',
 ): Promise<CompactThreadResult> {
   const thread = getThread(repos, threadId);
-  if (thread.status === 'running') throw conflict('stop the running turn before compacting');
+  refuseLiveTurn(thread.status, 'compacting');
   const messages = repos.messages.list(thread.id, 1000);
   if (messages.length <= COMPACT_KEEP_MESSAGES) {
     return { removed: 0, kept: messages.length };
   }
-  const removed = messages.slice(0, messages.length - COMPACT_KEEP_MESSAGES);
-  const note = instructions.trim();
-  let digest = `Compacted ${removed.length} earlier messages.`;
-  if (note.length > 0) digest += ` Instructions: ${note}`;
-  const lines: string[] = [];
-  for (const message of removed) {
-    const line = digestLine(message.role, message.content);
-    if (digest.length + line.length + 1 > COMPACT_DIGEST_LIMIT) break;
-    lines.push(line);
-  }
-  if (lines.length > 0) digest += `\n${lines.join('\n')}`;
+  const lastDigest = messages.findLastIndex((message) => message.role === 'system');
+  let cut = Math.max(messages.length - COMPACT_KEEP_MESSAGES, lastDigest + 1);
+  while (cut < messages.length && messages[cut]?.role === 'assistant') cut += 1;
+  const removed = messages.slice(0, cut);
+  const digest = compactDigest(removed, instructions.trim());
   const createdAt = new Date().toISOString();
   const candidates: string[] = [];
   for (const message of removed) {

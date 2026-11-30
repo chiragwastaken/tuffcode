@@ -182,7 +182,10 @@ describe('MCP service', () => {
     const child = autoChild();
     const service = createMcpService(ctx.repos, { spawnFn: () => child });
 
-    await expect(service.callTool(server.id, 'read_file', { path: 'src' })).resolves.toBe('called');
+    await expect(service.callTool(server.id, 'read_file', { path: 'src' })).resolves.toEqual({
+      text: 'called',
+      isError: false,
+    });
   });
 });
 

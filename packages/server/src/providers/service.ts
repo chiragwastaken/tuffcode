@@ -8,6 +8,7 @@ import type { Secrets } from '../secrets/bridge.js';
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { configuredCommand, resolveCliPath, runCommand, type RunCommand } from './command.js';
 import { DEFAULT_ANTHROPIC_BASE_URL, validateProviderConfig } from './config.js';
+import { fetchWithRetry, type RetrySeams } from './fetch-retry.js';
 import { HINTS } from './hints.js';
 import { createProviderLogins, type KillLoginTree, type SpawnLoginPty } from './login.js';
 import {
@@ -68,12 +69,15 @@ export interface ProvidersServiceDeps {
   spawnPty?: SpawnLoginPty;
   killTree?: KillLoginTree;
   discovery?: ProviderDiscoveryOverrides;
+  /** Timing seams for the provider probes; production uses real waits. */
+  retry?: RetrySeams;
   /** Where the model metadata index is cached; unset skips models.dev enrichment. */
   cacheDir?: string;
 }
 
-const TEST_TIMEOUT_MS = 5_000;
 const ANTHROPIC_VERSION = '2023-06-01';
+/** A vendor CLI status command may not block the test button longer than this. */
+const TEST_TIMEOUT_MS = 5_000;
 
 /** The bridge key for one provider. The database only ever stores this string. */
 export function providerSecretKey(providerId: string): string {
@@ -108,11 +112,6 @@ function configString(config: Record<string, unknown>, key: string): string | nu
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
 
-function failure(error: unknown): string {
-  const message = error instanceof Error ? error.message : 'request failed';
-  return `request failed: ${message}`;
-}
-
 export function createProvidersService(deps: ProvidersServiceDeps): ProvidersService {
   const fetchFn = deps.fetchFn ?? fetch;
   const runCommandFn = deps.runCommand ?? runCommand;
@@ -143,6 +142,7 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       secret,
       fetchFn,
       resolveCommand: deps.resolveCommand,
+      ...(deps.retry === undefined ? {} : { retry: deps.retry }),
       ...(deps.cacheDir === undefined ? {} : { cacheDir: deps.cacheDir }),
       ...deps.discovery,
     };
@@ -191,6 +191,25 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
     })().catch(() => undefined);
   }
 
+  /**
+   * One probe path for both API kinds. A transient 5xx or transport failure is retried
+   * inside a fixed wall clock; a bad key or a missing route fails on the first answer.
+   */
+  async function probeModels(
+    url: string,
+    headers: Record<string, string>,
+  ): Promise<ProviderTestResult> {
+    const outcome = await fetchWithRetry({
+      url,
+      headers,
+      fetchFn,
+      ...(deps.retry === undefined ? {} : { retry: deps.retry }),
+    });
+    if (outcome.response === null) return { ok: false, detail: outcome.error ?? 'request failed' };
+    const models = modelIds(await outcome.response.json().catch(() => null));
+    return { ok: true, detail: `${models.length} models available`, models };
+  }
+
   async function testOpenAI(
     config: Record<string, unknown>,
     secretRef: string | null,
@@ -200,19 +219,7 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
     const secret = await secretFor(secretRef);
     if (secret !== null) headers['authorization'] = `Bearer ${secret}`;
     Object.assign(headers, stringHeaders(config['headers']));
-    try {
-      const response = await fetchFn(`${baseUrl}/models`, {
-        headers,
-        signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
-      });
-      if (!response.ok) {
-        return { ok: false, detail: `endpoint returned HTTP ${response.status}` };
-      }
-      const models = modelIds(await response.json().catch(() => null));
-      return { ok: true, detail: `${models.length} models available`, models };
-    } catch (error) {
-      return { ok: false, detail: failure(error) };
-    }
+    return probeModels(`${baseUrl}/models`, headers);
   }
 
   async function testAnthropic(
@@ -230,19 +237,7 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       'x-api-key': secret,
     };
     Object.assign(headers, stringHeaders(config['headers']));
-    try {
-      const response = await fetchFn(url, {
-        headers,
-        signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
-      });
-      if (!response.ok) {
-        return { ok: false, detail: `endpoint returned HTTP ${response.status}` };
-      }
-      const models = modelIds(await response.json().catch(() => null));
-      return { ok: true, detail: `${models.length} models available`, models };
-    } catch (error) {
-      return { ok: false, detail: failure(error) };
-    }
+    return probeModels(url, headers);
   }
 
   async function testCommand(

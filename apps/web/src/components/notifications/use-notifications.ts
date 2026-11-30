@@ -1,7 +1,8 @@
-import type { ThreadStatus } from '@tuffcode/contracts';
+import type { Settings, Thread, ThreadStatus } from '@tuffcode/contracts';
 import { useEffect, useRef } from 'react';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
+import type { TrayReport } from '../../types';
 import {
   hasRunningThread,
   keepAwakeFor,
@@ -9,6 +10,27 @@ import {
   shouldNotify,
   trackThreadStatus,
 } from './notification-model';
+
+/**
+ * The tray payload: the ids of running threads and the three booleans main needs.
+ * Returns null until settings have loaded, so the tray keeps its neutral default.
+ */
+export function trayReport(
+  threads: Readonly<Record<string, Thread>>,
+  settings: Settings | null | undefined,
+): TrayReport | null {
+  if (settings === null || settings === undefined) return null;
+  const values = Object.values(threads);
+  return {
+    runningThreadIds: values
+      .filter((thread) => thread.status === 'running')
+      .map((thread) => thread.id)
+      .toSorted(),
+    keepInTray: settings.keepInTray,
+    remoteEnabled: settings.remote.enabled,
+    awaitingApproval: values.some((thread) => thread.status === 'needs-approval'),
+  };
+}
 
 /**
  * Desktop notifications and keep-awake. Notifications follow the Notifications
@@ -46,4 +68,29 @@ export function useNotifications(): void {
   useEffect(() => {
     window.tuffcode?.setKeepAwake?.(keepAwakeFor(keepAwake, anyRunning));
   }, [anyRunning, keepAwake]);
+
+  const settings = useAppStore((state) => state.settings);
+  const threads = useAppStore((state) => state.threads);
+  const lastTrayReport = useRef<string | null>(null);
+
+  // The store updates on every streamed frame, so compare the payload and report only
+  // when it changes. The tray menu must not be rebuilt on every token.
+  useEffect(() => {
+    const report = trayReport(threads, settings);
+    if (report === null) return;
+    const serialized = JSON.stringify(report);
+    if (serialized === lastTrayReport.current) return;
+    lastTrayReport.current = serialized;
+    window.tuffcode?.reportTrayState?.(report);
+  }, [settings, threads]);
+
+  // The tray's Stop all runs interrupts through the renderer's live RPC socket.
+  useEffect(() => {
+    const unsubscribe = window.tuffcode?.onTrayStopAll?.((threadIds) => {
+      for (const id of threadIds) {
+        void rpc.request('threads.interrupt', { id }).catch(() => undefined);
+      }
+    });
+    return () => unsubscribe?.();
+  }, [rpc]);
 }

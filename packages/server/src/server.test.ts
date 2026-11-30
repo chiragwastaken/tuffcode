@@ -1,12 +1,12 @@
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AdapterDeps, AdapterSession } from '@tuffcode/contracts';
+import type { AdapterDeps, AdapterSession, ServerEvent } from '@tuffcode/contracts';
 import { serverJsonPath } from '@tuffcode/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { closeDb, migrate, openDb } from './db/index.js';
 import { createRepos } from './db/repos/index.js';
 import { dispatch } from './rpc.js';
-import { startServer, type RunningServer } from './server.js';
+import { pruneResolvedRemoteWarnings, startServer, type RunningServer } from './server.js';
 import type { SecretPort } from './secrets/bridge.js';
 import { createTempEnv, type TempEnv } from './test-support.js';
 
@@ -252,6 +252,15 @@ describe('server bootstrap', () => {
       id: 'sess_mcp',
       providerId: 'prv_a',
       capabilities: { tools: true, approvals: true, resume: false, models: false },
+      serverTools: {
+        subagent: true,
+        extra: true,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        webSearch: true,
+        mcp: true,
+      },
       send: () => ({
         [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
       }),
@@ -300,7 +309,11 @@ describe('server bootstrap', () => {
     expect(running.providers.list()).toEqual([]);
 
     const pending = running.secrets.get('provider:prv_a');
-    const request = port.sent[0] as Record<string, unknown>;
+    // Boot also reads the search key, so the provider request is not necessarily first.
+    const request = port.sent
+      .map((entry) => entry as Record<string, unknown>)
+      .find((entry) => entry['key'] === 'provider:prv_a');
+    if (request === undefined) throw new Error('the provider key was never requested');
     expect(request).toMatchObject({ type: 'secret.get', key: 'provider:prv_a' });
     port.reply({ id: request['id'], type: 'secret.result', ok: true, value: 'sk-from-main' });
     await expect(pending).resolves.toBe('sk-from-main');
@@ -322,5 +335,23 @@ describe('server bootstrap', () => {
       turnId: 'turn_a',
       reason: 'error',
     });
+  });
+});
+
+describe('remote warning replay ring', () => {
+  it('drops resolved listener warnings and keeps unrelated ones', () => {
+    const events = [
+      { kind: 'event', type: 'server.warning', payload: { code: 'remote-bind-failed', message: 'a' } },
+      { kind: 'event', type: 'server.warning', payload: { code: 'remote-reconfigure-failed', message: 'b' } },
+      { kind: 'event', type: 'server.warning', payload: { code: 'remote-firewall-hint', message: 'c' } },
+      { kind: 'event', type: 'server.warning', payload: { code: 'other', message: 'd' } },
+      { kind: 'event', type: 'server.warning', payload: { message: 'no code' } },
+    ] as ServerEvent[];
+
+    pruneResolvedRemoteWarnings(events);
+
+    expect(
+      events.map((event) => (event.type === 'server.warning' ? event.payload.code : null)),
+    ).toEqual(['other', undefined]);
   });
 });

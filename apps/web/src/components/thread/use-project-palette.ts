@@ -1,8 +1,9 @@
 import type { Command, Skill } from '@tuffcode/contracts';
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import type { RpcClient } from '../../rpc/client';
+import { RpcRequestError, type RpcClient } from '../../rpc/client';
 import { useRpc } from '../../rpc/rpc-context';
+import { loadMentionFiles, type MentionFiles } from './mentions';
 
 export interface PaletteData {
   commands: Command[];
@@ -95,4 +96,42 @@ export function useProjectPalette(projectId: string | undefined, enabled: boolea
   }, [enabled, projectId, rpc, version]);
 
   return data;
+}
+
+const EMPTY_FILES: MentionFiles = { paths: [], truncated: false };
+
+/**
+ * The thread's file list for the `@` palette. It loads the first time a mention
+ * trigger appears, shares the promise per thread, and empties while another thread's
+ * list is on its way.
+ */
+export function useMentionFiles(threadId: string | undefined, enabled: boolean): MentionFiles {
+  const rpc = useRpc();
+  const [files, setFiles] = useState<MentionFiles>(EMPTY_FILES);
+
+  useEffect(() => {
+    setFiles(EMPTY_FILES);
+  }, [threadId]);
+
+  useEffect(() => {
+    if (!threadId || !enabled) return;
+    let cancelled = false;
+    loadMentionFiles(rpc, threadId).then(
+      (loaded) => {
+        if (!cancelled) setFiles(loaded);
+      },
+      (error: unknown) => {
+        if (cancelled) return;
+        // A paired phone is not allowed to list files, so the palette simply stays
+        // closed there instead of reporting a method the surface cannot use.
+        if (error instanceof RpcRequestError && error.code === 'permission-denied') return;
+        toast.error(error instanceof Error ? error.message : 'Could not list files for mentions.');
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [enabled, threadId, rpc]);
+
+  return files;
 }

@@ -1,4 +1,5 @@
 import type { PermissionMode, RemoteSettings, Settings } from '@tuffcode/contracts';
+import { discoverInterfaces, type InterfaceMap } from './interfaces.js';
 
 /**
  * Which principal opened a socket. The desktop renderer presents the bearer token from
@@ -53,7 +54,34 @@ export const REMOTE_ALLOWED_METHODS: Readonly<Record<string, true>> = {
   'threads.send': true,
   'threads.update': true,
   'todos.get': true,
+  'usage.get': true,
 };
+
+/**
+ * Methods the phone surfaces can invoke, kept beside the allowlist so a control added
+ * to a phone panel is checked against what a paired device may call. Reads and turn
+ * controls only; no write method belongs here.
+ */
+export const PHONE_SURFACE_METHODS: readonly string[] = [
+  'app.health',
+  'checkpoints.list',
+  'commands.list',
+  'council.latest',
+  'council.status',
+  'diff.get',
+  'messages.list',
+  'models.list',
+  'providers.list',
+  'subagents.get',
+  'subagents.list',
+  'subagents.questions',
+  'threads.approve',
+  'threads.events',
+  'threads.get',
+  'threads.interrupt',
+  'threads.send',
+  'todos.get',
+];
 
 /**
  * Server events a paired device may receive. `terminal.data` carries a shell stream and
@@ -171,19 +199,158 @@ export function remoteTransportAllowsCookie(
   return secure || loopbackPeer || remote.allowInsecureLan;
 }
 
+export interface PairingLinkError {
+  readonly code: string;
+  readonly message: string;
+}
+
 export interface PairingLinkResult {
   readonly url?: string;
-  readonly error?: { code: string; message: string };
+  readonly error?: PairingLinkError;
+}
+
+const IPV4_HOST = /^\d{1,3}(\.\d{1,3}){3}$/;
+
+function isPrivateIpv4(address: string): boolean {
+  const parts = address.split('.').map(Number);
+  if (parts.length !== 4) return false;
+  if (parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
+  const [first = 0, second = 0] = parts;
+  return (
+    first === 10 ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168)
+  );
+}
+
+function compareIpv4(left: string, right: string): number {
+  const a = left.split('.').map(Number);
+  const b = right.split('.').map(Number);
+  for (let index = 0; index < 4; index += 1) {
+    const delta = (a[index] ?? 0) - (b[index] ?? 0);
+    if (delta !== 0) return delta;
+  }
+  return 0;
+}
+
+/**
+ * The address to put in a pairing link when the user has not set one. The interface
+ * classes come from `discoverInterfaces`; pairing narrows those candidates to an
+ * RFC1918 IPv4 on a `lan` interface. A public address is not something this process
+ * should publish on its own, and link-local is never dialable. The sort makes the pick
+ * stable across calls, so pressing Refresh cannot flip the link between two interfaces.
+ */
+export function discoverLanAddress(interfaces: InterfaceMap): string | undefined {
+  const candidates = discoverInterfaces(interfaces)
+    .filter(
+      (candidate) =>
+        candidate.family === 'IPv4' &&
+        candidate.class === 'lan' &&
+        isPrivateIpv4(candidate.address),
+    )
+    .map((candidate) => ({ name: candidate.name, address: candidate.address }));
+  candidates.sort((left, right) => {
+    if (left.name !== right.name) return left.name < right.name ? -1 : 1;
+    return compareIpv4(left.address, right.address);
+  });
+  return candidates[0]?.address;
+}
+
+function hostnameOf(host: string): string {
+  if (host.startsWith('[')) {
+    const end = host.indexOf(']');
+    return end === -1 ? host : host.slice(1, end);
+  }
+  const colon = host.lastIndexOf(':');
+  return colon === -1 ? host : host.slice(0, colon);
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '::1' || hostname.startsWith('127.');
+}
+
+function isWildcardBind(host: string): boolean {
+  return host === '0.0.0.0' || host === '::' || host === '[::]';
+}
+
+/**
+ * The host half of `isAllowedHost` in `http.ts`, applied to a candidate URL before it
+ * is published. Kept in step with that function on purpose: a link this resolver hands
+ * out must be one the request handler accepts.
+ */
+function pairingHostAllowed(url: URL, remote: RemoteSettings): boolean {
+  const hostname = hostnameOf(url.host).toLowerCase();
+  if (isLoopbackHostname(hostname)) return true;
+  if (!remote.enabled) return false;
+  if (hostname === remote.bindHost.trim().toLowerCase()) return true;
+  const wildcard = isWildcardBind(remote.bindHost.trim());
+  if (wildcard && (IPV4_HOST.test(hostname) || hostname.includes(':'))) return true;
+  const origin = `http://${url.host.toLowerCase()}`;
+  return remote.allowedOrigins.some(
+    (allowed) => allowed.trim().replace(/\/+$/, '').toLowerCase() === origin,
+  );
+}
+
+/**
+ * A plain HTTP link to a network address hands the session cookie to anyone who can
+ * read that network, and the claim endpoint refuses it unless the user opted in.
+ */
+function transportRefusal(remote: RemoteSettings, url: URL): PairingLinkError | undefined {
+  if (url.protocol !== 'http:') return undefined;
+  if (isLoopbackHostname(hostnameOf(url.host).toLowerCase())) return undefined;
+  if (remote.allowInsecureLan) return undefined;
+  return {
+    code: 'insecure-transport',
+    message:
+      `The pairing link would be ${url.origin}, which sends the session cookie over plain HTTP ` +
+      'where anyone on that network can read it. Turn on "Allow plain HTTP on a network address" ' +
+      'in Settings > Remote access, or set "Address phones use" to an HTTPS address.',
+  };
+}
+
+function hostRefusal(remote: RemoteSettings, url: URL): PairingLinkError | undefined {
+  if (pairingHostAllowed(url, remote)) return undefined;
+  return {
+    code: 'host-not-allowed',
+    message:
+      `The server would refuse requests for ${url.host} because it is not the bind address ` +
+      'and is not listed in "Extra allowed origins" in Settings > Remote access. Add ' +
+      `${url.origin} there, or set "Address phones use" to an address the host check accepts.`,
+  };
+}
+
+/**
+ * Why a direct pairing link would fail, or undefined when it would work. Exported so
+ * the host-check guard has a test that does not depend on a machine's interfaces.
+ */
+export function pairingBaseRefusal(
+  remote: RemoteSettings,
+  candidate: string,
+): PairingLinkError | undefined {
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return {
+      code: 'invalid-public-url',
+      message: 'the pairing address is not an http or https URL',
+    };
+  }
+  return transportRefusal(remote, url) ?? hostRefusal(remote, url);
 }
 
 /**
  * The link a phone opens. A loopback URL is useless to a phone, so the link comes from
- * the configured public address or from a concrete bound address, and the request is
- * refused with a message when neither exists.
+ * the configured public address, a concrete bound address, or a private LAN address
+ * discovered on this machine. A bound or discovered candidate is only published after
+ * the transport and host preflight pass, and the refusal names the setting that blocks
+ * pairing. A configured public address is the user's explicit choice and is returned as
+ * given; the claim endpoint still enforces the transport gate on it.
  */
 export function resolvePairingBase(
   remote: RemoteSettings,
   requestOrigin: string | undefined,
+  interfaces: InterfaceMap,
 ): PairingLinkResult {
   const publicUrl = remote.publicUrl.trim().replace(/\/+$/, '');
   if (publicUrl.length > 0) {
@@ -202,25 +369,76 @@ export function resolvePairingBase(
       },
     };
   }
+
   const bind = remote.bindHost.trim();
+  const bareBind = bind.replace(/^\[|\]$/g, '');
   const loopbackBind =
-    bind.replace(/^\[|\]$/g, '').toLowerCase() === 'localhost' ||
-    bind === '::1' ||
-    bind.startsWith('127.');
-  const concrete = bind.length > 0 && bind !== '0.0.0.0' && bind !== '::' && bind !== '[::]';
+    bareBind.toLowerCase() === 'localhost' ||
+    bareBind === '::1' ||
+    bareBind.startsWith('127.');
+  const wildcardBind = isWildcardBind(bind);
+  const concrete = bind.length > 0 && !wildcardBind;
+  let refusal: PairingLinkError | undefined;
+
   if (concrete && !loopbackBind) {
-    const host = bind.includes(':') && !bind.startsWith('[') ? `[${bind}]` : bind;
-    return { url: `http://${host}:${remote.port}` };
+    const host = bareBind.includes(':') ? `[${bareBind}]` : bareBind;
+    const candidate = `http://${host}:${remote.port}`;
+    refusal = pairingBaseRefusal(remote, candidate);
+    if (refusal === undefined) return { url: candidate };
   }
+
+  // A loopback listener cannot accept the address a phone dials, so discovery is only
+  // consulted for a wildcard bind. A loopback bind is refused below with its own code.
+  if (wildcardBind) {
+    const discovered = discoverLanAddress(interfaces);
+    if (discovered !== undefined) {
+      const candidate = `http://${discovered}:${remote.port}`;
+      const problem = pairingBaseRefusal(remote, candidate);
+      if (problem === undefined) return { url: candidate };
+      refusal ??= problem;
+    }
+  }
+
   if (requestOrigin !== undefined && requestOrigin.length > 0) {
     try {
       const parsed = new URL(requestOrigin);
-      if (parsed.hostname !== 'localhost' && !parsed.hostname.startsWith('127.')) {
-        return { url: requestOrigin.replace(/\/+$/, '') };
+      const hostname = hostnameOf(parsed.host).toLowerCase();
+      if (hostname !== 'localhost' && !hostname.startsWith('127.')) {
+        const candidate = requestOrigin.replace(/\/+$/, '');
+        // The origin is where the desktop browser already connected, so only the
+        // transport gate applies here; the host policy for it is tracked separately.
+        const problem = transportRefusal(remote, parsed);
+        if (problem === undefined) return { url: candidate };
+        refusal ??= problem;
       }
     } catch {
       // Fall through to the refusal below.
     }
+  }
+
+  if (refusal !== undefined) return { error: refusal };
+  if (loopbackBind) {
+    return {
+      error: {
+        code: 'loopback-bind',
+        message:
+          `Remote access is bound to ${bind}, so only this machine can connect and a phone ` +
+          'cannot reach the link. Set "Bind address" in Settings > Remote access to a LAN ' +
+          'address or 0.0.0.0, or set "Address phones use" to an address a phone can ' +
+          'reach, then create the link again.',
+      },
+    };
+  }
+  if (wildcardBind) {
+    return {
+      error: {
+        code: 'no-lan-address',
+        message:
+          'No private LAN address was found on this machine, so there is no address to put ' +
+          'in the pairing link. Set "Address phones use" in Settings > Remote access to an ' +
+          'address a phone can reach.',
+      },
+    };
   }
   return {
     error: {
@@ -229,6 +447,25 @@ export function resolvePairingBase(
         'Set "Address phones use" to an address a phone can reach, or bind to a LAN or Tailscale address, before creating a pairing link',
     },
   };
+}
+
+/**
+ * The origin the server publishes for pairing, from the settings alone: the configured
+ * public address first, then a concrete bound address. The request origin is deliberately
+ * not consulted, so the host policy cannot be steered by the client's Host header, and it
+ * goes through `resolvePairingBase` so the link and the accepted host cannot drift.
+ */
+export function resolvePairingOrigin(
+  remote: RemoteSettings,
+  interfaces: InterfaceMap,
+): URL | undefined {
+  const base = resolvePairingBase(remote, undefined, interfaces);
+  if (base.url === undefined) return undefined;
+  try {
+    return new URL(base.url);
+  } catch {
+    return undefined;
+  }
 }
 
 /**

@@ -1,9 +1,17 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { DEFAULT_REMOTE_SETTINGS, type RemoteSettings, type Settings } from '@tuffcode/contracts';
+import {
+  DEFAULT_REMOTE_SETTINGS,
+  remoteListenerChanged,
+  type RemoteSettings,
+  type ServerEvent,
+  type Settings,
+} from '@tuffcode/contracts';
 import {
   cacheRoot,
   createLogger,
@@ -19,9 +27,16 @@ import {
   type AdapterFactoryOverrides,
 } from './adapters/factory.js';
 import { createResolveCommand } from './adapters/resolveCommand.js';
-import { createSessionAuth, createPairingStore, ensureToken, hashSecret, verifyToken } from './auth.js';
+import {
+  createSessionAuth,
+  createPairingStore,
+  ensureToken,
+  hashSecret,
+  verifyToken,
+} from './auth.js';
 import { searchMemory } from './brain/search.js';
 import { createBrainStore } from './brain/store.js';
+import { createBrowserBridge, type Browser } from './browser/bridge.js';
 import { createRunningBudget } from './budget.js';
 import { createCommandHandlers } from './commands/handlers.js';
 import { recoverOrphanedGoals } from './council/recover.js';
@@ -31,7 +46,12 @@ import { createRepos, type Repos } from './db/repos/index.js';
 import { createWarningLog, type DiagnosticsInput } from './diagnostics.js';
 import { createEventBus, type EventBus } from './events.js';
 import { createHttpServer as createHttpSurface } from './http.js';
+import { discoverInterfaces } from './interfaces.js';
+import { createDiagnosticsTool } from './lsp/diagnostics-tool.js';
+import { createLspManager } from './lsp/manager.js';
+import { createPostEditDiagnostics } from './lsp/post-edit.js';
 import { createMcpService, type McpService } from './mcp/service.js';
+import { createPeersService } from './peers/service.js';
 import { createProvidersService, type ProvidersService } from './providers/service.js';
 import { createTerminalHandlers } from './pty/handlers.js';
 import { TerminalService } from './pty/service.js';
@@ -49,16 +69,99 @@ import { createPluginsService } from './plugins/service.js';
 import { createTodoHandlers } from './todos/rpc.js';
 import { createTodoService } from './todos/service.js';
 import { createWebFetch } from './tools/web-fetch.js';
+import { createSearchHolder } from './tools/search/holder.js';
+import { createWebSearchTool } from './tools/search/tool.js';
 import type { Subagents } from './subagents/types.js';
 import { createExtraTools } from './tools/extra.js';
 import { createRemoteSockets } from './remote-sockets.js';
 import { attachWebSocket, type AttachedWebSocket } from './ws.js';
+
+/** How many recent warnings a renderer that connects late is replayed. */
+const RECENT_WARNING_LIMIT = 20;
+
+/** Warning codes a listener that is up, or turned off, has resolved. */
+const RESOLVED_REMOTE_WARNING_CODES: Readonly<Record<string, true>> = {
+  'remote-bind-failed': true,
+  'remote-reconfigure-failed': true,
+  'remote-firewall-hint': true,
+};
+
+/**
+ * Drops warnings a live listener makes false. They are never persisted, but the ring is
+ * replayed to every new socket, so a resolved failure would otherwise come back after a
+ * reload and tell the user remote is down while it is up.
+ */
+export function pruneResolvedRemoteWarnings(events: ServerEvent[]): void {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== 'server.warning') continue;
+    const code = event.payload.code;
+    if (code !== undefined && RESOLVED_REMOTE_WARNING_CODES[code] === true) events.splice(index, 1);
+  }
+}
+
+/** Node attaches the errno to syscall errors; fall back to the error name. */
+function errorCode(error: unknown): string {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof error.code === 'string'
+  ) {
+    return error.code;
+  }
+  return error instanceof Error ? error.name : 'UNKNOWN';
+}
+
+function hasBinary(name: string): boolean {
+  const path = process.env.PATH ?? '';
+  return path
+    .split(':')
+    .some((directory) => directory.length > 0 && existsSync(resolve(directory, name)));
+}
+
+/** The firewall tool this host actually has, or a generic instruction when neither is found. */
+function firewallAllowHint(port: number): string {
+  if (hasBinary('ufw')) return `open TCP ${port} with sudo ufw allow ${port}/tcp`;
+  if (hasBinary('firewall-cmd')) {
+    return `open TCP ${port} with sudo firewall-cmd --add-port=${port}/tcp --permanent && sudo firewall-cmd --reload`;
+  }
+  return `allow TCP ${port} inbound in your firewall (ufw or firewalld)`;
+}
+
+/** Hostname of an http(s) public URL, or undefined when it is unset or unusable. */
+function publicHostname(publicUrl: string): string | undefined {
+  const raw = publicUrl.trim();
+  if (raw.length === 0) return undefined;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    return parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * True when the public host names this machine. A mismatch on Linux usually means the
+ * traffic arrives through NAT or a proxy, so a closed firewall port is the likely reason
+ * a phone cannot connect.
+ */
+function publicHostIsLocal(hostname: string): boolean {
+  if (hostname === 'localhost' || hostname === '::1' || hostname.startsWith('127.')) return true;
+  return discoverInterfaces(networkInterfaces()).some(
+    (candidate) =>
+      candidate.address.toLowerCase() === hostname || candidate.name.toLowerCase() === hostname,
+  );
+}
 
 export interface ServerJson {
   port: number;
   token: string;
   pid: number;
   startedAt: number;
+  /** The remote listener's port while remote access is on, otherwise null. */
+  remotePort: number | null;
 }
 
 export interface StartServerOptions {
@@ -66,7 +169,7 @@ export interface StartServerOptions {
   dbFile?: string;
   port?: number;
   writeServerJson?: boolean;
-  /** Electron's utilityProcess message port for the safeStorage bridge. */
+  /** Electron's utilityProcess message port for the safeStorage and browser bridges. */
   parentPort?: SecretPort;
   /** Handler maps owned by other slices, merged into the registry. */
   featureHandlers?: readonly RpcHandlers[];
@@ -91,6 +194,7 @@ export interface RunningServer {
   runner: Runner;
   providers: ProvidersService;
   secrets: Secrets;
+  browser: Browser;
   mcp: McpService;
   /** Effective remote access settings right now; replaced when the user saves. */
   readonly remote: RemoteSettings;
@@ -150,6 +254,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   // made the provider Vision toggle unreachable for those rows. Null them once per boot.
   repos.providers.repairDefaultCapabilities();
   const bus = createEventBus();
+  /** One id per server process: a new process failing is a new failure to the renderer. */
+  const warningInstance = randomUUID();
+
+  function emitWarning(payload: { message: string; code?: string }): void {
+    bus.emit({
+      kind: 'event',
+      type: 'server.warning',
+      payload: { ...payload, instance: warningInstance },
+    });
+  }
   const token = ensureToken();
   const startedAt = Date.now();
   const storedRemote = repos.settings.get().remote ?? DEFAULT_REMOTE_SETTINGS;
@@ -167,11 +281,37 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const logger = options.logger ?? createLogger({ dir: logsDir(), channel: 'server' });
   const adapterLogger = createLogger({ dir: logsDir(), channel: 'adapter' });
   const secrets = createSecretBridge(options.parentPort);
-  const resolveCommand = createResolveCommand();
-  const warnings = createWarningLog();
-  bus.subscribe((event) => {
-    if (event.type === 'server.warning') warnings.push(event.payload.message);
+  const searchHolder = createSearchHolder({
+    secrets,
+    settings: () => repos.settings.get(),
   });
+  // The bridge may answer slowly or never (a headless run has no port); the tool stays
+  // absent until the read settles, and the read never rejects.
+  void searchHolder.refresh().catch(() => undefined);
+  const browser = createBrowserBridge(options.parentPort);
+  const resolveCommand = createResolveCommand();
+  // Servers stay lazy: nothing spawns until the diagnostics slice asks for a file.
+  const lsp = createLspManager({ resolveCommand, logger });
+  // Read the setting per edit so turning it off takes effect without a restart.
+  const postEditDiagnostics = createPostEditDiagnostics({
+    manager: lsp,
+    enabled: () => repos.settings.get().lsp.postEdit,
+  });
+  const warnings = createWarningLog();
+  // A renderer can connect long after a boot-time bind failure, so the last warnings are
+  // kept in memory and replayed once to each new socket. They are never persisted.
+  const recentWarnings: ServerEvent[] = [];
+  bus.subscribe((event) => {
+    // A proxied frame never drives a local control path.
+    if (event.peerId !== undefined) return;
+    if (event.type !== 'server.warning') return;
+    warnings.push(event.payload.message);
+    recentWarnings.push(event);
+    if (recentWarnings.length > RECENT_WARNING_LIMIT) {
+      recentWarnings.splice(0, recentWarnings.length - RECENT_WARNING_LIMIT);
+    }
+  });
+  const peers = createPeersService({ repos, bus, secrets, logger });
 
   const providers = createProvidersService({
     repos,
@@ -213,6 +353,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       },
     },
     webFetch: createWebFetch(),
+    diagnostics: createDiagnosticsTool({ manager: lsp }),
+    webSearch: async (input) => {
+      const service = searchHolder.service();
+      if (service === null) throw new Error('web_search is unavailable');
+      return createWebSearchTool(service)(input);
+    },
     emit: (event) => bus.emit(event),
   });
   // The runner needs adapter deps and the subagent service needs the runner, so the
@@ -225,6 +371,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     resolveCommand,
     extraTool: extraTools.run,
     mcpServers: () => mcp.launchMap(),
+    diagnostics: postEditDiagnostics,
     subagentControl: async (request) => {
       if (subagentsRef === undefined) throw new Error('subagent service is not ready');
       return subagentsRef.control(request);
@@ -240,6 +387,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     logger,
     secrets,
     settings: () => repos.settings.get(),
+    search: {
+      available: () => searchHolder.available(),
+      provider: () => searchHolder.provider(),
+    },
     createAdapter: (provider, secret) =>
       createAdapterForProvider(provider, adapterDeps, secret, options.adapterOverrides ?? {}),
   });
@@ -301,6 +452,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     onData: ({ threadId, terminalId, data }) => {
       bus.emit({ kind: 'event', type: 'terminal.data', threadId, payload: { terminalId, data } });
     },
+    onWarning: (message) => {
+      bus.emit({ kind: 'event', type: 'server.warning', payload: { message, code: 'pty' } });
+    },
+    logger,
+    warnings,
   });
 
   const sockets = createRemoteSockets();
@@ -330,6 +486,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     council,
     subagents,
     mcp,
+    peers,
+    search: searchHolder,
     featureHandlers: [
       createTerminalHandlers(terminals),
       createTodoHandlers({ todos }),
@@ -347,6 +505,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     getSettings,
     sockets,
     allowSessionAuth: false,
+    getRecentWarnings: () => recentWarnings,
   });
 
   // The desktop listener stays on loopback at a stable OS assigned port. Remote access
@@ -379,20 +538,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       getSettings,
       sockets,
       allowSessionAuth: true,
+      getRecentWarnings: () => recentWarnings,
     });
     try {
       await listen(server, remote.bindHost, remote.port);
     } catch (error) {
       await attached.close();
       server.closeAllConnections();
-      const reason = error instanceof Error ? error.message : String(error);
-      bus.emit({
-        kind: 'event',
-        type: 'server.warning',
-        payload: {
-          message: `Remote access could not listen on ${remote.bindHost}:${remote.port} (${reason}). The desktop stays on loopback.`,
-          code: 'remote-bind-failed',
-        },
+      const detail = error instanceof Error ? error.message : String(error);
+      emitWarning({
+        message: `Remote access could not listen on ${remote.bindHost}:${remote.port} (${errorCode(error)}). ${detail}. The desktop stays on loopback.`,
+        code: 'remote-bind-failed',
       });
       return;
     }
@@ -400,6 +556,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     remoteServer = server;
     remoteWs = attached;
     remotePort = address !== null && typeof address !== 'string' ? address.port : undefined;
+    // The listener is up, so the old bind and reconfigure failures are no longer true.
+    pruneResolvedRemoteWarnings(recentWarnings);
+    const boundPort = remotePort ?? remote.port;
+    const publicHost = publicHostname(remote.publicUrl);
+    if (process.platform === 'linux' && publicHost !== undefined && !publicHostIsLocal(publicHost)) {
+      emitWarning({
+        code: 'remote-firewall-hint',
+        message: `Remote access is listening on ${remote.bindHost}:${boundPort}, but ${publicHost} is not an address of this machine. If a phone cannot connect, ${firewallAllowHint(boundPort)}.`,
+      });
+    }
   };
 
   const closeRemoteListener = async (): Promise<void> => {
@@ -408,6 +574,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     remoteServer = undefined;
     remoteWs = undefined;
     remotePort = undefined;
+    // Nothing is listening now, so a warning about the previous listener is history the
+    // next socket must not be told; a fresh failure emits its own warning.
+    pruneResolvedRemoteWarnings(recentWarnings);
     sockets.disconnectAllRemote();
     if (attached !== undefined) await attached.close();
     if (server !== undefined) {
@@ -420,27 +589,24 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const reconfigureRemote = async (next: RemoteSettings): Promise<void> => {
     const previous = remote;
     remote = next;
-    const listenerChanged =
-      previous.enabled !== next.enabled ||
-      previous.bindHost !== next.bindHost ||
-      previous.port !== next.port;
-    if (!listenerChanged) return;
+    // The same predicate the renderer uses to clear a stale banner, so the two agree on
+    // what a rebind is.
+    if (!remoteListenerChanged(previous, next)) return;
     await closeRemoteListener();
     await openRemoteListener();
   };
 
   bus.subscribe((event) => {
+    // A peer's settings must never move this machine's remote listener.
+    if (event.peerId !== undefined) return;
     if (event.type !== 'settings.updated') return;
     const next = event.payload.remote;
     if (JSON.stringify(next) === JSON.stringify(remote)) return;
     void reconfigureRemote(next).catch((error: unknown) => {
-      bus.emit({
-        kind: 'event',
-        type: 'server.warning',
-        payload: {
-          message: `Remote access could not be reconfigured: ${error instanceof Error ? error.message : String(error)}`,
-          code: 'remote-reconfigure-failed',
-        },
+      const detail = error instanceof Error ? error.message : String(error);
+      emitWarning({
+        message: `Remote access could not be reconfigured for ${next.bindHost}:${next.port} (${errorCode(error)}). ${detail}`,
+        code: 'remote-reconfigure-failed',
       });
     });
   });
@@ -449,12 +615,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    peers.dispose();
     await council.dispose();
     await subagents.dispose();
     await runner.disposeAll();
     mcp.dispose();
     secrets.dispose();
+    browser.dispose();
     await terminals.disposeAll();
+    await lsp.dispose();
     await closeRemoteListener();
     await ws.close();
     httpServer.closeIdleConnections();
@@ -479,10 +648,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   }
   const port = (address as AddressInfo).port;
   await openRemoteListener();
+  // Persisted links open after both listeners are up, so a reconnect never races a
+  // half-started server. Each link is independent; a peer that is down is reported
+  // disconnected and retried without blocking startup or local RPC.
+  peers.start();
 
   if (options.writeServerJson !== false) {
     try {
-      writeServerJson({ port, token, pid: process.pid, startedAt });
+      writeServerJson({ port, token, pid: process.pid, startedAt, remotePort: remotePort ?? null });
     } catch (error) {
       await close();
       throw error;
@@ -502,6 +675,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     runner,
     providers,
     secrets,
+    browser,
     mcp,
     get remote() {
       return remote;
