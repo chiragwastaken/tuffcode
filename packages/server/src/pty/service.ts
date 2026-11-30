@@ -5,7 +5,7 @@ import { spawn, type IPty } from 'node-pty';
 import type { Repos } from '../db/repos/index.js';
 import { conflict, notFound } from '../errors.js';
 import { scrubbedEnv } from '../git/runGit.js';
-import { resolveShell, type ShellExists } from './shell.js';
+import { resolveShell, shellFamily, type ShellExists } from './shell.js';
 
 /** One chunk of pty output, tagged so the caller can broadcast `terminal.data`. */
 export interface TerminalDataEvent {
@@ -161,7 +161,11 @@ export class TerminalService {
   }
 
   /** Spawns a shell in the thread's checkout (or the project folder for folder threads). */
-  open(threadId: string, cols: number, rows: number): { terminalId: string } {
+  open(
+    threadId: string,
+    cols: number,
+    rows: number,
+  ): { terminalId: string; shellFamily: 'posix' | 'powershell' | 'cmd' } {
     const cwd = terminalCwd(this.#repos, threadId);
     const shell = resolveShell(this.#repos.settings.get().shell, this.#shellExists);
     const terminalId = newId('term');
@@ -171,7 +175,7 @@ export class TerminalService {
       rows,
       cwd,
       env: terminalEnv(),
-      useConptyDll: true,
+      ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
     });
     let resolveExit!: () => void;
     const exited = new Promise<void>((resolve) => {
@@ -201,7 +205,7 @@ export class TerminalService {
       resolveExit();
       this.#sessions.delete(terminalId);
     });
-    return { terminalId };
+    return { terminalId, shellFamily: shellFamily(shell) };
   }
 
   input(terminalId: string, data: string): void {

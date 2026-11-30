@@ -1,5 +1,5 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { request as httpRequest, type Server } from 'node:http';
+import { request as httpRequest, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import {
   PairCreateResultSchema,
   REMOTE_SESSION_COOKIE,
   RemoteSessionListSchema,
+  RemoteSessionViewSchema,
   type RemoteSettings,
 } from '@tuffcode/contracts';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -59,7 +60,7 @@ interface Harness {
   repos: Repos;
   pairing: PairingStore;
   sessions: SessionAuth;
-  remote: RemoteSettings;
+  setRemote(next: Partial<RemoteSettings>): void;
   sockets: RemoteSockets;
   db: DatabaseSync;
   env: TempEnv;
@@ -99,7 +100,7 @@ async function startHarness(
   let nowMs = START;
   const pairing = createPairingStore({ now: () => nowMs });
   const sessions = createSessionAuth(repos.remoteSessions);
-  const remote: RemoteSettings = { ...DEFAULT_REMOTE_SETTINGS, ...options.remote };
+  let remote: RemoteSettings = { ...DEFAULT_REMOTE_SETTINGS, ...options.remote };
   const webRoot = options.withWebRoot === false ? undefined : writeWebRoot();
   const sockets = createRemoteSockets();
   const server = createHttpServer({
@@ -127,7 +128,9 @@ async function startHarness(
     repos,
     pairing,
     sessions,
-    remote,
+    setRemote: (next) => {
+      remote = { ...remote, ...next };
+    },
     sockets,
     db,
     env,
@@ -160,6 +163,50 @@ function requestWithHost(port: number, path: string, host: string): Promise<numb
   );
   request.on('error', reject);
   request.end();
+  return promise;
+}
+
+interface RawResponse {
+  status: number;
+  headers: IncomingHttpHeaders;
+  body: string;
+}
+
+/** Raw POST so a test can set Host, Origin and the forwarded scheme as a proxy would. */
+function postJson(
+  port: number,
+  path: string,
+  payload: unknown,
+  headers: Record<string, string>,
+): Promise<RawResponse> {
+  const body = JSON.stringify(payload);
+  const { promise, resolve, reject } = Promise.withResolvers<RawResponse>();
+  const request = httpRequest(
+    {
+      host: '127.0.0.1',
+      port,
+      path,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(body),
+        ...headers,
+      },
+    },
+    (response) => {
+      const chunks: Buffer[] = [];
+      response.on('data', (chunk: Buffer) => chunks.push(chunk));
+      response.on('end', () => {
+        resolve({
+          status: response.statusCode ?? 0,
+          headers: response.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    },
+  );
+  request.on('error', reject);
+  request.end(body);
   return promise;
 }
 
@@ -315,8 +362,15 @@ describe('http surface', () => {
     expect(setCookie).not.toContain('Secure');
     expect(setCookie).toContain('SameSite=Strict');
     const token = cookieToken(first);
-    const claimed = PairClaimResultSchema.parse(await first.json());
+    const rawClaim = (await first.json()) as unknown;
+    const claimed = PairClaimResultSchema.parse(rawClaim);
     expect(claimed.session.deviceName).toBe('Pixel 9');
+    // The id names the server, not the session, and stays stable across pairings.
+    const deviceId = harness.repos.remoteSessions.ensureDeviceId();
+    expect(claimed.deviceId).toBe(deviceId);
+    // An older client that only knows `session` still parses the added field.
+    const legacy = z.object({ session: RemoteSessionViewSchema }).parse(rawClaim);
+    expect(legacy.session.deviceName).toBe('Pixel 9');
 
     const stored = harness.repos.remoteSessions.list();
     expect(stored).toHaveLength(1);
@@ -387,6 +441,89 @@ describe('http surface', () => {
     } finally {
       await allowed.close();
     }
+  });
+
+  it('accepts an HTTPS front that names the public host, including a rewritten loopback Host', async () => {
+    // The point of the fix: no allowedOrigins entry is needed for the public address.
+    harness = await startHarness({
+      remote: {
+        enabled: true,
+        bindHost: '127.0.0.1',
+        publicUrl: 'https://box.ts.net',
+        allowedOrigins: [],
+      },
+    });
+
+    const proxied = await postJson(
+      harness.port,
+      '/pair/claim',
+      { code: await createCode(harness), deviceName: 'Phone' },
+      {
+        host: 'box.ts.net',
+        origin: 'https://box.ts.net',
+        'x-forwarded-proto': 'https',
+      },
+    );
+    expect(proxied.status).toBe(201);
+    expect((proxied.headers['set-cookie'] ?? []).join('; ')).toContain('Secure');
+
+    // Tailscale Serve and Caddy may keep Host as the public name; a local proxy may
+    // rewrite it to the loopback listener. Both have to reach the same decision.
+    const rewritten = await postJson(
+      harness.port,
+      '/pair/claim',
+      { code: await createCode(harness), deviceName: 'Phone' },
+      {
+        host: `127.0.0.1:${harness.port}`,
+        origin: 'https://box.ts.net',
+        'x-forwarded-proto': 'https',
+      },
+    );
+    expect(rewritten.status).toBe(201);
+    expect((rewritten.headers['set-cookie'] ?? []).join('; ')).toContain('Secure');
+
+    const foreign = await postJson(
+      harness.port,
+      '/pair/claim',
+      { code: await createCode(harness), deviceName: 'Evil' },
+      {
+        host: 'box.ts.net',
+        origin: 'https://evil.example',
+        'x-forwarded-proto': 'https',
+      },
+    );
+    expect(foreign.status).toBe(403);
+  });
+
+  it('recognises the public host in the host and origin policies', () => {
+    const remote: RemoteSettings = {
+      ...DEFAULT_REMOTE_SETTINGS,
+      enabled: true,
+      bindHost: '127.0.0.1',
+      publicUrl: 'https://box.ts.net',
+    };
+    expect(isAllowedHost('box.ts.net', remote)).toBe(true);
+    expect(isAllowedHost('box.ts.net:443', remote)).toBe(true);
+    expect(isAllowedHost('evil.example', remote)).toBe(false);
+
+    expect(isAllowedOrigin('https://box.ts.net', 'box.ts.net', remote, 'https')).toBe(true);
+    expect(isAllowedOrigin('https://box.ts.net', '127.0.0.1:4310', remote, 'https')).toBe(true);
+    // The configured public origin is trusted even when a proxy rewrites Host, so the
+    // WebSocket path, which has no forwarded scheme to pass, agrees with the HTTP one.
+    expect(isAllowedOrigin('https://box.ts.net', '127.0.0.1:4310', remote)).toBe(true);
+    expect(isAllowedOrigin('https://evil.example', 'box.ts.net', remote, 'https')).toBe(false);
+    // Without a public address a loopback Host cannot stand in for the public name.
+    expect(
+      isAllowedOrigin('https://box.ts.net', '127.0.0.1:4310', { ...remote, publicUrl: '' }),
+    ).toBe(false);
+
+    // The scheme comes from the request, so an https origin matches an https request
+    // even when the public address names a different host. The same origin over plain
+    // http does not match, and the plain http behaviour above is unchanged.
+    const otherPublic = { ...remote, publicUrl: 'https://phone.example' };
+    expect(isAllowedOrigin('https://box.ts.net', 'box.ts.net', otherPublic, 'https')).toBe(true);
+    expect(isAllowedOrigin('https://box.ts.net', 'box.ts.net', otherPublic, 'http')).toBe(false);
+    expect(isAllowedOrigin('http://box.ts.net', 'box.ts.net', otherPublic, 'http')).toBe(true);
   });
 
   it('revokes one session and all sessions with the bearer token', async () => {
@@ -465,6 +602,66 @@ describe('http surface', () => {
         allowedOrigins: ['http://app.example/'],
       }),
     ).toBe(true);
+  });
+
+  it('accepts exactly the host it publishes for pairing', () => {
+    const remote: RemoteSettings = {
+      ...DEFAULT_REMOTE_SETTINGS,
+      enabled: true,
+      bindHost: '127.0.0.1',
+      publicUrl: 'https://phone.example.ts.net',
+      allowedOrigins: [],
+    };
+    expect(isAllowedHost('phone.example.ts.net', remote)).toBe(true);
+    expect(isAllowedHost('PHONE.Example.TS.net', remote)).toBe(true);
+    expect(isAllowedHost('phone.example.ts.net:443', remote)).toBe(true);
+    expect(isAllowedHost('other.example.ts.net', remote)).toBe(false);
+    expect(isAllowedHost('evil-phone.example.ts.net', remote)).toBe(false);
+
+    expect(isAllowedOrigin('https://phone.example.ts.net', 'phone.example.ts.net', remote)).toBe(
+      true,
+    );
+    expect(isAllowedOrigin('https://PHONE.example.ts.net', 'phone.example.ts.net', remote)).toBe(
+      true,
+    );
+    expect(isAllowedOrigin('https://other.example.ts.net', 'phone.example.ts.net', remote)).toBe(
+      false,
+    );
+    expect(
+      isAllowedOrigin('https://evil-phone.example.ts.net', 'phone.example.ts.net', remote),
+    ).toBe(false);
+
+    const ported: RemoteSettings = { ...remote, publicUrl: 'https://phone.example.ts.net:8443' };
+    expect(isAllowedHost('phone.example.ts.net:8443', ported)).toBe(true);
+    expect(isAllowedHost('phone.example.ts.net', ported)).toBe(false);
+
+    const bound: RemoteSettings = { ...remote, publicUrl: '', bindHost: '192.168.1.20' };
+    expect(isAllowedHost('192.168.1.20:4310', bound)).toBe(true);
+    expect(isAllowedHost('192.168.1.21:4310', bound)).toBe(false);
+  });
+
+  it('serves the page on the published pairing host and follows a settings change', async () => {
+    harness = await startHarness({
+      remote: { enabled: true, bindHost: '127.0.0.1', publicUrl: '', allowedOrigins: [] },
+    });
+    expect(await requestWithHost(harness.port, '/', 'phone.example.ts.net')).toBe(403);
+
+    harness.setRemote({ publicUrl: 'https://phone.example.ts.net' });
+    expect(await requestWithHost(harness.port, '/', 'phone.example.ts.net')).toBe(200);
+    expect(await requestWithHost(harness.port, '/', 'evil-phone.example.ts.net')).toBe(403);
+
+    const claimed = await claim(harness, await createCode(harness), 'Phone', {
+      origin: 'https://phone.example.ts.net',
+    });
+    expect(claimed.status).toBe(201);
+    const foreign = await claim(harness, await createCode(harness), 'Phone', {
+      origin: 'https://evil-phone.example.ts.net',
+    });
+    expect(foreign.status).toBe(403);
+
+    harness.setRemote({ publicUrl: 'https://other.example.ts.net' });
+    expect(await requestWithHost(harness.port, '/', 'phone.example.ts.net')).toBe(403);
+    expect(await requestWithHost(harness.port, '/', 'other.example.ts.net')).toBe(200);
   });
 
   it('builds a CSP that names the websocket origin', () => {
@@ -563,6 +760,7 @@ describe('http surface', () => {
   it('keeps the home directory out of the bootstrap payload', async () => {
     harness = await startHarness({ remote: PAIRING_REMOTE });
     const claimed = await claim(harness, await createCode(harness), 'Phone');
+    const claimedBody = PairClaimResultSchema.parse(await claimed.json());
     const cookie = `${REMOTE_SESSION_COOKIE}=${cookieToken(claimed)}`;
     const bootstrap = await fetch(harness.url('/bootstrap'), { headers: { cookie } });
     expect(bootstrap.status).toBe(200);
@@ -571,6 +769,10 @@ describe('http surface', () => {
     expect(body['remote']).toBe(true);
     expect(body['deviceName']).toBe('Phone');
     expect(body['wsPath']).toBe('/ws');
+    // Bootstrap and the claim name the same server, and it is not the session id.
+    expect(body['deviceId']).toBe(harness.repos.remoteSessions.ensureDeviceId());
+    expect(body['deviceId']).toBe(claimedBody.deviceId);
+    expect(body['deviceId']).not.toBe(claimedBody.session.id);
 
     const anonymous = await fetch(harness.url('/bootstrap'));
     expect(anonymous.status).toBe(401);

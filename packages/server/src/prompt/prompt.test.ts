@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { TurnToolOptions } from '@tuffcode/contracts';
 import type { PromptSection } from '@tuffcode/prompt';
 import {
   BASE_SYSTEM_PROMPT,
@@ -31,6 +32,37 @@ interface PreviewResult {
 
 function preview(ctx: TestContext, message: string): PreviewResult {
   const handler = createPromptHandlers({ repos: ctx.repos }).get('prompt.preview');
+  if (handler === undefined) throw new Error('prompt.preview is not registered');
+  return handler({ threadId: 'thr_p', message }) as PreviewResult;
+}
+
+const NO_SERVER_TOOLS: TurnToolOptions = {
+  subagent: false,
+  extra: false,
+  todo: false,
+  skill: false,
+  webFetch: false,
+  mcp: false,
+};
+
+const ALL_SERVER_TOOLS: TurnToolOptions = {
+  subagent: true,
+  extra: true,
+  todo: true,
+  skill: true,
+  webFetch: true,
+  mcp: true,
+};
+
+function previewWithServerTools(
+  ctx: TestContext,
+  message: string,
+  serverTools: TurnToolOptions,
+): PreviewResult {
+  const handler = createPromptHandlers({
+    repos: ctx.repos,
+    runner: { serverToolsFor: () => serverTools },
+  }).get('prompt.preview');
   if (handler === undefined) throw new Error('prompt.preview is not registered');
   return handler({ threadId: 'thr_p', message }) as PreviewResult;
 }
@@ -129,6 +161,34 @@ describe('prompt planning', () => {
     expect(system).toContain(ctx.env.root);
   });
 
+  it('expands a mention into the prompt and leaves the transcript message raw', () => {
+    const ctx = setup();
+    writeFileSync(join(ctx.env.root, 'notes.txt'), 'alpha\nbeta');
+    const message = 'please read @notes.txt and explain it';
+    const thread = ctx.repos.threads.get('thr_p');
+    const project = ctx.repos.projects.get('prj_p');
+    if (thread === undefined || project === undefined) throw new Error('fixture is incomplete');
+
+    const plan = planPrompt(ctx.repos, {
+      thread,
+      project,
+      message,
+      settings: ctx.repos.settings.get(),
+    });
+    const result = preview(ctx, message);
+
+    // preview.preview and the turn runner share planPrompt, so the sections match.
+    expect(result.sections).toEqual(plan.assembly.sections);
+    const mentioned = result.sections.find((entry) => entry.name === 'mentions');
+    expect(mentioned?.text).toContain('## Mentioned files');
+    expect(mentioned?.text).toContain('### notes.txt:1-2');
+    expect(mentioned?.text).toContain('1 | alpha');
+    expect(mentioned?.text).toContain('2 | beta');
+    // Expansion is prompt-only: the last section is exactly what the user typed.
+    expect(result.sections.at(-1)?.text).toBe(message);
+    expect(result.sections.at(-1)?.text).not.toContain('alpha');
+  });
+
   it('previews the project rules section with its token count and file paths', () => {
     const ctx = setup();
     ctx.repos.settings.patch({ customInstructions: 'Prefer pnpm.' });
@@ -200,6 +260,107 @@ describe('prompt planning', () => {
     expect(result.sections.some((section) => section.name === 'skills')).toBe(false);
     const available = result.sections.find((section) => section.name === 'available-skills');
     expect(available?.text).toContain('- edit-tuffcode:');
+  });
+
+  it('gates the edit-tuffcode body on the turn offering the config tool', () => {
+    const ctx = setup();
+    const thread = ctx.repos.threads.get('thr_p');
+    const project = ctx.repos.projects.get('prj_p');
+    if (thread === undefined || project === undefined) throw new Error('fixture is incomplete');
+    const message = 'add this MCP server with this token';
+    const settings = ctx.repos.settings.get();
+    const without = planPrompt(ctx.repos, {
+      thread,
+      project,
+      message,
+      settings,
+      toolOptions: {
+        subagent: true,
+        extra: false,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        mcp: true,
+      },
+    });
+    expect(without.assembly.systemPrompt).not.toContain('### Skill: edit-tuffcode');
+    expect(without.assembly.systemPrompt).not.toContain('`config` tool');
+    expect(without.assembly.systemPrompt).not.toContain('- edit-tuffcode:');
+
+    const withTool = planPrompt(ctx.repos, {
+      thread,
+      project,
+      message,
+      settings,
+      toolOptions: {
+        subagent: true,
+        extra: true,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        mcp: true,
+      },
+    });
+    expect(withTool.assembly.systemPrompt).toContain('### Skill: edit-tuffcode');
+    expect(withTool.assembly.systemPrompt).toContain('`config` tool');
+  });
+
+  it('previews the cached session tools, not just the policy', () => {
+    const ctx = setup();
+    const message = 'add this MCP server with this token';
+
+    const codex = previewWithServerTools(ctx, message, NO_SERVER_TOOLS);
+    expect(codex.sections.some((section) => section.name === 'skills')).toBe(false);
+    expect(codex.sections.find((section) => section.name === 'available-skills')).toBeUndefined();
+
+    const claude = previewWithServerTools(ctx, message, ALL_SERVER_TOOLS);
+    const skills = claude.sections.find((section) => section.name === 'skills');
+    expect(skills?.text).toContain('### Skill: edit-tuffcode');
+    expect(skills?.text).toContain('`config` tool');
+  });
+
+  it('previews the child profile config exclusion', () => {
+    const ctx = setup();
+    ctx.repos.threads.create({
+      id: 'thr_child',
+      projectId: 'prj_p',
+      parentThreadId: 'thr_p',
+      title: 'child thread',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      executionMode: 'work',
+      permissionMode: 'ask',
+      status: 'idle',
+      worktreePath: null,
+      branch: null,
+      baseBranch: 'main',
+      createdAt: ISO,
+      updatedAt: ISO,
+    });
+    ctx.repos.subagents.create({
+      childId: 'sub_1',
+      threadId: 'thr_p',
+      type: 'explorer',
+      providerId: 'prv_test',
+      model: 'model-x',
+      status: 'running',
+      task: 'map the code',
+      createdAt: ISO,
+    });
+    ctx.repos.subagents.setRunning('sub_1', 'thr_child', ISO);
+
+    const handler = createPromptHandlers({
+      repos: ctx.repos,
+      runner: { serverToolsFor: () => ALL_SERVER_TOOLS },
+    }).get('prompt.preview');
+    if (handler === undefined) throw new Error('prompt.preview is not registered');
+    const result = handler({
+      threadId: 'thr_child',
+      message: 'add this MCP server with this token',
+    }) as PreviewResult;
+
+    expect(result.sections.some((section) => section.name === 'skills')).toBe(false);
+    expect(result.sections.find((section) => section.name === 'available-skills')).toBeUndefined();
   });
 
   it('reports the injected brain ids and their reasons', () => {

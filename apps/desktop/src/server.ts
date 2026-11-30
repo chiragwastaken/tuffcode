@@ -207,15 +207,53 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
   return { child, port, exited: exitState.promise };
 }
 
-/** Asks the server to shut down, then force-kills it after the timeout. */
+/**
+ * Sends SIGKILL to the utility process. `UtilityProcess.kill` only sends SIGTERM, which a
+ * server that is already draining (and therefore past its own signal guard) ignores.
+ */
+function killServerProcess(child: UtilityProcess, logger: Logger): void {
+  const pid = child.pid;
+  if (pid !== undefined) {
+    try {
+      process.kill(pid, 'SIGKILL');
+      return;
+    } catch (error) {
+      logger.warn('could not force-kill the server process', {
+        pid,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  child.kill();
+}
+
+/**
+ * Asks the server to shut down, then force-kills it after the timeout and waits for it to
+ * exit. The hard deadline keeps a wedged server from holding the app open forever: the
+ * promise always settles, so a signal can never hang the quit.
+ */
 export async function stopServer(
   server: RunningServer,
   logger: Logger,
   timeoutMs = SHUTDOWN_TIMEOUT_MS,
 ): Promise<void> {
-  const forceKill = setTimeout(() => {
-    logger.warn('server shutdown timed out, killing process');
-    server.child.kill();
+  const killGraceMs = Math.min(1_000, timeoutMs);
+  let killTimer: NodeJS.Timeout | undefined;
+  let deadlineTimer: NodeJS.Timeout | undefined;
+
+  const exited = server.exited.then((code) => ({ exited: true as const, code }));
+  const deadlineState = Promise.withResolvers<{ exited: false }>();
+  const deadline = deadlineState.promise;
+  deadlineTimer = setTimeout(
+    () => deadlineState.resolve({ exited: false }),
+    timeoutMs + killGraceMs,
+  );
+  killTimer = setTimeout(() => {
+    logger.warn('server shutdown timed out, sending SIGKILL', {
+      timeoutMs,
+      pid: server.child.pid,
+    });
+    killServerProcess(server.child, logger);
   }, timeoutMs);
 
   try {
@@ -228,7 +266,12 @@ export async function stopServer(
     server.child.kill();
   }
 
-  const code = await server.exited;
-  clearTimeout(forceKill);
-  logger.info('server exited', { code });
+  const outcome = await Promise.race([exited, deadline]);
+  clearTimeout(killTimer);
+  clearTimeout(deadlineTimer);
+  if (outcome.exited) {
+    logger.info('server exited', { code: outcome.code });
+    return;
+  }
+  logger.error('server did not exit after SIGKILL', { timeoutMs });
 }

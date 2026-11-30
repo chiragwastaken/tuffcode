@@ -35,6 +35,14 @@ const session: AdapterSession = {
   id: 'session-1',
   providerId: 'prov-claude',
   capabilities,
+  serverTools: {
+    subagent: true,
+    extra: true,
+    todo: true,
+    skill: true,
+    webFetch: true,
+    mcp: true,
+  },
   async *send(text, ctx) {
     expect(ctx.turnId).toBe('turn-1');
     yield { type: 'text.delta', turnId: ctx.turnId, text };

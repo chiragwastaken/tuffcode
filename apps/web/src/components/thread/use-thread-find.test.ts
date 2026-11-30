@@ -179,6 +179,58 @@ describe('findTimeline', () => {
   });
 });
 
+describe('subagent fields', () => {
+  const settled: TimelineBlock = {
+    kind: 'subagent',
+    key: 'subagent-child-a',
+    turnId: 'turn-1',
+    item: {
+      kind: 'subagent',
+      key: 'subagent-child-a',
+      childId: 'child-a',
+      turnId: 'turn-1',
+      type: 'explorer',
+      status: 'done',
+      task: 'Map the auth flow',
+      summary: 'found the token store',
+    },
+  };
+
+  const group: TimelineBlock = {
+    kind: 'subagent-group',
+    key: 'subagent-group-1',
+    children: [
+      {
+        kind: 'subagent',
+        key: 'subagent-child-b',
+        childId: 'child-b',
+        turnId: 'turn-1',
+        type: 'reviewer',
+        status: 'running',
+        task: 'Review the auth flow',
+        summary: 'waiting on the token store',
+      },
+    ],
+  };
+
+  it('counts only the text its row renders, never a summary the row hides', () => {
+    // The row shows the role label, the status and the task. A summary-only query
+    // has no text node to paint, so it must not become a hit that scrolls nowhere.
+    expect(findTimeline([settled], 'token store')).toEqual([]);
+    expect(findTimeline([group], 'token store')).toEqual([]);
+    expect(findTimeline([settled], 'explorer')).toHaveLength(1);
+    expect(findTimeline([settled], 'auth flow')).toHaveLength(1);
+    expect(findTimeline([group], 'auth flow')).toHaveLength(1);
+  });
+
+  it('opens the folded group for a hit inside a live child', () => {
+    const [match] = findTimeline([group], 'auth flow');
+    expect(match?.field).toBe('subagent');
+    expect(match?.blockKey).toBe('subagent-group-1');
+    expect(match?.expandKeys).toEqual(['subagent-group-1']);
+  });
+});
+
 describe('expansion', () => {
   it('opens the steps row and the child tool group for a tool hit', () => {
     const [match] = findTimeline(timeline(), 'needle-ok');

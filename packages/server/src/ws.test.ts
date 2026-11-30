@@ -5,6 +5,7 @@ import {
   PairClaimResultSchema,
   PairCreateResultSchema,
   REMOTE_SESSION_COOKIE,
+  type RemoteSettings,
 } from '@tuffcode/contracts';
 import { tokenPath } from '@tuffcode/shared';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -162,7 +163,10 @@ describe('websocket transport', () => {
     env = undefined;
   });
 
-  async function boot(remoteEnabled = false): Promise<RunningServer> {
+  async function boot(
+    remoteEnabled = false,
+    overrides: Partial<RemoteSettings> = {},
+  ): Promise<RunningServer> {
     env = createTempEnv();
     running = await startServer({
       version: '1.2.3',
@@ -175,6 +179,7 @@ describe('websocket transport', () => {
             port: 0,
             publicUrl: 'http://192.168.1.20:4310',
             allowedOrigins: [],
+            ...overrides,
           }
         : undefined,
     });
@@ -321,6 +326,85 @@ describe('websocket transport', () => {
     sockets.push(socket);
     const response = await rpc(socket, 'req-lan', 'app.health', {});
     expect(response.ok).toBe(true);
+  });
+
+  it('accepts the published pairing host on the upgrade and refuses its neighbours', async () => {
+    const server = await boot(true, { publicUrl: 'https://phone.example.ts.net' });
+    const token = await pairDevice(server);
+    const accepted = await rawUpgradeStatus(remotePortOf(server), {
+      Host: 'phone.example.ts.net',
+      Origin: 'https://phone.example.ts.net',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(accepted).toBe(101);
+    for (const host of ['other.example.ts.net', 'evil-phone.example.ts.net']) {
+      const status = await rawUpgradeStatus(remotePortOf(server), {
+        Host: host,
+        Origin: `https://${host}`,
+        Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+      });
+      expect(status).toBe(403);
+    }
+  });
+
+  it('accepts an HTTPS proxy origin that names the public host', async () => {
+    const server = await boot(true, { publicUrl: 'https://box.ts.net' });
+    const token = await pairDevice(server);
+    const status = await rawUpgradeStatus(remotePortOf(server), {
+      Host: 'box.ts.net',
+      Origin: 'https://box.ts.net',
+      'x-forwarded-proto': 'https',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(status).toBe(101);
+  });
+
+  it('accepts an HTTPS proxy origin when the proxy rewrites Host to loopback', async () => {
+    const server = await boot(true, { publicUrl: 'https://box.ts.net' });
+    const token = await pairDevice(server);
+    const status = await rawUpgradeStatus(remotePortOf(server), {
+      Host: `127.0.0.1:${remotePortOf(server)}`,
+      Origin: 'https://box.ts.net',
+      'x-forwarded-proto': 'https',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(status).toBe(101);
+  });
+
+  it('derives the upgrade scheme from a loopback proxy at a host other than the public one', async () => {
+    const server = await boot(true, { bindHost: '0.0.0.0', publicUrl: 'https://box.ts.net' });
+    const token = await pairDevice(server);
+    // The wildcard bind accepts this IP literal as Host, but the origin only matches
+    // when the forwarded scheme makes it the same origin as the request.
+    const host = `100.64.0.7:${remotePortOf(server)}`;
+    const accepted = await rawUpgradeStatus(remotePortOf(server), {
+      Host: host,
+      Origin: `https://${host}`,
+      'x-forwarded-proto': 'https',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(accepted).toBe(101);
+
+    // Without the forwarded scheme the listener is plain http, so the same host over
+    // https is a different origin and stays refused.
+    const refused = await rawUpgradeStatus(remotePortOf(server), {
+      Host: host,
+      Origin: `https://${host}`,
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(refused).toBe(403);
+  });
+
+  it('still refuses a foreign HTTPS origin through the same proxy', async () => {
+    const server = await boot(true, { publicUrl: 'https://box.ts.net' });
+    const token = await pairDevice(server);
+    const status = await rawUpgradeStatus(remotePortOf(server), {
+      Host: 'box.ts.net',
+      Origin: 'https://evil.example',
+      'x-forwarded-proto': 'https',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(status).toBe(403);
   });
 
   it('revokes a cookie session when the file token rotates', async () => {
