@@ -1703,6 +1703,7 @@ describe('settings', () => {
         onlyWhenUnfocused: true,
       },
       keepAwake: false,
+      lsp: { postEdit: true },
       remote: {
         enabled: false,
         bindHost: '127.0.0.1',

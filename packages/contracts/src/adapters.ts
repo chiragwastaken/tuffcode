@@ -158,7 +158,27 @@ export interface AdapterDeps {
    * servers themselves read this; harness adapters reach MCP through `extraTool`.
    */
   mcpServers?: () => Record<string, McpServerLaunch>;
+  /**
+   * Post-write diagnostics for the harness `edit` and `write` tools. Optional: an
+   * adapter without one returns the plain tool result, and a port that returns null
+   * or throws never turns a successful write into a failure.
+   */
+  diagnostics?: DiagnosticsPort;
 }
+
+/**
+ * Formats the diagnostics for one file after an edit or write. Returns the complete
+ * block (starting with `diagnostics: `) or null when the language is not served or
+ * the feature is off. Resolves inside its own wait budget and never throws.
+ */
+export type DiagnosticsPort = (input: {
+  /** The turn cwd, which is the worktree the language server belongs to. */
+  cwd: string;
+  /** Absolute path of the file that was just written. */
+  path: string;
+  /** The text now on disk. */
+  text: string;
+}) => Promise<string | null>;
 
 /** Server-owned harness tools: the adapter only shapes the schema and permission. */
 export type ExtraToolName = 'mcp' | 'memory' | 'config' | 'todo' | 'skill' | 'web_fetch';
