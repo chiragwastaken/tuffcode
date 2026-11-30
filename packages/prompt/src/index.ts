@@ -1,4 +1,23 @@
-export { BASE_SYSTEM_PROMPT, CHILD_BASE_SYSTEM_PROMPT, PLAN_MODE_PROMPT } from './base';
+export { CHILD_BASE_SYSTEM_PROMPT, CORE_SYSTEM_PROMPT } from './base';
+export { buildEnvironmentSection, promptPlatform } from './environment';
+export type { PromptPlatform } from './environment';
+export { modelVariant } from './variants';
+export {
+  browserSection,
+  delegationSection,
+  diagnosticsSection,
+  editingSection,
+  frontendSection,
+  investigationSection,
+  memorySection,
+  PLAN_MODE_PROMPT,
+  planModeSection,
+  shellSection,
+  skillsSection,
+  trackingSection,
+  webSection,
+} from './sections';
+export type { PromptCapabilities } from './sections';
 export { TOOL_NAMES, TOOL_SCHEMAS } from './tools';
 export {
   CONFIG_TOOL,
@@ -82,7 +101,7 @@ export {
 } from './custom';
 export type { PersonalProfile, ResponseStyleName } from './custom';
 
-import { BASE_SYSTEM_PROMPT } from './base';
+import { CORE_SYSTEM_PROMPT } from './base';
 
 export interface BuildSystemPromptOptions {
   /** Standing rules from the brain, appended after the static prompt. */
@@ -93,8 +112,8 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions = {}): strin
   const rules = (options.extraRules ?? [])
     .map((rule) => rule.trim())
     .filter((rule) => rule.length > 0);
-  if (rules.length === 0) return BASE_SYSTEM_PROMPT;
+  if (rules.length === 0) return CORE_SYSTEM_PROMPT;
 
   const block = ['', '## Additional rules', ...rules.map((rule, index) => `${index + 1}. ${rule}`)];
-  return `${BASE_SYSTEM_PROMPT}\n${block.join('\n')}`;
+  return `${CORE_SYSTEM_PROMPT}\n${block.join('\n')}`;
 }

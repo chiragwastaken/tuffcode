@@ -10,7 +10,7 @@ import type {
   TurnContext,
   TurnToolOptions,
 } from '@tuffcode/contracts';
-import { BASE_SYSTEM_PROMPT } from '@tuffcode/prompt';
+import { CORE_SYSTEM_PROMPT } from '@tuffcode/prompt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { storeAttachmentBytes } from '../attachments/store.js';
 import { runCommand } from '../commands/run.js';
@@ -1942,7 +1942,7 @@ describe('thread runner', () => {
     });
     expect(system).toBe(plan.assembly.systemPrompt);
     expect(ctx?.brainSlice).toBe('');
-    expect(system.startsWith(BASE_SYSTEM_PROMPT)).toBe(true);
+    expect(system.startsWith(CORE_SYSTEM_PROMPT)).toBe(true);
 
     const custom = system.indexOf('## Custom instructions');
     const brain = system.indexOf('pin tool versions');
@@ -1971,6 +1971,7 @@ describe('thread runner', () => {
         webSearch: false,
         browser: false,
         mcp: false,
+        diagnostics: false,
       },
     });
     const f = setup({ adapter });
@@ -1988,6 +1989,7 @@ describe('thread runner', () => {
       webSearch: false,
       browser: false,
       mcp: false,
+      diagnostics: false,
     });
     f.adapter.end();
   });

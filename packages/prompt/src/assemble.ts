@@ -1,15 +1,33 @@
 /**
  * One prompt assembly path shared by the turn runner and `prompt.preview`.
  *
- * Section order is fixed: base prompt, custom instructions, project rules, skills,
- * available skills, brain always block, retrieved memory, turn context, user message.
- * Empty optional sections are omitted, so a preview can never show a heading the
- * adapter never receives. Everything except the user message is joined into the system
- * prompt; the user message travels as the turn text.
+ * Section order is fixed: core, environment, model variant, capability guidance, plan
+ * mode, custom instructions, project rules, skills, available skills, brain always
+ * block, retrieved memory, turn context, user message. Empty optional sections are
+ * omitted, so a preview can never show a heading the adapter never receives. Everything
+ * except the user message is joined into the system prompt; the user message travels as
+ * the turn text.
  */
-import { BASE_SYSTEM_PROMPT, CHILD_BASE_SYSTEM_PROMPT, PLAN_MODE_PROMPT } from './base';
+import { CHILD_BASE_SYSTEM_PROMPT, CORE_SYSTEM_PROMPT } from './base';
 import { buildTurnContext, estimateTokens, type TurnContextInput } from './context';
 import { buildCustomInstructions, buildPersonalSection, type PersonalProfile, type ResponseStyleName } from './custom';
+import { buildEnvironmentSection, type PromptPlatform } from './environment';
+import {
+  browserSection,
+  delegationSection,
+  diagnosticsSection,
+  editingSection,
+  frontendSection,
+  investigationSection,
+  memorySection,
+  planModeSection,
+  shellSection,
+  skillsSection,
+  trackingSection,
+  webSection,
+  type PromptCapabilities,
+} from './sections';
+import { modelVariant } from './variants';
 
 export const CUSTOM_INSTRUCTIONS_HEADING = '## Custom instructions';
 export const ABOUT_USER_HEADING = '## About the user';
@@ -23,6 +41,19 @@ const AVAILABLE_SKILLS_HEADING = '## Available skills';
 
 export type PromptSectionName =
   | 'base'
+  | 'environment'
+  | 'variant'
+  | 'investigation'
+  | 'editing'
+  | 'shell'
+  | 'tracking'
+  | 'delegation'
+  | 'memory'
+  | 'skill-guidance'
+  | 'web'
+  | 'browser'
+  | 'diagnostics'
+  | 'frontend'
   | 'plan-mode'
   | 'about-user'
   | 'custom-instructions'
@@ -69,6 +100,15 @@ export interface PromptAssemblyInput {
   availableSkills?: string;
   turnContext: TurnContextInput;
   userMessage: string;
+  /**
+   * What this turn can actually do. Absent keeps the pre-existing shape: the core and
+   * the caller's own sections, with no capability guidance.
+   */
+  capabilities?: PromptCapabilities;
+  /** The host the server runs on; absent omits the environment section. */
+  platform?: PromptPlatform;
+  /** Provider and model ids, used to pick the small per-model variant. */
+  model?: { providerId: string; modelId: string };
 }
 
 export interface AssembledPrompt {
@@ -87,6 +127,24 @@ function section(name: PromptSectionName, text: string): PromptSection {
   return { name, text, tokens: estimateTokens(text) };
 }
 
+/** Capability guidance in one fixed order; plan mode is placed by the turn's mode. */
+const CAPABILITY_SECTIONS: readonly [
+  PromptSectionName,
+  (capabilities: PromptCapabilities) => string,
+][] = [
+  ['investigation', investigationSection],
+  ['editing', editingSection],
+  ['shell', shellSection],
+  ['tracking', trackingSection],
+  ['delegation', delegationSection],
+  ['memory', memorySection],
+  ['skill-guidance', skillsSection],
+  ['web', webSection],
+  ['browser', browserSection],
+  ['diagnostics', diagnosticsSection],
+  ['frontend', frontendSection],
+];
+
 export function assemblePrompt(input: PromptAssemblyInput): AssembledPrompt {
   const isChild = input.role === 'child';
   const custom = buildCustomInstructions(input.customInstructions ?? '');
@@ -95,12 +153,26 @@ export function assemblePrompt(input: PromptAssemblyInput): AssembledPrompt {
   const retrieved = input.retrievedMemory?.trim() ?? '';
   const skills = input.skills?.trim() ?? '';
   const available = input.availableSkills?.trim() ?? '';
+  const capabilities = input.capabilities;
 
-  const sections = [section('base', isChild ? CHILD_BASE_SYSTEM_PROMPT : BASE_SYSTEM_PROMPT)];
+  const sections = [section('base', isChild ? CHILD_BASE_SYSTEM_PROMPT : CORE_SYSTEM_PROMPT)];
+  if (input.platform !== undefined) {
+    sections.push(section('environment', buildEnvironmentSection(input.platform)));
+  }
+  if (input.model !== undefined) {
+    sections.push(section('variant', modelVariant(input.model.providerId, input.model.modelId)));
+  }
+  if (capabilities !== undefined) {
+    for (const [name, build] of CAPABILITY_SECTIONS) {
+      const text = build(capabilities);
+      if (text.length > 0) sections.push(section(name, text));
+    }
+  }
   // Plan mode is a mode, not a default: shipping its rubric on a work turn both costs
   // tokens and tells the model not to build.
   if (input.turnContext.mode === 'plan') {
-    sections.push(section('plan-mode', PLAN_MODE_PROMPT));
+    const planMode = planModeSection(capabilities);
+    if (planMode.length > 0) sections.push(section('plan-mode', planMode));
   }
   const personal =
     input.profile === undefined ? undefined : buildPersonalSection(input.profile, input.responseStyle);
@@ -152,9 +224,10 @@ export function assemblePrompt(input: PromptAssemblyInput): AssembledPrompt {
   sections.push(section('user-message', input.userMessage));
 
   const systemSections = sections.filter((entry) => entry.name !== 'user-message');
-  // Only base, plan mode, the profile and custom instructions are stable per thread.
-  // Project rules with globs, skill mentions, the available-skill list and everything
-  // from the brain on are message-dependent, so they must sit after the cache breakpoint.
+  // The core, environment, variant, capability guidance, plan mode, the profile and
+  // custom instructions are stable per thread. Project rules with globs, skill
+  // mentions, the available-skill list and everything from the brain on are
+  // message-dependent, so they must sit after the cache breakpoint.
   const splitAt = systemSections.findIndex((entry) =>
     [
       'project-rules',

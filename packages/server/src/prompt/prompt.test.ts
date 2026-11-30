@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import type { TurnToolOptions } from '@tuffcode/contracts';
 import type { PromptSection } from '@tuffcode/prompt';
 import {
-  BASE_SYSTEM_PROMPT,
+  CORE_SYSTEM_PROMPT,
   CUSTOM_INSTRUCTIONS_HEADING,
   CUSTOM_INSTRUCTION_TOKEN_BUDGET,
   PROJECT_RULES_HEADING,
@@ -12,6 +12,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ALWAYS_TOKEN_BUDGET, RETRIEVAL_TOKEN_BUDGET } from '../brain/selector.js';
 import { RpcError } from '../errors.js';
+import { promptToolOptions, turnToolPolicyFor } from '../runner/turn-options.js';
 import { createTestContext, type TestContext } from '../test-support.js';
 import { createPromptHandlers } from './rpc.js';
 import {
@@ -112,7 +113,7 @@ describe('prompt planning', () => {
     contexts = [];
   });
 
-  it('returns exactly the sections the runner assembles, in order', () => {
+  it('returns exactly the planner sections, in order', () => {
     const ctx = setup();
     ctx.repos.settings.patch({ customInstructions: 'Prefer pnpm. Never force push.' });
     ctx.repos.brain.upsert({
@@ -131,11 +132,13 @@ describe('prompt planning', () => {
     const project = ctx.repos.projects.get('prj_p');
     if (thread === undefined || project === undefined) throw new Error('fixture is incomplete');
 
+    const settings = ctx.repos.settings.get();
     const plan = planPrompt(ctx.repos, {
       thread,
       project,
       message,
-      settings: ctx.repos.settings.get(),
+      settings,
+      toolOptions: promptToolOptions(turnToolPolicyFor(ctx.repos, thread, settings), undefined),
     });
     const result = preview(ctx, message);
 
@@ -143,6 +146,19 @@ describe('prompt planning', () => {
     expect(result.total).toBe(plan.assembly.total);
     expect(result.sections.map((section) => section.name)).toEqual([
       'base',
+      'environment',
+      'variant',
+      'investigation',
+      'editing',
+      'shell',
+      'tracking',
+      'delegation',
+      'memory',
+      'skill-guidance',
+      'web',
+      'browser',
+      'diagnostics',
+      'frontend',
       'custom-instructions',
       'available-skills',
       'brain-always',
@@ -150,7 +166,7 @@ describe('prompt planning', () => {
       'turn-context',
       'user-message',
     ]);
-    expect(result.sections[0]?.text).toBe(BASE_SYSTEM_PROMPT);
+    expect(result.sections[0]?.text).toBe(CORE_SYSTEM_PROMPT);
     expect(result.sections.at(-1)?.text).toBe(message);
 
     const system = result.sections
@@ -173,11 +189,13 @@ describe('prompt planning', () => {
     const project = ctx.repos.projects.get('prj_p');
     if (thread === undefined || project === undefined) throw new Error('fixture is incomplete');
 
+    const settings = ctx.repos.settings.get();
     const plan = planPrompt(ctx.repos, {
       thread,
       project,
       message,
-      settings: ctx.repos.settings.get(),
+      settings,
+      toolOptions: promptToolOptions(turnToolPolicyFor(ctx.repos, thread, settings), undefined),
     });
     const result = preview(ctx, message);
 
@@ -207,6 +225,19 @@ describe('prompt planning', () => {
 
     expect(result.sections.map((section) => section.name)).toEqual([
       'base',
+      'environment',
+      'variant',
+      'investigation',
+      'editing',
+      'shell',
+      'tracking',
+      'delegation',
+      'memory',
+      'skill-guidance',
+      'web',
+      'browser',
+      'diagnostics',
+      'frontend',
       'custom-instructions',
       'project-rules',
       'available-skills',
@@ -327,6 +358,21 @@ describe('prompt planning', () => {
     expect(skills?.text).toContain('`config` tool');
   });
 
+  it('emits diagnostics guidance when the cached session offers the tool', () => {
+    const ctx = setup();
+    const offered = previewWithServerTools(ctx, 'hello', {
+      ...ALL_SERVER_TOOLS,
+      diagnostics: true,
+    });
+    expect(offered.sections.some((section) => section.name === 'diagnostics')).toBe(true);
+
+    const withheld = previewWithServerTools(ctx, 'hello', {
+      ...ALL_SERVER_TOOLS,
+      diagnostics: false,
+    });
+    expect(withheld.sections.some((section) => section.name === 'diagnostics')).toBe(false);
+  });
+
   it('previews the child profile config exclusion', () => {
     const ctx = setup();
     ctx.repos.threads.create({
@@ -369,6 +415,105 @@ describe('prompt planning', () => {
 
     expect(result.sections.some((section) => section.name === 'skills')).toBe(false);
     expect(result.sections.find((section) => section.name === 'available-skills')).toBeUndefined();
+  });
+
+  it('keeps a search-only child from being told to write memory', () => {
+    const ctx = setup();
+    const addChild = (type: 'explorer' | 'worker', id: string): void => {
+      ctx.repos.threads.create({
+        id,
+        projectId: 'prj_p',
+        parentThreadId: 'thr_p',
+        title: `${type} child`,
+        providerId: 'prv_test',
+        modelId: 'model-x',
+        executionMode: 'work',
+        permissionMode: 'ask',
+        status: 'idle',
+        worktreePath: null,
+        branch: null,
+        baseBranch: 'main',
+        createdAt: ISO,
+        updatedAt: ISO,
+      });
+      ctx.repos.subagents.create({
+        childId: `sub_${id}`,
+        threadId: 'thr_p',
+        type,
+        providerId: 'prv_test',
+        model: 'model-x',
+        status: 'running',
+        task: 'map the code',
+        createdAt: ISO,
+      });
+      ctx.repos.subagents.setRunning(`sub_${id}`, id, ISO);
+    };
+    addChild('explorer', 'thr_explorer');
+    addChild('worker', 'thr_worker');
+
+    const handler = createPromptHandlers({
+      repos: ctx.repos,
+      runner: { serverToolsFor: () => ALL_SERVER_TOOLS },
+    }).get('prompt.preview');
+    if (handler === undefined) throw new Error('prompt.preview is not registered');
+
+    const explorer = handler({
+      threadId: 'thr_explorer',
+      message: 'map the code',
+    }) as PreviewResult;
+    const explorerMemory = explorer.sections.find((section) => section.name === 'memory')?.text;
+    expect(explorerMemory).toContain('evidence you can look up');
+    expect(explorerMemory).not.toContain('correct it with the memory tool');
+
+    const worker = handler({ threadId: 'thr_worker', message: 'map the code' }) as PreviewResult;
+    expect(worker.sections.find((section) => section.name === 'memory')?.text).toContain(
+      'correct it with the memory tool',
+    );
+  });
+
+  it('keeps the MCP sentence for a child whose profile offers it', () => {
+    // The runner forces extra:false for every child because no profile offers config, but
+    // every profile offers mcp. The capability must follow the profile, not that flag,
+    // or the prompt drops the sentence while allowedToolSchemas still offers the tool.
+    const ctx = setup();
+    ctx.repos.threads.create({
+      id: 'thr_child_mcp',
+      projectId: 'prj_p',
+      parentThreadId: 'thr_p',
+      title: 'explorer child',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      executionMode: 'work',
+      permissionMode: 'ask',
+      status: 'idle',
+      worktreePath: null,
+      branch: null,
+      baseBranch: 'main',
+      createdAt: ISO,
+      updatedAt: ISO,
+    });
+    ctx.repos.subagents.create({
+      childId: 'sub_child_mcp',
+      threadId: 'thr_p',
+      type: 'explorer',
+      providerId: 'prv_test',
+      model: 'model-x',
+      status: 'running',
+      task: 'map the code',
+      createdAt: ISO,
+    });
+    ctx.repos.subagents.setRunning('sub_child_mcp', 'thr_child_mcp', ISO);
+
+    const handler = createPromptHandlers({
+      repos: ctx.repos,
+      runner: { serverToolsFor: () => ALL_SERVER_TOOLS },
+    }).get('prompt.preview');
+    if (handler === undefined) throw new Error('prompt.preview is not registered');
+
+    const child = handler({ threadId: 'thr_child_mcp', message: 'map the code' }) as PreviewResult;
+    expect(child.sections.find((section) => section.name === 'investigation')?.text).toContain(
+      'List MCP tools',
+    );
   });
 
   it('reports the injected brain ids and their reasons', () => {
@@ -571,6 +716,19 @@ describe('prompt planning', () => {
     const result = preview(ctx, 'hello');
     expect(result.sections.map((section) => section.name)).toEqual([
       'base',
+      'environment',
+      'variant',
+      'investigation',
+      'editing',
+      'shell',
+      'tracking',
+      'delegation',
+      'memory',
+      'skill-guidance',
+      'web',
+      'browser',
+      'diagnostics',
+      'frontend',
       'available-skills',
       'turn-context',
       'user-message',
