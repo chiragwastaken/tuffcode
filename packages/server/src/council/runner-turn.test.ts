@@ -60,6 +60,7 @@ function fakeRunner(bus: EventBus, behavior: SendBehavior): FakeRunner {
     disposeThread: async () => undefined,
     disposeAll: async () => undefined,
     recoverOrphanedRuns: () => undefined,
+    serverToolsFor: () => undefined,
   };
   return runner;
 }

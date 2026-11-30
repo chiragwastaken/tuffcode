@@ -59,6 +59,20 @@ export interface TurnAttachment {
   kind: 'file' | 'image';
 }
 
+/**
+ * An image a harness tool produced, carried to the model in the same turn only. It is
+ * never written to SQLite or to a log: a screenshot of a signed-in page is as sensitive
+ * as a secret.
+ */
+export interface ToolResultImage {
+  /** Base64 bytes without a `data:` prefix. */
+  data: string;
+  /** Media type of `data`, for example `image/png`. */
+  mediaType: string;
+  /** Optional label for the text note a non-vision model receives instead. */
+  name?: string;
+}
+
 /** Server tools a turn may offer, decided per turn from capabilities and the thread kind. */
 export interface TurnToolOptions {
   subagent: boolean;
@@ -82,6 +96,12 @@ export interface AdapterSession {
   readonly id: string;
   readonly providerId: string;
   readonly capabilities: AdapterCapabilities;
+  /**
+   * The server-owned tools this session can actually execute. The runner intersects
+   * this with the per-turn policy before planning a prompt, so no turn is told about a
+   * tool its adapter cannot call. A vendor CLI with no tool channel reports all false.
+   */
+  readonly serverTools: TurnToolOptions;
   send(text: string, ctx: TurnContext): AsyncIterable<AdapterEvent>;
   approve(approvalId: string, decision: ApprovalChoice): void;
   interrupt(): Promise<void>;
@@ -138,7 +158,27 @@ export interface AdapterDeps {
    * servers themselves read this; harness adapters reach MCP through `extraTool`.
    */
   mcpServers?: () => Record<string, McpServerLaunch>;
+  /**
+   * Post-write diagnostics for the harness `edit` and `write` tools. Optional: an
+   * adapter without one returns the plain tool result, and a port that returns null
+   * or throws never turns a successful write into a failure.
+   */
+  diagnostics?: DiagnosticsPort;
 }
+
+/**
+ * Formats the diagnostics for one file after an edit or write. Returns the complete
+ * block (starting with `diagnostics: `) or null when the language is not served or
+ * the feature is off. Resolves inside its own wait budget and never throws.
+ */
+export type DiagnosticsPort = (input: {
+  /** The turn cwd, which is the worktree the language server belongs to. */
+  cwd: string;
+  /** Absolute path of the file that was just written. */
+  path: string;
+  /** The text now on disk. */
+  text: string;
+}) => Promise<string | null>;
 
 /** Server-owned harness tools: the adapter only shapes the schema and permission. */
 export type ExtraToolName = 'mcp' | 'memory' | 'config' | 'todo' | 'skill' | 'web_fetch';

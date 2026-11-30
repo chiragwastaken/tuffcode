@@ -17,6 +17,8 @@ import {
   ProseText,
   ReasoningRow,
   StepsRow,
+  SubagentGroupRowBlock,
+  SubagentRowBlock,
   TimelineExpansionProvider,
   TimelineFindProvider,
   ToolGroup,
@@ -103,6 +105,10 @@ function renderBlock(
       return <ApprovalCard item={block.item} threadId={threadId} />;
     case 'notice':
       return <NoticeRow item={block.item} />;
+    case 'subagent':
+      return <SubagentRowBlock block={block} />;
+    case 'subagent-group':
+      return <SubagentGroupRowBlock block={block} />;
   }
 }
 

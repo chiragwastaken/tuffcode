@@ -3,7 +3,7 @@ import { Terminal, type TerminalHandle } from '@tuffcode/ui/terminal';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RpcClient } from '../../rpc/client';
 import { useAppStore } from '../../store/app-store';
-import { TERMINAL_MENU, type ActionContext } from '../actions';
+import { TERMINAL_MENU, runAction, terminalShortcut, type ActionContext } from '../actions';
 import { useActionPorts } from '../menu/action-context';
 import { useContextMenuTrigger } from '../menu/Menu';
 import { subscribeTerminalData } from './terminal-data';
@@ -91,6 +91,23 @@ export function TerminalView({ terminalId, rpc, active, onReopen }: TerminalView
   };
   const menuProps = useContextMenuTrigger(TERMINAL_MENU, context, { label: 'Terminal actions' });
 
+  // The same actions the context menu runs, so a chord and the menu cannot drift.
+  const contextRef = useRef(context);
+  contextRef.current = context;
+  const onKeyEvent = useCallback((event: KeyboardEvent): boolean => {
+    const shortcut = terminalShortcut(event);
+    if (shortcut === null) return true;
+    event.preventDefault();
+    const action =
+      shortcut === 'copy'
+        ? 'terminal.copy'
+        : shortcut === 'paste'
+          ? 'terminal.paste'
+          : 'terminal.clear';
+    void Promise.resolve(runAction(action, contextRef.current)).catch(() => undefined);
+    return false;
+  }, []);
+
   return (
     <div
       hidden={!active}
@@ -106,6 +123,7 @@ export function TerminalView({ terminalId, rpc, active, onReopen }: TerminalView
         cursorStyle={cursorStyle}
         theme={terminalTheme}
         onData={sendInput}
+        onKeyEvent={onKeyEvent}
         onResize={sendResize}
         className="p-1.5"
       />

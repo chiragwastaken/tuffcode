@@ -6,6 +6,15 @@ import { SaveBar } from '../../components/settings/save-bar';
 import { SettingsSectionHeader } from '../../components/settings/settings-section-header';
 import { useSettingsDraft } from '../../components/settings/use-settings-draft';
 import { useAppStore } from '../../store/app-store';
+import { PairingCard } from './pairing-card';
+import {
+  livePairing,
+  pairingBudgetAfterCreate,
+  pairingCreateWaitMs,
+  pairingErrorMessage,
+  RemoteRequestError,
+  type PairingBudget,
+} from './pairing-view';
 
 const KEYS = ['remote'] as const;
 
@@ -21,6 +30,8 @@ export function RemoteSection() {
   const controller = useSettingsDraft(KEYS);
   const bootstrap = useAppStore((state) => state.bootstrap);
   const [pairing, setPairing] = useState<PairCreateResult | null>(null);
+  const [budget, setBudget] = useState<PairingBudget | null>(null);
+  const [now, setNow] = useState(() => Date.now());
   const [sessions, setSessions] = useState<RemoteSessionView[]>([]);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -38,10 +49,15 @@ export function RemoteSection() {
       },
     });
     if (!response.ok) {
-      const detail = (await response.json().catch(() => null)) as
-        | { error?: string; message?: string }
-        | null;
-      throw new Error(detail?.message ?? detail?.error ?? `${path} answered HTTP ${response.status}`);
+      const detail = (await response.json().catch(() => null)) as {
+        error?: string;
+        message?: string;
+      } | null;
+      throw new RemoteRequestError(
+        response.status,
+        detail?.error ?? `http-${response.status}`,
+        detail?.message ?? detail?.error ?? `${path} answered HTTP ${response.status}`,
+      );
     }
     return (await response.json()) as T;
   }
@@ -66,13 +82,34 @@ export function RemoteSection() {
     // The token is stable for this window; reloading sessions on every render would loop.
   }, [token]); // oxlint-disable-line react-hooks/exhaustive-deps
 
+  // The code dies at `expiresAt` and the countdown has to move, so one tick drives
+  // both. It also runs while the server limiter is still holding the Refresh button.
+  const live = livePairing(pairing, now);
+  const refreshWaitMs = pairingCreateWaitMs(budget, now);
+  const ticking = live !== null || refreshWaitMs > 0;
+
+  useEffect(() => {
+    if (!ticking) return;
+    const timer = setInterval(() => {
+      const current = Date.now();
+      setNow(current);
+      setPairing((previous) => livePairing(previous, current));
+    }, 1_000);
+    return () => clearInterval(timer);
+  }, [ticking]);
+
   async function createPairing(): Promise<void> {
     setBusy(true);
     setActionError(null);
     try {
-      setPairing(await api<PairCreateResult>('/pair/create', { method: 'POST' }));
+      const created = await api<PairCreateResult>('/pair/create', { method: 'POST' });
+      const issuedAt = Date.now();
+      // Replace the previous code outright; a stale QR must never sit beside a new one.
+      setNow(issuedAt);
+      setPairing(created);
+      setBudget((previous) => pairingBudgetAfterCreate(previous, issuedAt));
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : 'Could not create a pairing code.');
+      setActionError(pairingErrorMessage(error));
     } finally {
       setBusy(false);
     }
@@ -216,15 +253,17 @@ export function RemoteSection() {
               the desktop token.
             </p>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="primary"
-            disabled={busy || token === undefined}
-            onClick={() => void createPairing()}
-          >
-            Create pairing link
-          </Button>
+          {live === null ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              disabled={busy || token === undefined || refreshWaitMs > 0}
+              onClick={() => void createPairing()}
+            >
+              Create pairing link
+            </Button>
+          ) : null}
         </div>
         {token === undefined ? (
           <p className="text-xs leading-5 text-muted-foreground">
@@ -232,22 +271,14 @@ export function RemoteSection() {
             build against this server.
           </p>
         ) : null}
-        {pairing === null ? null : (
-          <div className="flex flex-col gap-1 rounded-md bg-muted/40 p-3 text-xs leading-5">
-            <span className="font-mono text-sm tracking-widest text-foreground">{pairing.code}</span>
-            <span className="break-all text-muted-foreground">{pairing.url}</span>
-            <span className="text-muted-foreground">
-              Expires {new Date(pairing.expiresAt).toLocaleTimeString()}
-            </span>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => void navigator.clipboard?.writeText(pairing.url)}
-            >
-              Copy link
-            </Button>
-          </div>
+        {live === null ? null : (
+          <PairingCard
+            pairing={live}
+            now={now}
+            busy={busy}
+            refreshWaitMs={refreshWaitMs}
+            onRefresh={() => void createPairing()}
+          />
         )}
         {actionError === null ? null : (
           <p role="alert" className="text-xs leading-5 text-error">

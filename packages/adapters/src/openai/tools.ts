@@ -7,6 +7,7 @@ import type {
   ExtraToolName,
   ExtraToolRunner,
   PermissionMode,
+  ToolResultImage,
   TurnContext,
 } from '@tuffcode/contracts';
 import {
@@ -47,6 +48,11 @@ export interface ToolSessionState {
 export interface ToolExecResult {
   output: string;
   isError: boolean;
+  /**
+   * Images the tool produced, in memory only. The harness adapters inline them when the
+   * turn has vision and otherwise name them in a text note. Never persisted or logged.
+   */
+  images?: ToolResultImage[];
 }
 
 export type ToolExecutor = (
@@ -68,6 +74,29 @@ function ok(output: string): ToolExecResult {
 
 function fail(output: string): ToolExecResult {
   return { output, isError: true };
+}
+
+/**
+ * Appends the harness diagnostics block to a successful write. A port that returns
+ * null or throws leaves the result untouched: diagnostics are a bonus, never a
+ * failure of the write that already succeeded.
+ */
+async function withDiagnostics(
+  output: string,
+  target: string,
+  text: string,
+  ctx: TurnContext,
+  deps: AdapterDeps,
+): Promise<string> {
+  const port = deps.diagnostics;
+  if (port === undefined) return output;
+  let block: string | null;
+  try {
+    block = await port({ cwd: ctx.cwd, path: target, text });
+  } catch {
+    return output;
+  }
+  return block === null ? output : output + LF + LF + block;
 }
 
 function errorMessage(error: unknown): string {
@@ -162,7 +191,7 @@ export function isDestructiveCommand(command: string): boolean {
 const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   mcp: ['list', 'call'],
   memory: ['search', 'add'],
-  config: ['provider.add', 'provider.model.add', 'mcp.add', 'settings.set'],
+  config: ['list', 'provider.add', 'provider.model.add', 'mcp.add', 'settings.set'],
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
@@ -178,7 +207,8 @@ const ACTIONLESS_EXTRA_TOOLS: Partial<Record<ExtraToolName, true>> = {
  * Server tools are classified by what they do, not only by mode: a memory search changes
  * nothing, so it never needs approval, while the write actions follow the same ladder as
  * the file tools. `mcp list` spawns the configured binaries, so a read-only turn refuses
- * it. `config` writes settings and provider rows, so accept-edits still asks.
+ * it. `config list` only reads rows, so it never asks; `config` writes settings and
+ * provider rows, so accept-edits still asks.
  */
 export function classifyExtraTool(
   name: ExtraToolName,
@@ -196,10 +226,16 @@ export function classifyExtraTool(
     if (mode === 'read-only') return 'deny';
     return mode === 'ask' || mode === 'accept-edits' ? 'approve' : 'allow';
   }
-  const action = typeof args.action === 'string' ? args.action : '';
+  // Normalize before comparing: the runner trims, so a trailing space must not make a
+  // write look like an unknown action the classifier waves through. Unknown actions,
+  // including a case variant, deny for every extra tool; the runner's own error is a
+  // tool result, never a way around the permission ladder.
+  const action = typeof args.action === 'string' ? args.action.trim() : '';
   if (ACTIONLESS_EXTRA_TOOLS[name] !== true && !EXTRA_TOOL_ACTIONS[name].includes(action)) {
     return 'deny';
   }
+  // Reading the configured providers and servers changes nothing, so it never asks.
+  if (name === 'config' && action === 'list') return 'allow';
   if (name === 'memory' && action === 'search') return 'allow';
   if (name === 'mcp' && action === 'list') return mode === 'read-only' ? 'deny' : 'allow';
   if (mode === 'read-only') return 'deny';
@@ -547,7 +583,7 @@ function countOccurrences(haystack: string, needle: string): number {
   }
 }
 
-const editTool: ToolExecutor = async (args, ctx, state) => {
+const editTool: ToolExecutor = async (args, ctx, state, deps) => {
   try {
     const target = resolvePath(ctx, args.path, 'path');
     const label = displayPath(ctx.cwd, target);
@@ -585,16 +621,25 @@ const editTool: ToolExecutor = async (args, ctx, state) => {
       const found = lfText.indexOf(oldLf);
       next = lfText.slice(0, found) + newLf + lfText.slice(found + oldLf.length);
     }
-    const outBytes = Buffer.from(applyEol(next, eol), 'utf8');
+    const outText = applyEol(next, eol);
+    const outBytes = Buffer.from(outText, 'utf8');
     await writeFile(target, outBytes);
     state.readSet.set(key, hashBytes(outBytes));
-    return ok(`edited ${label}: replaced ${replaced} occurrence(s)`);
+    return ok(
+      await withDiagnostics(
+        `edited ${label}: replaced ${replaced} occurrence(s)`,
+        target,
+        outText,
+        ctx,
+        deps,
+      ),
+    );
   } catch (error) {
     return fail(errorMessage(error));
   }
 };
 
-const writeTool: ToolExecutor = async (args, ctx, state) => {
+const writeTool: ToolExecutor = async (args, ctx, state, deps) => {
   try {
     const target = resolvePath(ctx, args.path, 'path');
     const label = displayPath(ctx.cwd, target);
@@ -608,10 +653,19 @@ const writeTool: ToolExecutor = async (args, ctx, state) => {
       if (existing !== null) eol = dominantEol(existing);
     }
     await mkdir(dirname(target), { recursive: true });
-    const bytes = Buffer.from(applyEol(content, eol), 'utf8');
+    const outText = applyEol(content, eol);
+    const bytes = Buffer.from(outText, 'utf8');
     await writeFile(target, bytes);
     state.readSet.set(readKey(target), hashBytes(bytes));
-    return ok(`wrote ${label} (${bytes.byteLength} bytes)`);
+    return ok(
+      await withDiagnostics(
+        `wrote ${label} (${bytes.byteLength} bytes)`,
+        target,
+        outText,
+        ctx,
+        deps,
+      ),
+    );
   } catch (error) {
     return fail(errorMessage(error));
   }

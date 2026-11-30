@@ -2,12 +2,14 @@
  * Prompt planning for one turn: brain selection plus the shared assembler.
  *
  * The runner and `prompt.preview` both call `planPrompt`, so what the preview shows is
- * byte-for-byte what the adapter receives. Nothing here reads planning documents; the
- * only files it reads are the repository's own rule files (`AGENTS.md`, `CLAUDE.md`,
+ * what a tool-capable adapter receives. The turn's tool options decide which skills may
+ * be offered: a body that routes work through the `config` tool is never injected into
+ * a turn whose adapter cannot call it. Nothing here reads planning documents; the only
+ * files it reads are the repository's own rule files (`AGENTS.md`, `CLAUDE.md`,
  * `.tuffcode/rules/*.md`) and the skill bodies the message asks for. The other
  * user-authored input is `settings.customInstructions`.
  */
-import type { Project, Settings, Thread } from '@tuffcode/contracts';
+import type { Project, Settings, Thread, TurnToolOptions } from '@tuffcode/contracts';
 import { assemblePrompt, estimateTokens, type AssembledPrompt } from '@tuffcode/prompt';
 import { assembleBrain, type BrainAssembly } from '../brain/service.js';
 import { renderBrainEntries } from '../brain/selector.js';
@@ -31,6 +33,13 @@ export interface PromptPlanInput {
   message: string;
   settings: Settings;
   now?: Date;
+  /**
+   * What the adapter for this turn can actually run. Unset keeps the planner's
+   * construction-time behaviour: every capability the settings allow.
+   */
+  toolOptions?: TurnToolOptions;
+  /** Brain selection already computed for this turn, so it is never assembled twice. */
+  brain?: BrainAssembly;
 }
 
 export interface PromptPlan {
@@ -57,14 +66,23 @@ function planSkills(
   projectPath: string,
   message: string,
   settings: Settings,
+  toolOptions: TurnToolOptions | undefined,
 ): SkillPlan {
   if (!settings.capabilities.skills) return { skills: '', availableSkills: '', unknown: [] };
+  // Unset keeps the construction-time behaviour; the runner always passes the turn's
+  // effective options once it knows the adapter session.
+  const configTool = toolOptions === undefined || toolOptions.extra;
+  const skillTool = toolOptions === undefined || toolOptions.skill;
   try {
     const plugins = pluginSkillRoots(repos);
-    const discovered = discoverSkills(projectPath, {
+    const all = discoverSkills(projectPath, {
       pluginRoots: plugins,
       onWarning: () => undefined,
     });
+    // The self-config skill tells the model to route every change through the config
+    // tool. Without that tool the body is an instruction it cannot follow, so the skill
+    // is neither injected nor listed for this turn.
+    const discovered = configTool ? all : all.filter((skill) => skill.name !== SELF_CONFIG_SKILL);
     if (discovered.length === 0) return { skills: '', availableSkills: '', unknown: [] };
     const roots = skillRoots(projectPath, plugins);
     const readBody = (skill: { path: string }): string => readSkillBody(skill.path, roots);
@@ -73,6 +91,7 @@ function planSkills(
     // A request to change Tuffcode itself loads the built-in body for this turn, so the
     // model routes config changes through the tool instead of editing the database.
     if (
+      configTool &&
       matchesSelfConfigIntent(message) &&
       !sections.some((section) => section.name === SELF_CONFIG_SKILL)
     ) {
@@ -89,10 +108,13 @@ function planSkills(
     }
     return {
       skills: renderSkillSections(sections),
-      availableSkills: availableSkillsList(
-        discovered,
-        sections.map((section) => section.name),
-      ),
+      // The list is only useful when the turn can load a body through the skill tool.
+      availableSkills: skillTool
+        ? availableSkillsList(
+            discovered,
+            sections.map((section) => section.name),
+          )
+        : '',
       unknown: expansion.unknown,
     };
   } catch {
@@ -148,18 +170,27 @@ function renderReviewComments(repos: Repos, threadId: string): RenderedReviewCom
   return { text: render(), ids: kept.map((entry) => entry.id) };
 }
 
-export function planPrompt(repos: Repos, input: PromptPlanInput): PromptPlan {
+/** Brain selection for one turn, exported so the runner can record it before assembling. */
+export function planBrain(
+  repos: Repos,
+  input: Pick<PromptPlanInput, 'thread' | 'project' | 'message' | 'settings' | 'now'>,
+): BrainAssembly {
   const { thread, project, message, settings } = input;
-  const now = input.now ?? new Date();
-  const brain = assembleBrain(repos, settings, {
+  return assembleBrain(repos, settings, {
     projectId: project.id,
     threadId: thread.id,
     mode: thread.executionMode,
     message,
-    now,
+    now: input.now ?? new Date(),
   });
+}
 
-  const skillPlan = planSkills(repos, project.path, message, settings);
+export function planPrompt(repos: Repos, input: PromptPlanInput): PromptPlan {
+  const { thread, project, message, settings } = input;
+  const now = input.now ?? new Date();
+  const brain = input.brain ?? planBrain(repos, input);
+
+  const skillPlan = planSkills(repos, project.path, message, settings, input.toolOptions);
   const projectRules = loadProjectRules(project.path, message);
   // Only a subagent row makes this a child turn. Council planner, task and review
   // threads also carry a parentThreadId, and they keep the main prompt: they have a

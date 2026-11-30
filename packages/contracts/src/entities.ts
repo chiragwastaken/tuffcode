@@ -217,6 +217,8 @@ export type Attachment = z.infer<typeof AttachmentSchema>;
 export const MessageSchema = z.object({
   id: IdSchema,
   threadId: IdSchema,
+  /** The turn that wrote this row; null for rows written before turn linkage. */
+  turnId: IdSchema.nullable(),
   role: MessageRoleSchema,
   content: z.string(),
   /** What the user attached to this message; absent on assistant and tool rows. */
@@ -228,6 +230,8 @@ export type Message = z.infer<typeof MessageSchema>;
 export const CheckpointSchema = z.object({
   id: IdSchema,
   threadId: IdSchema,
+  /** The turn that was live when the checkpoint was taken; null between turns. */
+  turnId: IdSchema.nullable(),
   ref: z.string(),
   label: z.string(),
   commitSha: z.string(),
