@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { ServerEvent } from '@tuffcode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -14,7 +15,7 @@ import {
   toCatalogEntry,
   type CatalogFetch,
 } from './catalog.js';
-import { extractArchive, resolveSource, unsafeArchiveEntry, validateGitUrl } from './install.js';
+import { defaultTar, extractArchive, resolveSource, unsafeArchiveEntry, validateGitUrl, type ArchiveTool } from './install.js';
 import { parseMcpServers, scanPlugin } from './manifest.js';
 import { toConnectorEntry } from './registry.js';
 import { createPluginsService, type PluginsService } from './service.js';
@@ -30,6 +31,60 @@ function writeFile(root: string, path: string, text: string): void {
   const full = join(root, path);
   mkdirSync(join(full, '..'), { recursive: true });
   writeFileSync(full, text);
+}
+
+const CRC_TABLE = Array.from({ length: 256 }, (_, index) => {
+  let value = index;
+  for (let bit = 0; bit < 8; bit += 1) value = (value & 1) === 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+  return value >>> 0;
+});
+
+function crc32(data: Buffer): number {
+  let crc = 0xffffffff;
+  for (const byte of data) crc = CRC_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Stored-entry zip, so archive fixtures need no external writer. */
+function makeZip(files: Record<string, string>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const nameBytes = Buffer.from(name, 'utf8');
+    const content = Buffer.from(text, 'utf8');
+    const crc = crc32(content);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(content.length, 18);
+    local.writeUInt32LE(content.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    const localEntry = Buffer.concat([local, nameBytes, content]);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(content.length, 20);
+    central.writeUInt32LE(content.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(Buffer.concat([central, nameBytes]));
+    locals.push(localEntry);
+    offset += localEntry.length;
+  }
+  const centralBuffer = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(centrals.length, 8);
+  eocd.writeUInt16LE(centrals.length, 10);
+  eocd.writeUInt32LE(centralBuffer.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, centralBuffer, eocd]);
 }
 
 describe('marketplace catalog', () => {
@@ -149,14 +204,95 @@ describe('plugin sources and archives', () => {
       expect(unsafeArchiveEntry(bad)).toBe(true);
     }
     expect(unsafeArchiveEntry('skills/pdf/SKILL.md')).toBe(false);
-    const writes: string[] = [];
-    const tar = async (args: readonly string[]): Promise<string> => {
-      if (args[0] === '-tf') return 'ok.txt\n../evil.txt\n';
-      writes.push(args.join(' '));
-      return '';
+    let extracted = false;
+    const fake: ArchiveTool = {
+      name: 'fake',
+      list: async () => 'ok.txt\n../evil.txt\n',
+      extract: async () => {
+        extracted = true;
+      },
     };
-    await expect(extractArchive('x.zip', 'C:/tmp', tar)).rejects.toThrow(/unsafe path/);
-    expect(writes).toEqual([]);
+    await expect(extractArchive('x.zip', 'C:/tmp', fake)).rejects.toThrow(/unsafe path/);
+    expect(extracted).toBe(false);
+  });
+
+  it('rejects a real zip-slip archive before writing anything', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'tuffcode-zipslip-'));
+    try {
+      const zip = join(work, 'evil.zip');
+      writeFileSync(zip, makeZip({ 'ok.txt': 'ok', '../escaped.txt': 'nope' }));
+      const workDir = join(work, 'work');
+      mkdirSync(workDir, { recursive: true });
+      await expect(extractArchive(zip, workDir, defaultTar())).rejects.toThrow(/unsafe path/);
+      expect(existsSync(join(workDir, 'extracted'))).toBe(false);
+      expect(existsSync(join(work, 'escaped.txt'))).toBe(false);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  it('prefers bsdtar, then unzip, then the built-in reader on posix', async () => {
+    const calls: string[] = [];
+    const tool = defaultTar({
+      platform: 'linux',
+      run: async (command, args) => {
+        calls.push([command, ...args].join(' '));
+        if (command === 'bsdtar') throw new Error('spawn bsdtar ENOENT');
+        if (command === 'unzip') return args[0] === '-Z1' ? 'ok.txt\n' : '';
+        throw new Error(`unexpected tool ${command}`);
+      },
+    });
+    expect(tool.name).toBe('auto');
+    expect(await tool.list('x.zip', '/tmp')).toBe('ok.txt\n');
+    expect(tool.name).toBe('unzip');
+    expect(calls).toEqual(['bsdtar -tf x.zip', 'unzip -Z1 x.zip']);
+    await tool.extract('x.zip', '/tmp', '/tmp/out');
+    expect(calls.at(-1)).toBe('unzip -q x.zip -d /tmp/out');
+  });
+
+  it('keeps the Windows System32 tar command unchanged', async () => {
+    const calls: string[] = [];
+    const tool = defaultTar({
+      platform: 'win32',
+      run: async (command, args) => {
+        calls.push([command, ...args].join(' '));
+        return '';
+      },
+    });
+    const command = win32.join(process.env['SystemRoot'] ?? 'C:\\Windows', 'System32', 'tar.exe');
+    expect(tool.name).toBe('tar.exe');
+    await tool.list('C:/tmp/x.zip', 'C:/tmp');
+    await tool.extract('C:/tmp/x.zip', 'C:/tmp', 'C:/tmp/extracted');
+    expect(calls).toEqual([
+      `${command} -tf C:/tmp/x.zip`,
+      `${command} -xf C:/tmp/x.zip -C C:/tmp/extracted`,
+    ]);
+  });
+
+  it('extracts a zip with the built-in reader when no external tool is available', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'tuffcode-nodezip-'));
+    try {
+      const zip = join(work, 'plugin.zip');
+      writeFileSync(
+        zip,
+        makeZip({
+          'skills/triage/SKILL.md': '---\nname: triage\ndescription: Triage\n---\nbody\n',
+          'commands/ship.md': 'Ship it\n',
+        }),
+      );
+      const tool = defaultTar({
+        platform: 'linux',
+        run: async (command) => {
+          throw new Error(`spawn ${command} ENOENT`);
+        },
+      });
+      const root = await extractArchive(zip, work, tool);
+      expect(tool.name).toBe('node-zip');
+      expect(readFileSync(join(root, 'skills/triage/SKILL.md'), 'utf8')).toContain('body');
+      expect(readFileSync(join(root, 'commands/ship.md'), 'utf8')).toBe('Ship it\n');
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
   });
 
   it('scans a plugin directory and expands the plugin root in MCP definitions', () => {
@@ -317,6 +453,31 @@ describe('plugins service', () => {
     await expect(service.upload(join(ctx.env.root, 'x.exe'))).rejects.toThrow(/\.zip, \.skill or \.md/);
   });
 
+  it('installs a real .zip and .skill upload through the posix archive path', async () => {
+    const zip = makeZip({
+      '.claude-plugin/plugin.json': JSON.stringify({ name: 'zipped', version: '1.0.0', description: 'Zipped kit' }),
+      'skills/triage/SKILL.md': '---\nname: triage\ndescription: Triage issues\n---\nbody\n',
+      'commands/ship.md': 'Ship the branch\n',
+    });
+    const archivePath = join(ctx.env.root, 'zipped.zip');
+    writeFileSync(archivePath, zip);
+    const plugin = await service.upload(archivePath);
+    expect(plugin).toMatchObject({ name: 'zipped', kind: 'plugin', source: 'upload', marketplaceId: null });
+    expect(plugin.components).toMatchObject({ skills: ['triage'], commands: ['ship'] });
+    expect(readFileSync(join(plugin.installPath, 'skills', 'triage', 'SKILL.md'), 'utf8')).toContain('body');
+
+    const skillPath = join(ctx.env.root, 'loose.skill');
+    writeFileSync(
+      skillPath,
+      makeZip({
+        'SKILL.md': '---\nname: loose\ndescription: Loose skill\n---\nbody\n',
+      }),
+    );
+    const skill = await service.upload(skillPath);
+    expect(skill).toMatchObject({ name: 'loose', kind: 'skill', source: 'upload' });
+    expect(readFileSync(join(skill.installPath, 'skills', 'loose', 'SKILL.md'), 'utf8')).toContain('body');
+  });
+
   it('adds and removes user marketplaces but keeps the built-in ones', async () => {
     const added = await service.addMarketplace('https://github.com/acme/plugins');
     expect(added).toMatchObject({ label: 'acme/plugins', url: 'acme/plugins', builtIn: false, verified: false });
@@ -357,7 +518,7 @@ describe('plugins service', () => {
     expect(local).toMatchObject({ command: 'npx', args: ['-y', '@example/files-mcp@2.0.0'], env: { ROOT: 'C:/work' } });
     // No secret bridge in this context, so a secret-shaped value is refused rather than stored.
     await expect(service.installConnector({ entry, env: { ROOT: 'C:/work', API_KEY: 'k' } })).rejects.toThrow(
-      /secret storage is unavailable/,
+      /cannot store keys/,
     );
     expect(JSON.stringify(ctx.repos.mcp.list())).not.toContain('"k"');
     expect(ctx.repos.mcp.list()).toHaveLength(2);

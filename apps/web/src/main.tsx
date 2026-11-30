@@ -7,16 +7,15 @@ import { themeBase } from '@tuffcode/contracts';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Toaster, toast } from 'sonner';
-import {
-  createBrowserBridge,
-  readBridge,
-  resolveBootstrap,
-  type ResolvedBootstrap,
-} from './bootstrap';
+import { createBrowserBridge, probeSession, readBridge } from './bootstrap';
+import { resolveBootOutcome } from './boot';
+import { clearRemoteWarningOnOpen, RemoteWarningBanner } from './components/RemoteWarningBanner';
 import { applyAppearance, applyTheme } from './components/settings/appearance';
+import { PairingScreen } from './components/pairing/PairingScreen';
 import { createRpcClient, type RpcClient } from './rpc/client';
+import { applyGlobalEvent } from './global-events';
 import { RpcProvider } from './rpc/rpc-context';
-import { claimPairing, pairingCodeFromLocation } from './pairing';
+import { pairFromCode, pairingCodeFromLocation } from './pairing';
 import { registerPwa } from './pwa';
 import { router } from './router';
 import { useAppStore } from './store/app-store';
@@ -36,20 +35,19 @@ function ThemedToaster() {
 function wireClient(client: RpcClient): void {
   client.onStatus((status) => {
     useAppStore.getState().setConnection(status);
+    // The replay frames follow the open, so clearing here lets them decide the outcome
+    // instead of leaving a warning from a previous server on screen.
+    if (status === 'open') clearRemoteWarningOnOpen();
   });
 
-  client.onEvent((event) => {
-    const state = useAppStore.getState();
-    if (event.type === 'thread.updated') {
-      state.upsertThread(event.payload);
-    } else if (event.type === 'settings.updated') {
-      state.setSettings(event.payload);
-      applyTheme(event.payload.theme);
-      applyAppearance(event.payload);
-    } else if (event.type === 'providers.updated') {
-      useAppStore.setState({ providers: event.payload });
-    }
+  // The socket client probes /bootstrap after a close. A 401 is terminal, so this
+  // replaces the app and no reconnect loop ever starts.
+  client.onSignedOut(() => {
+    useAppStore.getState().setConnection('closed');
+    renderSignedOut();
   });
+
+  client.onEvent((event) => applyGlobalEvent(event, client));
 }
 
 function renderFatal(title: string, detail: string): void {
@@ -63,14 +61,31 @@ function renderFatal(title: string, detail: string): void {
   );
 }
 
+/**
+ * The terminal state for a revoked or expired device. It replaces the app instead of
+ * painting an error inside it, because nothing on this page can recover: the session
+ * cookie is gone server-side and only a new link from the desktop can pair again.
+ */
+function renderSignedOut(): void {
+  root.render(
+    <div
+      data-testid="signed-out"
+      className="flex h-screen items-center justify-center bg-background p-6"
+    >
+      <p className="max-w-sm text-center text-sm font-semibold text-error">
+        This device is no longer paired, open a new link from the desktop
+      </p>
+    </div>,
+  );
+}
+
 async function boot(): Promise<void> {
   // A phone opens the one-time link first. Claiming it sets the session cookie,
   // then the address bar returns to the app so the router never sees /pair.
   const code = pairingCodeFromLocation(window.location);
   if (code !== undefined) {
     try {
-      await claimPairing(code);
-      window.history.replaceState({}, '', '/');
+      await pairFromCode(code);
     } catch (error) {
       renderFatal(
         'Pairing failed',
@@ -78,20 +93,26 @@ async function boot(): Promise<void> {
       );
       return;
     }
-  }
-
-  let resolved: ResolvedBootstrap;
-  try {
-    resolved = await resolveBootstrap();
-  } catch (error) {
-    renderFatal(
-      'Could not start the Tuffcode server bridge',
-      error instanceof Error
-        ? error.message
-        : 'Open the pairing link from Tuffcode desktop, or run the desktop app.',
-    );
+    await continueBoot(true);
     return;
   }
+
+  await continueBoot();
+}
+
+async function continueBoot(alreadyClaimed = false): Promise<void> {
+  const outcome = await resolveBootOutcome({ alreadyClaimed });
+  if (outcome.kind === 'pair') {
+    // A served page with no session gets a code field instead of a fatal error, so a
+    // phone whose camera failed can still pair by typing the code the desktop shows.
+    root.render(<PairingScreen onPaired={() => void continueBoot(true)} />);
+    return;
+  }
+  if (outcome.kind === 'fatal') {
+    renderFatal(outcome.title, outcome.detail);
+    return;
+  }
+  const resolved = outcome.resolved;
 
   // A served page has no preload, so the renderer gets a bridge whose native only
   // methods stay absent before any component can call one.
@@ -110,6 +131,7 @@ async function boot(): Promise<void> {
   const client = createRpcClient({
     url: resolved.wsUrl,
     token: resolved.bootstrap.token,
+    probeAuth: () => probeSession(),
   });
   wireClient(client);
 
@@ -127,6 +149,7 @@ async function boot(): Promise<void> {
   root.render(
     <StrictMode>
       <RpcProvider client={client}>
+        <RemoteWarningBanner />
         <RouterProvider router={router} />
         <ThemedToaster />
       </RpcProvider>

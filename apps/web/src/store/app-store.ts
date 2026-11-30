@@ -1,5 +1,6 @@
 import type {
   AdapterEvent,
+  DiagnosticsFileSummary,
   InstalledPlugin,
   Message,
   Project,
@@ -33,7 +34,8 @@ export function isTerminalSubagentStatus(status: SubagentStatus): boolean {
 
 /**
  * The skeleton of a transcript: turn boundaries, tool calls, approvals and errors.
- * Trimming never drops these, because losing one breaks the grouped view.
+ * Trimming drops these last and only as whole calls or turns, because a half pair
+ * breaks the grouped view.
  */
 const STRUCTURAL_EVENT_TYPES: Record<string, true> = {
   'turn.started': true,
@@ -56,22 +58,178 @@ const MERGEABLE_DELTA_TYPES: Record<string, true> = {
 };
 
 /**
- * Drops the oldest delta rows until the list fits `max`. Structural rows stay even
- * when they alone exceed the cap, so a reopened 10k-event thread still has every
- * tool call and turn boundary.
+ * The running totals a trimmed thread carries in its summary row. `events` is
+ * every row this view has dropped, `toolCalls` the subset that were tool calls.
+ */
+export interface TrimmedRange {
+  events: number;
+  toolCalls: number;
+}
+
+/** Local row id of the synthetic notice that stands in for a trimmed range. */
+const TRIM_SUMMARY_ROW_ID = 0;
+
+function trimmedRange(row: ThreadEventRow | null | undefined): TrimmedRange | null {
+  if (row === undefined || row === null || row.payload.type !== 'notice') return null;
+  return row.payload.trimmed ?? null;
+}
+
+/**
+ * True for the notice `trimThreadEvents` writes at the head of a trimmed thread.
+ * It carries the running total, so the next trim extends it instead of adding a
+ * second summary row.
+ */
+export function isTrimSummaryRow(row: ThreadEventRow | null | undefined): boolean {
+  return trimmedRange(row) !== null;
+}
+
+/** What the user reads at the top of a trimmed transcript. */
+export function trimSummaryText(trimmed: TrimmedRange): string {
+  const events = `${trimmed.events.toLocaleString('en-US')} ${
+    trimmed.events === 1 ? 'event' : 'events'
+  }`;
+  const dropped =
+    trimmed.toolCalls > 0
+      ? `${events} (${trimmed.toolCalls.toLocaleString('en-US')} ${
+          trimmed.toolCalls === 1 ? 'tool call' : 'tool calls'
+        })`
+      : events;
+  return `Trimmed ${dropped} from the start of this view to keep the thread responsive. The full transcript is still stored.`;
+}
+
+/**
+ * Bounds a thread's event list at `max` rows, whatever mix of event types it holds.
+ *
+ * Rows go in this order, oldest first: streamed deltas, then whole tool calls (both
+ * the started and the finished row, so the transcript never shows a call that cannot
+ * settle), then whole turns, then anything left. A tool-heavy thread is therefore
+ * bounded by the same cap as a text-heavy one. The newest row always survives because
+ * it carries the replay cursor.
+ *
+ * The dropped range is replaced by one summary notice at the head of the list, and a
+ * later trim extends that row's totals instead of adding another. With `max` below 2
+ * there is no room for a summary, so only the newest row is kept.
+ *
+ * Because the newest row always survives, the last resort can split the call that row
+ * belongs to. A `tool.finished` whose started row went renders nothing, never a
+ * spinner, so the transcript stays readable even then.
  */
 export function trimThreadEvents(
   events: ThreadEventRow[],
   max = MAX_EVENTS_PER_THREAD,
 ): ThreadEventRow[] {
-  const overflow = events.length - max;
-  if (overflow <= 0) return events;
+  if (events.length <= max) return events;
+  if (max < 2) return events.slice(-1);
+
+  const previous = isTrimSummaryRow(events[0]) ? events[0] : null;
+  const first = previous === null ? 0 : 1;
+  // The newest row is the replay cursor; dropping it would refetch history.
+  const last = events.length - 1;
+  // A fresh summary needs one row of the budget, an extended one already has it.
+  const required = events.length - max + (previous === null ? 1 : 0);
   const drop = new Set<number>();
-  for (let index = 0; index < events.length && drop.size < overflow; index += 1) {
-    if (!isStructuralEventType(events[index]!.type)) drop.add(index);
+  let firstDropped = -1;
+
+  const dropRow = (index: number): void => {
+    if (index < first || index >= last || drop.has(index)) return;
+    drop.add(index);
+    if (firstDropped === -1) firstDropped = index;
+  };
+
+  // 1. Streamed text and reasoning, oldest first. These are the cheapest rows to
+  //    lose: the view keeps the newest prose and the summary reports the rest.
+  for (let index = first; index < last && drop.size < required; index += 1) {
+    if (!isStructuralEventType(events[index]!.type)) dropRow(index);
   }
+
+  // 2. Whole tool calls, oldest first. Both halves go together; keeping only the
+  //    started row would leave a spinner that never settles.
+  if (drop.size < required) {
+    const calls = new Map<string, number[]>();
+    for (let index = first; index < last; index += 1) {
+      const payload = events[index]!.payload;
+      if (
+        payload.type !== 'tool.started' &&
+        payload.type !== 'tool.delta' &&
+        payload.type !== 'tool.finished'
+      ) {
+        continue;
+      }
+      const key = `${payload.turnId}\u0000${payload.toolCallId}`;
+      const group = calls.get(key);
+      if (group === undefined) calls.set(key, [index]);
+      else group.push(index);
+    }
+    for (const group of calls.values()) {
+      if (drop.size >= required) break;
+      for (const index of group) dropRow(index);
+    }
+  }
+
+  // 3. Whole turns, oldest first. A turn's tool calls went in phase 2, so this only
+  //    removes boundaries whose work is already gone.
+  if (drop.size < required) {
+    const turns = new Map<string, number[]>();
+    for (let index = first; index < last; index += 1) {
+      const payload = events[index]!.payload;
+      if (payload.type !== 'turn.started' && payload.type !== 'turn.finished') continue;
+      const group = turns.get(payload.turnId);
+      if (group === undefined) turns.set(payload.turnId, [index]);
+      else group.push(index);
+    }
+    for (const group of turns.values()) {
+      if (drop.size >= required) break;
+      for (const index of group) dropRow(index);
+    }
+  }
+
+  // 4. Last resort for a list of nothing but approvals, errors or usage rows: the
+  //    oldest goes, so the cap holds even then. The summary reports what was lost.
+  if (drop.size < required) {
+    for (let index = first; index < last && drop.size < required; index += 1) dropRow(index);
+  }
+
   if (drop.size === 0) return events;
-  return events.filter((_, index) => !drop.has(index));
+
+  let droppedEvents = 0;
+  let droppedToolCalls = 0;
+  for (const index of drop) {
+    droppedEvents += 1;
+    if (events[index]!.type === 'tool.started') droppedToolCalls += 1;
+  }
+  const before = trimmedRange(previous) ?? { events: 0, toolCalls: 0 };
+  const trimmed: TrimmedRange = {
+    events: before.events + droppedEvents,
+    toolCalls: before.toolCalls + droppedToolCalls,
+  };
+
+  const kept: ThreadEventRow[] = [];
+  for (let index = first; index < events.length; index += 1) {
+    if (!drop.has(index)) kept.push(events[index]!);
+  }
+
+  const anchor = events[firstDropped] ?? events[first]!;
+  const summary: ThreadEventRow = {
+    // Not a database row: 0 cannot collide with a row id, which is positive. This
+    // row must never leave the store, because EventRowSchema requires id > 0. If a
+    // persistence or logging path ever needs it, give it a positive id and carry the
+    // dropped totals somewhere else rather than relaxing the schema.
+    id: TRIM_SUMMARY_ROW_ID,
+    threadId: events[0]!.threadId,
+    // The seq of the first row it replaces, so it sits where the dropped range began.
+    // When the oldest rows are structural this can exceed a kept row's seq; only the
+    // last row is read as the replay cursor, so nothing orders on it today.
+    seq: previous?.seq ?? anchor.seq,
+    type: 'notice',
+    payload: {
+      type: 'notice',
+      tone: 'info',
+      message: trimSummaryText(trimmed),
+      trimmed,
+    },
+    createdAt: previous?.createdAt ?? anchor.createdAt,
+  };
+  return [summary, ...kept];
 }
 
 /**
@@ -329,6 +487,8 @@ export interface AppState {
   subagentPane: SubagentPaneState;
   /** The live todo list per thread, from `todo.updated` and `todos.get`. */
   todos: Record<string, TodoPhase[]>;
+  /** Per-file diagnostic counts per thread, from `diagnostics.updated` and `diagnostics.get`. */
+  diagnostics: Record<string, DiagnosticsFileSummary[]>;
   /** Installed plugins, refreshed by `plugins.updated`. */
   plugins: InstalledPlugin[];
 
@@ -362,6 +522,8 @@ export interface AppState {
    */
   mergeSubagentQuestions(questions: readonly SubagentQuestion[]): void;
   setTodos(threadId: string, phases: TodoPhase[]): void;
+  /** Replaces the per-file counts for a thread; the server sends the whole summary. */
+  setDiagnostics(threadId: string, files: DiagnosticsFileSummary[]): void;
   setPlugins(plugins: InstalledPlugin[]): void;
   mergeSubagentViews(threadId: string, views: readonly SubagentView[]): void;
   openSubagent(childId: string): void;
@@ -370,6 +532,7 @@ export interface AppState {
 }
 
 const initialState = {
+  diagnostics: {} as Record<string, DiagnosticsFileSummary[]>,
   connection: 'connecting' as ConnectionStatus,
   bootstrap: null,
   projects: [] as Project[],
@@ -699,6 +862,8 @@ export function createAppStore() {
     setTodos: (threadId, phases) => set((state) => ({ todos: { ...state.todos, [threadId]: phases } })),
 
     setPlugins: (plugins) => set({ plugins }),
+    setDiagnostics: (threadId, files) =>
+      set((state) => ({ diagnostics: { ...state.diagnostics, [threadId]: files } })),
 
     mergeSubagentViews: (threadId, views) =>
       set((state) => {

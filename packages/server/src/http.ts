@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createReadStream, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { networkInterfaces } from 'node:os';
 import { extname, resolve, sep } from 'node:path';
 import {
   PairClaimRequestSchema,
@@ -8,6 +9,7 @@ import {
   REMOTE_SESSION_TTL_MS,
   RemoteSessionListSchema,
   RevokeSessionsRequestSchema,
+  type DeviceIdentity,
   type PairClaimResult,
   type PairCreateResult,
   type RemoteSessionView,
@@ -24,6 +26,7 @@ import {
   remoteAddressKey,
   remoteTransportAllowsCookie,
   resolvePairingBase,
+  resolvePairingOrigin,
 } from './remote-policy.js';
 import type { RemoteSockets } from './remote-sockets.js';
 import type {
@@ -140,6 +143,19 @@ function normalizeOrigin(origin: string): string {
   return origin.trim().replace(/\/+$/, '').toLowerCase();
 }
 
+/**
+ * Host header equality against a published origin: case-insensitive, and a port equal to
+ * the scheme default is the same authority as no port at all.
+ */
+function sameAuthority(host: string, origin: URL): boolean {
+  const normalized = host.toLowerCase();
+  if (normalized === origin.host) return true;
+  const defaultPort = origin.protocol === 'https:' ? ':443' : ':80';
+  return (
+    normalized.endsWith(defaultPort) && normalized.slice(0, -defaultPort.length) === origin.host
+  );
+}
+
 /** Origin header value as a URL, or undefined when it is missing, `null` or malformed. */
 function parseOrigin(origin: string | undefined): URL | undefined {
   if (origin === undefined || origin.length === 0 || origin === 'null') return undefined;
@@ -153,7 +169,10 @@ function parseOrigin(origin: string | undefined): URL | undefined {
 /**
  * Host header policy. Loopback is always accepted. When remote access is on, the
  * configured bind host and the allowed origins are accepted, and a wildcard bind also
- * accepts IP literals so DNS rebinding names are still refused.
+ * accepts IP literals so DNS rebinding names are still refused. The one extra host is the
+ * pairing origin the server publishes, derived from the same resolver that builds the
+ * link, so a scanned pairing URL, which names the configured public address, works
+ * without a hand-written allowed origin and with the same authority the link carries.
  */
 export function isAllowedHost(
   host: string | undefined,
@@ -165,20 +184,28 @@ export function isAllowedHost(
   const hostname = hostnameOf(host).toLowerCase();
   if (hostname === remote.bindHost.toLowerCase()) return true;
   if (isWildcardBind(remote.bindHost) && isIpLiteral(hostname)) return true;
+  const pairing = resolvePairingOrigin(remote, networkInterfaces());
+  if (pairing !== undefined && sameAuthority(host, pairing)) return true;
   const origin = `http://${host.toLowerCase()}`;
   return remote.allowedOrigins.some((allowed) => normalizeOrigin(allowed) === origin);
 }
 
 /**
  * WebSocket and state changing HTTP requests carry an Origin header from a browser.
- * Loopback origins are always trusted. Otherwise the request must be same-origin or
- * listed in `remote.allowedOrigins`; a missing Origin (non-browser client) passes,
+ * Loopback origins are always trusted. Otherwise the request must be same-origin, the
+ * published pairing origin (the configured public address, or a concrete bind address),
+ * or listed in `remote.allowedOrigins`; a missing Origin (non-browser client) passes,
  * because the bearer token or session cookie still has to be valid.
+ *
+ * `scheme` is the scheme the browser used, which a TLS terminating proxy reports
+ * through `x-forwarded-proto`. A proxy is also free to rewrite Host to the loopback
+ * listener, so the configured public origin is accepted directly as well.
  */
 export function isAllowedOrigin(
   origin: string | undefined,
   host: string | undefined,
   remote: RemoteSettings,
+  scheme: 'http' | 'https' = 'http',
 ): boolean {
   if (origin === undefined || origin.length === 0) return true;
   if (origin === 'null') return false;
@@ -187,11 +214,13 @@ export function isAllowedOrigin(
   const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   if (hostname === 'localhost' || isLoopbackAddress(hostname)) return true;
   if (!remote.enabled) return false;
-  if (host !== undefined && host.length > 0) {
-    const sameOrigin = `http://${host.toLowerCase()}`;
-    if (normalizeOrigin(origin) === sameOrigin) return true;
-  }
   const requested = normalizeOrigin(origin);
+  if (host !== undefined && host.length > 0) {
+    const sameOrigin = `${scheme}://${host.toLowerCase()}`;
+    if (requested === sameOrigin) return true;
+  }
+  const pairing = resolvePairingOrigin(remote, networkInterfaces());
+  if (pairing !== undefined && parsed.origin === pairing.origin) return true;
   return remote.allowedOrigins.some((allowed) => normalizeOrigin(allowed) === requested);
 }
 
@@ -506,6 +535,21 @@ function isSecureRequest(request: IncomingMessage, remote: RemoteSettings): bool
   );
 }
 
+/**
+ * Scheme the browser used for this request. The listener itself is plain HTTP, so TLS
+ * always comes from a proxy. `x-forwarded-proto` is client-controlled on a LAN, so it is
+ * believed only under the same rule as the session cookie: a loopback peer and a
+ * configured public address. Otherwise the socket decides.
+ */
+export function requestScheme(
+  request: IncomingMessage,
+  remote: RemoteSettings,
+): 'http' | 'https' {
+  if (isSecureRequest(request, remote)) return 'https';
+  // A TLS listener reports itself on the socket; the plain listener has no such field.
+  return 'encrypted' in request.socket && request.socket.encrypted === true ? 'https' : 'http';
+}
+
 function sessionCookie(token: string, secure: boolean): string {
   const maxAge = Math.floor(REMOTE_SESSION_TTL_MS / 1000);
   const flags = secure ? '; Secure' : '';
@@ -525,7 +569,10 @@ export function createHttpServer(options: HttpServerOptions): Server {
 
   function handleBootstrap(request: IncomingMessage, response: ServerResponse): void {
     if (!options.allowSessionAuth) {
-      writeError(request, response, 401, 'unauthorized');
+      // This listener serves the desktop app and never accepts a session cookie. A
+      // distinct answer keeps a browser here from looking like an unpaired remote peer,
+      // which would otherwise offer a pairing form and consume a one-time code.
+      writeError(request, response, 403, 'session-auth-unsupported');
       return;
     }
     const session = options.verifySession(
@@ -537,7 +584,9 @@ export function createHttpServer(options: HttpServerOptions): Server {
     }
     // The OS home path is not part of what a paired device needs, and it is the first
     // fact a shell would use to find the token and the provider keys. It stays out.
+    const identity: DeviceIdentity = { deviceId: options.sessions.ensureDeviceId() };
     writeJson(request, response, 200, {
+      ...identity,
       port: request.socket.localPort ?? 0,
       version: options.version,
       platform: process.platform,
@@ -574,7 +623,7 @@ export function createHttpServer(options: HttpServerOptions): Server {
       writeError(request, response, 429, 'rate-limited');
       return;
     }
-    const base = resolvePairingBase(remote, originOf(request));
+    const base = resolvePairingBase(remote, originOf(request), networkInterfaces());
     if (base.url === undefined) {
       writeErrorDetail(
         request,
@@ -599,19 +648,20 @@ export function createHttpServer(options: HttpServerOptions): Server {
     response: ServerResponse,
   ): Promise<void> {
     const remote = getRemote();
-    if (!isAllowedOrigin(request.headers.origin, request.headers.host, remote)) {
+    const scheme = requestScheme(request, remote);
+    if (!isAllowedOrigin(request.headers.origin, request.headers.host, remote, scheme)) {
       writeError(request, response, 403, 'forbidden');
       return;
     }
     const loopbackPeer = isLoopbackAddress(request.socket.remoteAddress);
-    const secure = isSecureRequest(request, remote);
+    const secure = scheme === 'https';
     if (!remoteTransportAllowsCookie(loopbackPeer, secure, remote)) {
       writeErrorDetail(
         request,
         response,
         400,
         'insecure-transport',
-        'Pairing over plain HTTP on a network address would send the session cookie in the clear. Use an HTTPS address, or turn on the plain HTTP option in Settings > Remote access.',
+        'Pairing over plain HTTP on a network address would send the session cookie in the clear. Turn on "Allow plain HTTP on a network address" in Settings > Remote access, or use an HTTPS address.',
       );
       return;
     }
@@ -642,7 +692,10 @@ export function createHttpServer(options: HttpServerOptions): Server {
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + REMOTE_SESSION_TTL_MS).toISOString(),
     });
-    const result: PairClaimResult = { session: toView(session, options.sockets.connectedSessionIds()) };
+    const result: PairClaimResult = {
+      session: toView(session, options.sockets.connectedSessionIds()),
+      deviceId: options.sessions.ensureDeviceId(),
+    };
     writeJson(request, response, 201, result, {
       'set-cookie': sessionCookie(token, secure),
     });

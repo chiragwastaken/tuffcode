@@ -85,6 +85,27 @@ function seed(ctx: TestContext): Thread {
   });
 }
 
+/** A second thread whose worktree path differs from the parent only in case. */
+function seedUpperThread(ctx: TestContext): void {
+  const now = new Date().toISOString();
+  ctx.repos.threads.create({
+    id: 'thr_upper',
+    projectId: 'prj_1',
+    parentThreadId: null,
+    title: 'Upper thread',
+    providerId: 'prv_main',
+    modelId: 'main-model',
+    executionMode: 'work',
+    permissionMode: 'ask',
+    status: 'idle',
+    worktreePath: 'C:/worktrees/Parent',
+    branch: 'tuffcode/thr_upper',
+    baseBranch: 'main',
+    createdAt: now,
+    updatedAt: now,
+  });
+}
+
 class FakePorts implements SubagentPorts {
   readonly created: SubagentChildRequest[] = [];
   readonly turns: SubagentTurnInput[] = [];
@@ -194,6 +215,11 @@ function fakeRunner(): FakeRunner {
     },
     disposeAll: () => Promise.resolve(),
     recoverOrphanedRuns: () => undefined,
+    serverToolsFor: () => undefined,
+    steer: () => ({ turnId: 'turn_unused', steerId: 'str_unused' }),
+    steerCancel: () => undefined,
+    sendNow: async () => ({ turnId: 'turn_send_now' }),
+    activeTurn: () => null,
   };
 }
 
@@ -1016,6 +1042,62 @@ describe('subagent service', () => {
       await expect(
         harness.subagents.spawnFromTool({ cwd: PARENT_WORKTREE, type: 'explorer', task: 'x' }),
       ).rejects.toThrow(/read-only/);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')('matches worktree cwd exactly on posix', async () => {
+    const harness = createHarness();
+    try {
+      seedUpperThread(harness.ctx);
+
+      // Both threads match when case is folded, and thr_upper is newer, so only an
+      // exact comparison can pick the parent here.
+      const spawned = await harness.subagents.spawnFromTool({
+        cwd: 'C:/worktrees/parent',
+        type: 'explorer',
+        task: 'Exact case wins',
+      });
+      expect(harness.ctx.repos.subagents.get(spawned.childId)?.threadId).toBe(PARENT_ID);
+      await harness.subagents.awaitChild(spawned.childId);
+
+      await expect(
+        harness.subagents.control({ action: 'status', cwd: 'C:/WORKTREES/PARENT' }),
+      ).rejects.toThrow(/no thread owns this worktree/);
+
+      // Same case folding as a win32 host, proved on the Linux runner.
+      const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        await expect(
+          harness.subagents.control({ action: 'status', cwd: 'C:/WORKTREES/PARENT' }),
+        ).resolves.toBe('No subagents under this thread.');
+      } finally {
+        if (descriptor !== undefined) Object.defineProperty(process, 'platform', descriptor);
+      }
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it.runIf(process.platform === 'win32')('folds worktree cwd case on win32', async () => {
+    const harness = createHarness();
+    try {
+      seedUpperThread(harness.ctx);
+
+      // Case folding makes both threads match; thr_upper is newer, so it wins.
+      await expect(
+        harness.subagents.control({ action: 'status', cwd: 'C:/WORKTREES/PARENT' }),
+      ).resolves.toBe('No subagents under this thread.');
+
+      const spawned = await harness.subagents.spawnFromTool({
+        cwd: 'C:/worktrees/parent',
+        type: 'explorer',
+        task: 'Folded case wins',
+      });
+      expect(harness.ctx.repos.subagents.get(spawned.childId)?.threadId).toBe('thr_upper');
+      await harness.subagents.awaitChild(spawned.childId);
     } finally {
       await harness.dispose();
     }

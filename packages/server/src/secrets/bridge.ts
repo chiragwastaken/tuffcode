@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { SECRETS_BACKEND_ENV_VAR, envSecretName, envSecretsSelected } from '@tuffcode/contracts';
 import { newId } from '@tuffcode/shared';
 import { unwrapPortMessage } from '../ipc.js';
 
@@ -14,9 +15,14 @@ export interface SecretPort {
 }
 
 export interface SecretBridgeOptions {
-  /** Per-request timeout. Tests lower it; production uses five seconds. */
+  /** Per-request timeout. Tests lower it; production waits longer than main's 15 s. */
   timeoutMs?: number;
+  /** Environment that selects and feeds the env backend; tests pass a stub. */
+  env?: NodeJS.ProcessEnv;
 }
+
+/** Where the server reads API keys from. */
+export type SecretsBackend = 'safeStorage' | 'env' | 'none';
 
 /**
  * What the rest of the server sees. `available` is false when no parent port
@@ -24,13 +30,13 @@ export interface SecretBridgeOptions {
  */
 export interface Secrets {
   readonly available: boolean;
+  readonly backend: SecretsBackend;
   get(key: string): Promise<string | null>;
   set(key: string, value: string): Promise<void>;
   dispose(): void;
 }
 
-const DEFAULT_TIMEOUT_MS = 5_000;
-const UNAVAILABLE = 'secret storage unavailable';
+const DEFAULT_TIMEOUT_MS = 20_000;
 
 /**
  * The reply main sends back. Electron main (#57) correlates by id and omits `type`;
@@ -52,6 +58,68 @@ interface PendingRequest {
 }
 
 /**
+ * Every message that refuses to store a key carries this phrase, so the tool layer
+ * can recognise it without matching on a backend-specific sentence.
+ */
+export const SECRETS_UNAVAILABLE_MARKER = 'cannot store keys';
+
+/** The plain-Node case: the server runs without the desktop secret bridge. */
+export function secretsBridgeUnavailableMessage(): string {
+  return `Tuffcode cannot store keys because it is running without the desktop secret bridge. Start the desktop app to store keys in the OS keyring, or set ${SECRETS_BACKEND_ENV_VAR}=env and put each key in the environment.`;
+}
+
+/** The env backend has no key for this ref: the variable is named so it can be set. */
+export class EnvSecretMissingError extends Error {
+  readonly variable: string;
+
+  constructor(variable: string) {
+    super(
+      `The environment variable ${variable} is not set. Tuffcode is running with ${SECRETS_BACKEND_ENV_VAR}=env, so it reads keys from the environment and never stores them. Set ${variable} in the environment of the Tuffcode process and restart.`,
+    );
+    this.name = 'EnvSecretMissingError';
+    this.variable = variable;
+  }
+}
+
+/** The env backend refuses writes: the value is not stored anywhere, by design. */
+export class EnvSecretReadOnlyError extends Error {
+  readonly variable: string;
+
+  constructor(variable: string) {
+    super(
+      `Tuffcode cannot store keys because it is running with ${SECRETS_BACKEND_ENV_VAR}=env. Set ${variable} in the environment of the Tuffcode process instead; nothing was written to disk.`,
+    );
+    this.name = 'EnvSecretReadOnlyError';
+    this.variable = variable;
+  }
+}
+
+/**
+ * Reads keys from the process environment and refuses every write. Opt-in only, so
+ * there is no path where a key silently lands in plaintext.
+ */
+export function createEnvSecrets(env: NodeJS.ProcessEnv = process.env): Secrets {
+  return {
+    available: true,
+    backend: 'env',
+    get: async (key) => {
+      const variable = envSecretName(key);
+      const value = env[variable];
+      if (typeof value !== 'string' || value.trim().length === 0) {
+        throw new EnvSecretMissingError(variable);
+      }
+      return value;
+    },
+    set: async (key, value) => {
+      // Clearing a key is a no-op: the env backend never had one to clear.
+      if (value.length === 0) return;
+      throw new EnvSecretReadOnlyError(envSecretName(key));
+    },
+    dispose: () => undefined,
+  };
+}
+
+/**
  * Request/response client for the Electron safeStorage bridge. Requests are exactly
  * `{id, type: 'secret.get' | 'secret.set', key, value?}`; main answers with
  * `{id, type: 'secret.result', ok, value?, error?}`. Values never reach a log, an
@@ -61,6 +129,10 @@ export function createSecretBridge(
   port: SecretPort | undefined,
   options: SecretBridgeOptions = {},
 ): Secrets {
+  const env = options.env ?? process.env;
+  if (envSecretsSelected(env)) return createEnvSecrets(env);
+  const backend: SecretsBackend = port === undefined ? 'none' : 'safeStorage';
+
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const pending = new Map<string, PendingRequest>();
   let disposed = false;
@@ -104,7 +176,9 @@ export function createSecretBridge(
 
   function request(kind: 'get' | 'set', key: string, value?: string): Promise<string | null> {
     if (port === undefined) {
-      return kind === 'get' ? Promise.resolve(null) : Promise.reject(new Error(UNAVAILABLE));
+      return kind === 'get'
+        ? Promise.resolve(null)
+        : Promise.reject(new Error(secretsBridgeUnavailableMessage()));
     }
     if (disposed) return Promise.reject(new Error('secret bridge disposed'));
     const id = newId('sec');
@@ -131,6 +205,7 @@ export function createSecretBridge(
 
   return {
     available: port !== undefined,
+    backend,
     get: (key) => request('get', key),
     set: async (key, value) => {
       await request('set', key, value);

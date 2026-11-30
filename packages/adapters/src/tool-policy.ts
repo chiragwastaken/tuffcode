@@ -20,6 +20,7 @@ import {
   classifyTool,
   isDestructiveCommand,
   readOnlyCommandRefusal,
+  type PermissionDecision,
 } from './openai/tools.js';
 
 /** A file tool, the delegation tool, or a server-owned extra tool. */
@@ -36,8 +37,34 @@ const NO_SERVER_TOOLS: TurnToolOptions = {
   todo: false,
   skill: false,
   webFetch: false,
+  webSearch: false,
+  browser: false,
   mcp: false,
+  diagnostics: false,
 };
+
+/**
+ * The server tools an adapter with these dependencies can run at all, before the
+ * per-turn policy narrows them. A session reports this as `serverTools` so the runner
+ * can plan a prompt that never names a tool the adapter cannot execute.
+ */
+export function availableToolOptions(deps: AdapterDeps): TurnToolOptions {
+  const extra = deps.extraTool !== undefined;
+  // Read-only turns still see the tool: status, wait, inbox and report are safe there,
+  // and classifySubagentTool denies spawn, message and stop.
+  const subagent = deps.spawnSubagent !== undefined;
+  return {
+    subagent,
+    extra,
+    todo: extra,
+    skill: extra,
+    webFetch: extra,
+    webSearch: extra,
+    browser: extra,
+    mcp: extra,
+    diagnostics: extra,
+  };
+}
 
 /**
  * The server tools this turn offers: what the harness can run (deps) narrowed by what
@@ -45,18 +72,7 @@ const NO_SERVER_TOOLS: TurnToolOptions = {
  * `toolOptions` keeps the construction-time behaviour: every injected tool is offered.
  */
 export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToolOptions {
-  const extra = deps.extraTool !== undefined;
-  // Read-only turns still see the tool: status, wait, inbox and report are safe there,
-  // and classifySubagentTool denies spawn, message and stop.
-  const subagent = deps.spawnSubagent !== undefined;
-  const available: TurnToolOptions = {
-    subagent,
-    extra,
-    todo: extra,
-    skill: extra,
-    webFetch: extra,
-    mcp: extra,
-  };
+  const available = availableToolOptions(deps);
   const wanted = ctx.toolOptions;
   if (wanted === undefined) return available;
   return {
@@ -65,7 +81,13 @@ export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToo
     todo: available.todo && wanted.todo,
     skill: available.skill && wanted.skill,
     webFetch: available.webFetch && wanted.webFetch,
+    webSearch: available.webSearch && wanted.webSearch,
+    ...(wanted.webSearchProvider === undefined
+      ? {}
+      : { webSearchProvider: wanted.webSearchProvider }),
+    browser: available.browser && wanted.browser,
     mcp: available.mcp && wanted.mcp,
+    diagnostics: available.diagnostics === true && wanted.diagnostics === true,
   };
 }
 
@@ -85,6 +107,12 @@ export function isServerToolOffered(name: string, options: TurnToolOptions): boo
       return options.skill;
     case 'web_fetch':
       return options.webFetch;
+    case 'diagnostics':
+      return options.diagnostics === true;
+    case 'web_search':
+      return options.webSearch;
+    case 'browser':
+      return options.browser;
     default:
       return true;
   }
@@ -158,9 +186,7 @@ export function allowedToolSchemas(
       ? [...TOOL_SCHEMAS]
       : TOOL_SCHEMAS.filter((schema) => allowlist.includes(schema.name));
   const tools =
-    profile === undefined
-      ? listed
-      : listed.filter((schema) => profileOffers(profile, schema.name));
+    profile === undefined ? listed : listed.filter((schema) => profileOffers(profile, schema.name));
   // Callers that only say `extra` mean the original three tools, mcp included.
   const offered = { ...NO_SERVER_TOOLS, ...options, mcp: options.mcp ?? options.extra === true };
   const shaped = tools.map((schema) => shapeForProfile(schema, profile));
@@ -196,8 +222,7 @@ export function profileAllows(
     const allowed = [...new Set(profile.offer.map((entry) => entry.split(':')[0] ?? entry))];
     return {
       allowed: false,
-      reason:
-        'tool "' + name + '" is not offered to this agent; it may use: ' + allowed.join(', '),
+      reason: 'tool "' + name + '" is not offered to this agent; it may use: ' + allowed.join(', '),
     };
   }
   if (name === 'bash') {
@@ -225,20 +250,35 @@ export function profileAllows(
     return { allowed: true };
   }
   if (name === 'write' || name === 'edit') {
-    const target = typeof args.path === 'string' ? args.path : '';
+    // Every path-like spelling the model may send is checked. A single preferred key
+    // would validate one value while the runtime writes another.
+    const targets: string[] = [];
+    for (const key of ['path', 'file_path', 'filePaths', 'file_paths', 'notebook_path']) {
+      const value = args[key];
+      if (typeof value === 'string' && value.length > 0) {
+        targets.push(value);
+      } else if (Array.isArray(value)) {
+        for (const entry of value) {
+          if (typeof entry === 'string' && entry.length > 0) targets.push(entry);
+        }
+      }
+    }
+    if (targets.length === 0) targets.push('');
     const globs = profile.writeGlobs ?? [];
-    const label = target.length === 0 ? null : relativeLabel(cwd, target);
-    // Glob matching is case-insensitive on every platform, so README.MD matches **/*.md.
-    const candidate = label?.toLowerCase() ?? null;
-    const matched =
-      candidate !== null &&
-      globs.some((glob) => matchesGlob(candidate, glob.replace(/\\/g, '/').toLowerCase()));
-    if (!matched) {
-      const limit = globs.length === 0 ? 'no paths' : 'only these paths: ' + globs.join(', ');
-      return {
-        allowed: false,
-        reason: name + ' may touch ' + limit + '; ' + quoted(target) + ' is refused',
-      };
+    const limit = globs.length === 0 ? 'no paths' : 'only these paths: ' + globs.join(', ');
+    for (const target of targets) {
+      const label = target.length === 0 ? null : relativeLabel(cwd, target);
+      // Glob matching is case-insensitive on every platform, so README.MD matches **/*.md.
+      const candidate = label?.toLowerCase() ?? null;
+      const matched =
+        candidate !== null &&
+        globs.some((glob) => matchesGlob(candidate, glob.replace(/\\/g, '/').toLowerCase()));
+      if (!matched) {
+        return {
+          allowed: false,
+          reason: name + ' may touch ' + limit + '; ' + quoted(target) + ' is refused',
+        };
+      }
     }
     return { allowed: true };
   }
@@ -265,6 +305,55 @@ export function profileAllows(
     }
   }
   return { allowed: true };
+}
+
+/** Tool names that change files, which is what accept-edits grants. */
+const EDIT_TOOL_NAMES = new Set(['write', 'edit', 'apply_patch', 'multiedit']);
+
+/** The child approval surface issue; the denial points at it so it does not read as policy. */
+const CHILD_APPROVAL_ISSUE = '#535';
+
+/**
+ * Resolve an approval for a child turn, which has no surface to ask a human. The
+ * parent's mode is the policy, applied by what the tool does: accept-edits grants file
+ * edits but not execute, ask cannot be satisfied from a child, read-only never reaches
+ * here because the classifier denies first, and full-auto grants everything. Never
+ * returns approve, so a child can never block.
+ */
+export function resolveChildApproval(
+  decision: PermissionDecision | 'ask',
+  mode: PermissionMode,
+  name: string,
+): { decision: PermissionDecision; reason: string | null } {
+  if (decision === 'deny') return { decision, reason: null };
+  if (decision === 'ask' || (decision === 'approve' && mode === 'ask')) {
+    return {
+      decision: 'deny',
+      reason:
+        'A subagent cannot request approval for "' +
+        name +
+        '" in ' +
+        mode +
+        ' mode yet (see ' +
+        CHILD_APPROVAL_ISSUE +
+        '). Run it in the parent turn.',
+    };
+  }
+  if (decision === 'allow') return { decision, reason: null };
+  if (mode === 'accept-edits' && !EDIT_TOOL_NAMES.has(name.toLowerCase())) {
+    return {
+      decision: 'deny',
+      reason:
+        'A subagent cannot request approval for "' +
+        name +
+        '" in accept-edits yet (see ' +
+        CHILD_APPROVAL_ISSUE +
+        '), because ' +
+        name +
+        ' is an execute tool. Run it in the parent turn, or use full-auto.',
+    };
+  }
+  return { decision: 'allow', reason: null };
 }
 
 /** True when settings disabled this tool, so a call must be answered with an error. */

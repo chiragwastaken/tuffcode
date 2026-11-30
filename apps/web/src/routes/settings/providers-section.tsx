@@ -1,4 +1,5 @@
 import type { ProviderView } from '@tuffcode/contracts';
+import { SECRETS_BACKEND_ENV_VAR, envSecretName } from '@tuffcode/contracts';
 import {
   Badge,
   Button,
@@ -10,9 +11,11 @@ import {
   Spinner,
 } from '@tuffcode/ui';
 import { Pencil, Plus, RefreshCw, Star, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
+import { readBridge } from '../../bootstrap';
 import { ConfirmDialog } from '../../components/settings/confirm-dialog';
+import { InlineAlert } from '../../components/settings/inline-alert';
 import { ProviderDialog } from '../../components/settings/provider-dialog';
 import {
   authModeLabel,
@@ -50,6 +53,7 @@ export function ProvidersSection() {
   const providers = useAppStore((state) => state.providers);
   const settings = useAppStore((state) => state.settings);
   const setSettings = useAppStore((state) => state.setSettings);
+  const secrets = useAppStore((state) => state.bootstrap?.secrets);
   const rpc = useRpc();
 
   const [dialogOpen, setDialogOpen] = useState(false);
@@ -59,6 +63,23 @@ export function ProvidersSection() {
   const [deleteTarget, setDeleteTarget] = useState<ProviderView | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  // The keyring can be unlocked while the app runs. Re-read the live status when this
+  // section mounts so the banner matches what the write path will do.
+  useEffect(() => {
+    const bridge = readBridge();
+    if (bridge?.browser === true || typeof bridge?.getBootstrap !== 'function') return;
+    let cancelled = false;
+    void bridge
+      .getBootstrap()
+      .then((info) => {
+        if (!cancelled) useAppStore.getState().setBootstrap(info);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   function openAdd(): void {
     setEditing(null);
@@ -164,9 +185,24 @@ export function ProvidersSection() {
     <div className="flex flex-col gap-5">
       <SettingsSectionHeader
         title="Providers"
-        description="Subscriptions reuse the vendor CLI and your plan. API providers use a key stored by the server. Multiple providers of any kind can coexist."
+        description={
+          secrets?.mode === 'env'
+            ? 'Subscriptions reuse the vendor CLI and your plan. API providers read their key from the environment. Multiple providers of any kind can coexist.'
+            : 'Subscriptions reuse the vendor CLI and your plan. API providers use a key stored by the server. Multiple providers of any kind can coexist.'
+        }
         actions={addButton}
       />
+
+      {secrets?.mode === 'unavailable' && secrets.detail !== null ? (
+        <InlineAlert>{secrets.detail}</InlineAlert>
+      ) : null}
+      {secrets?.mode === 'env' ? (
+        <InlineAlert tone="info">
+          Keys come from the environment ({SECRETS_BACKEND_ENV_VAR}=env) and are not stored by
+          Tuffcode. Each API provider reads the variable named on its card, for example{' '}
+          <span className="font-mono">{envSecretName('provider:prv_example')}</span>.
+        </InlineAlert>
+      ) : null}
 
       {providers.length === 0 ? (
         <EmptyState
@@ -213,13 +249,20 @@ export function ProvidersSection() {
                               </Badge>
                               {isDefault ? <Badge variant="success">Default</Badge> : null}
                               {provider.hasSecret ? (
-                                <Badge variant="success">Key saved</Badge>
+                                <Badge variant="success">
+                                  {secrets?.mode === 'env' ? 'Key from env' : 'Key saved'}
+                                </Badge>
                               ) : null}
                               {provider.enabled ? null : <Badge variant="warning">Disabled</Badge>}
                             </div>
                             <CardDescription className="break-all">
                               {defaultModel ? `Default model: ${defaultModel}` : 'No default model'}
                             </CardDescription>
+                            {secrets?.mode === 'env' && provider.hasSecret ? (
+                              <p className="font-mono text-xs text-muted-foreground">
+                                {envSecretName(`provider:${provider.id}`)}
+                              </p>
+                            ) : null}
                             <div className="flex flex-wrap items-center gap-2 text-xs">
                               <span className="text-muted-foreground">Last test:</span>
                               {connection === undefined ? (

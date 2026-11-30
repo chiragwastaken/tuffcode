@@ -11,10 +11,13 @@
 export const CODEX_METHODS = {
   initialize: 'initialize',
   initialized: 'initialized',
+  accountRead: 'account/read',
+  modelProviderList: 'modelProvider/list',
   threadStart: 'thread/start',
   threadResume: 'thread/resume',
   turnStart: 'turn/start',
   turnInterrupt: 'turn/interrupt',
+  toolCall: 'item/tool/call',
   commandApproval: 'item/commandExecution/requestApproval',
   fileChangeApproval: 'item/fileChange/requestApproval',
   legacyExecApproval: 'execCommandApproval',

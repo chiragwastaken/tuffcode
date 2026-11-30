@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { applyTheme, DENSITY_TOKENS, resolveTheme, rootFontSize } from './appearance';
+import { applyTheme, DENSITY_TOKENS, resolveTheme, rootFontSize, subscribeSystemTheme } from './appearance';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -75,5 +75,51 @@ describe('applyTheme', () => {
 
     expect(calls).toEqual(['light']);
     expect(target.dataset.theme).toBe('light');
+  });
+});
+
+describe('subscribeSystemTheme', () => {
+  it('applies the theme the OS event names and detaches on unsubscribe', () => {
+    const calls: string[] = [];
+    const listeners: ((theme: 'dark' | 'light') => void)[] = [];
+    vi.stubGlobal('window', {
+      matchMedia: () => ({ matches: false }),
+      tuffcode: {
+        setTheme: (theme: string) => calls.push(theme),
+        onSystemThemeChange: (callback: (theme: 'dark' | 'light') => void) => {
+          listeners.push(callback);
+          return () => {
+            const at = listeners.indexOf(callback);
+            if (at >= 0) listeners.splice(at, 1);
+          };
+        },
+      },
+    });
+    vi.stubGlobal('requestAnimationFrame', (callback: () => void) => callback());
+    const target = createTarget();
+
+    const unsubscribe = subscribeSystemTheme(target as unknown as HTMLElement);
+    const callback = listeners[0];
+    callback?.('light');
+
+    expect(target.dataset.theme).toBe('light');
+    expect(calls).toEqual(['light']);
+
+    unsubscribe();
+    expect(listeners).not.toContain(callback);
+  });
+
+  it('does nothing when the preload has no subscription', () => {
+    vi.stubGlobal('window', {
+      matchMedia: () => ({ matches: false }),
+      tuffcode: { setTheme: () => undefined },
+    });
+    const target = createTarget();
+
+    const unsubscribe = subscribeSystemTheme(target as unknown as HTMLElement);
+
+    expect(unsubscribe).toBeTypeOf('function');
+    expect(() => unsubscribe()).not.toThrow();
+    expect(target.dataset.theme).toBeUndefined();
   });
 });

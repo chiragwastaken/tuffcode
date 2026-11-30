@@ -1,3 +1,15 @@
+/** How this app can obtain API keys; the desktop reports it after `safeStorage` is ready. */
+export type SecretsMode = 'safeStorage' | 'env' | 'unavailable';
+
+export interface SecretsStatus {
+  mode: SecretsMode;
+  /** Electron's selected OS backend, for example `gnome_libsecret` or `basic_text`. */
+  backend: string;
+  encryptionAvailable: boolean;
+  /** Why keys cannot be stored, with the platform fix; null when they can. */
+  detail: string | null;
+}
+
 export interface BootstrapInfo {
   port: number;
   /** Bearer token from the desktop preload. Absent in a browser, where the socket
@@ -11,6 +23,10 @@ export interface BootstrapInfo {
   remote?: boolean;
   /** The name the paired device chose, shown in the desktop device list. */
   deviceName?: string;
+  /** Stable id of the server that served the page, not of this session. */
+  deviceId?: string;
+  /** Absent in a served page, where the server owns key storage. */
+  secrets?: SecretsStatus;
 }
 
 /** The `GET /bootstrap` payload a served origin returns to a browser. */
@@ -24,6 +40,8 @@ export interface BootstrapResponse {
   token?: string;
   remote?: boolean;
   deviceName?: string;
+  /** Stable id of the server that served the page, so a client can key on the machine. */
+  deviceId?: string;
 }
 
 export type ConnectionStatus = 'connecting' | 'open' | 'closed' | 'protocol-error';
@@ -51,6 +69,14 @@ export interface NotifyTestResult {
   error?: string;
 }
 
+/** Tray state the renderer reports: ids and booleans only, never paths or secrets. */
+export interface TrayReport {
+  runningThreadIds: string[];
+  keepInTray: boolean;
+  remoteEnabled: boolean;
+  awaitingApproval: boolean;
+}
+
 export interface TuffcodeBridge {
   /** Present only on the shim main.tsx installs in a served page, so bootstrap
    * resolution can tell a browser from the Electron preload. */
@@ -59,6 +85,8 @@ export interface TuffcodeBridge {
   pickFolder(): Promise<string | null>;
   onMenuAction(callback: (action: string) => void): () => void;
   setTheme(kind: 'dark' | 'light'): void;
+  /** Fires when the OS theme flips while the preference is `system`. */
+  onSystemThemeChange?(callback: (theme: 'dark' | 'light') => void): () => void;
   /** Absent when the preload predates the updater, so callers must guard. */
   checkForUpdates?(): Promise<UpdateCheckOutcome>;
   /** Round 4 additions; absent in a browser test harness, so callers must guard. */
@@ -67,6 +95,14 @@ export interface TuffcodeBridge {
   notifyTest?(request: NotifyRequest): Promise<NotifyTestResult>;
   setKeepAwake?(on: boolean): void;
   openExternal?(url: string): void;
+  /** Window caption controls; absent in a browser and in a preload older than this build. */
+  minimizeWindow?(): Promise<void>;
+  toggleMaximizeWindow?(): Promise<void>;
+  closeWindow?(): Promise<void>;
+  /** Tray state; absent in a browser and in a preload older than this build. */
+  reportTrayState?(report: TrayReport): void;
+  /** Main asks for every running turn to be interrupted from the tray. */
+  onTrayStopAll?(callback: (threadIds: string[]) => void): () => void;
   /** Absent in a browser test harness and in a preload older than this build. */
   getPathForFile?(file: File): string;
 }

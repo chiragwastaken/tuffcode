@@ -82,6 +82,7 @@ describe('diagnostics export', () => {
       runner,
       warnings: () => warnings.list(),
       secretBridgeAvailable: false,
+        secretBackend: 'none',
     });
 
     expect(isAbsolute(result.path)).toBe(true);
@@ -122,6 +123,7 @@ describe('diagnostics export', () => {
         listActive: () => [{ threadId: 'thr_a', turnId: 'turn_a', adapterKey: 'prv_a:model-x' }],
       },
       secretBridgeAvailable: true,
+        secretBackend: 'safeStorage',
     });
     const payload = JSON.parse(readFileSync(result.path, 'utf8')) as Record<string, unknown>;
     expect(payload['activeRuns']).toEqual([

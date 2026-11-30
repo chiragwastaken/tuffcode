@@ -1,17 +1,29 @@
-import type { Model, ProviderKind, ProviderView } from '@tuffcode/contracts';
+import {
+  ModelIdSchema,
+  type Model,
+  type ProviderKind,
+  type ProviderView,
+} from '@tuffcode/contracts';
 import type { ClaudeModelQueryFn } from '@tuffcode/adapters';
+import { SECRETS_BACKEND_ENV_VAR } from '@tuffcode/contracts';
 import { newId } from '@tuffcode/shared';
 import type { Repos } from '../db/repos/index.js';
 import { badRequest, notFound, RpcError } from '../errors.js';
 import type { EventBus } from '../events.js';
-import type { Secrets } from '../secrets/bridge.js';
+import {
+  EnvSecretMissingError,
+  secretsBridgeUnavailableMessage,
+  type Secrets,
+} from '../secrets/bridge.js';
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { configuredCommand, resolveCliPath, runCommand, type RunCommand } from './command.js';
 import { DEFAULT_ANTHROPIC_BASE_URL, validateProviderConfig } from './config.js';
+import { fetchWithRetry, type RetrySeams } from './fetch-retry.js';
 import { HINTS } from './hints.js';
 import { createProviderLogins, type KillLoginTree, type SpawnLoginPty } from './login.js';
 import {
   configuredModelInputs,
+  openAiModelsUrls,
   providerModels,
   type CodexModelListFn,
   type ModelDiscoveryDeps,
@@ -25,6 +37,12 @@ export interface ProvidersUpsertInput {
   label: string;
   config: Record<string, unknown>;
   secret?: string;
+  /**
+   * The provider authenticates with a key that already lives in the environment
+   * (`TUFFCODE_SECRETS_BACKEND=env`). Only the reference is recorded; no value is
+   * written anywhere.
+   */
+  secretFromEnv?: boolean;
 }
 
 export interface ProviderTestResult {
@@ -46,6 +64,8 @@ export interface ProvidersService {
   listModels(providerId: string): Model[];
   /** Discovers the provider's models, using the 24h cache unless `refresh` is set. */
   models(providerId: string, refresh?: boolean): Promise<ProviderModelsResult>;
+  /** Persists one hand-typed model so discovery never drops it. Returns the full list. */
+  addModel(providerId: string, modelId: string, label?: string): Model[];
   login(providerId: string): Promise<{ loginId: string }>;
   cancelLogin(loginId: string): Promise<void>;
 }
@@ -68,12 +88,15 @@ export interface ProvidersServiceDeps {
   spawnPty?: SpawnLoginPty;
   killTree?: KillLoginTree;
   discovery?: ProviderDiscoveryOverrides;
+  /** Timing seams for the provider probes; production uses real waits. */
+  retry?: RetrySeams;
   /** Where the model metadata index is cached; unset skips models.dev enrichment. */
   cacheDir?: string;
 }
 
-const TEST_TIMEOUT_MS = 5_000;
 const ANTHROPIC_VERSION = '2023-06-01';
+/** A vendor CLI status command may not block the test button longer than this. */
+const TEST_TIMEOUT_MS = 5_000;
 
 /** The bridge key for one provider. The database only ever stores this string. */
 export function providerSecretKey(providerId: string): string {
@@ -108,11 +131,6 @@ function configString(config: Record<string, unknown>, key: string): string | nu
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
 
-function failure(error: unknown): string {
-  const message = error instanceof Error ? error.message : 'request failed';
-  return `request failed: ${message}`;
-}
-
 export function createProvidersService(deps: ProvidersServiceDeps): ProvidersService {
   const fetchFn = deps.fetchFn ?? fetch;
   const runCommandFn = deps.runCommand ?? runCommand;
@@ -143,6 +161,7 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       secret,
       fetchFn,
       resolveCommand: deps.resolveCommand,
+      ...(deps.retry === undefined ? {} : { retry: deps.retry }),
       ...(deps.cacheDir === undefined ? {} : { cacheDir: deps.cacheDir }),
       ...deps.discovery,
     };
@@ -159,13 +178,22 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
   ): Promise<ProviderModelsResult> {
     const provider = deps.repos.providers.get(providerId);
     if (provider === undefined) throw notFound('provider not found');
-    const secret = await secretFor(provider.secretRef);
-    return providerModels(
-      deps.repos,
-      provider,
-      { ...discoveryFor(secret), allowRegistryFetch: registry },
-      refresh,
-    );
+    try {
+      const secret = await secretFor(provider.secretRef);
+      return await providerModels(
+        deps.repos,
+        provider,
+        { ...discoveryFor(secret), allowRegistryFetch: registry },
+        refresh,
+      );
+    } catch (error) {
+      // A missing environment key is reported by name in the provider's card, not as a
+      // masked internal error.
+      if (error instanceof EnvSecretMissingError) {
+        return { models: [], source: 'manual', error: error.message };
+      }
+      throw error;
+    }
   }
 
   /**
@@ -191,28 +219,51 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
     })().catch(() => undefined);
   }
 
+  /**
+   * One probe path for both API kinds. A transient 5xx or transport failure is retried
+   * inside a fixed wall clock; a bad key or a missing route fails on the first answer.
+   */
+  async function probeModels(
+    url: string,
+    headers: Record<string, string>,
+  ): Promise<{ result: ProviderTestResult; status: number | null }> {
+    const outcome = await fetchWithRetry({
+      url,
+      headers,
+      fetchFn,
+      ...(deps.retry === undefined ? {} : { retry: deps.retry }),
+    });
+    if (outcome.response === null) {
+      return {
+        result: { ok: false, detail: outcome.error ?? 'request failed' },
+        status: outcome.status,
+      };
+    }
+    const models = modelIds(await outcome.response.json().catch(() => null));
+    return {
+      result: { ok: true, detail: `${models.length} models available`, models },
+      status: outcome.status,
+    };
+  }
+
   async function testOpenAI(
     config: Record<string, unknown>,
     secretRef: string | null,
   ): Promise<ProviderTestResult> {
-    const baseUrl = String(config['baseUrl']).replace(/\/+$/, '');
+    const baseUrl = String(config['baseUrl']);
     const headers: Record<string, string> = { accept: 'application/json' };
     const secret = await secretFor(secretRef);
     if (secret !== null) headers['authorization'] = `Bearer ${secret}`;
     Object.assign(headers, stringHeaders(config['headers']));
-    try {
-      const response = await fetchFn(`${baseUrl}/models`, {
-        headers,
-        signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
-      });
-      if (!response.ok) {
-        return { ok: false, detail: `endpoint returned HTTP ${response.status}` };
-      }
-      const models = modelIds(await response.json().catch(() => null));
-      return { ok: true, detail: `${models.length} models available`, models };
-    } catch (error) {
-      return { ok: false, detail: failure(error) };
+    let detail = 'no models endpoint to try';
+    for (const url of openAiModelsUrls(baseUrl)) {
+      const attempt = await probeModels(url, headers);
+      if (attempt.result.ok) return attempt.result;
+      detail = attempt.result.detail;
+      if (attempt.status === 404) continue;
+      return attempt.result;
     }
+    return { ok: false, detail };
   }
 
   async function testAnthropic(
@@ -230,19 +281,7 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       'x-api-key': secret,
     };
     Object.assign(headers, stringHeaders(config['headers']));
-    try {
-      const response = await fetchFn(url, {
-        headers,
-        signal: AbortSignal.timeout(TEST_TIMEOUT_MS),
-      });
-      if (!response.ok) {
-        return { ok: false, detail: `endpoint returned HTTP ${response.status}` };
-      }
-      const models = modelIds(await response.json().catch(() => null));
-      return { ok: true, detail: `${models.length} models available`, models };
-    } catch (error) {
-      return { ok: false, detail: failure(error) };
-    }
+    return (await probeModels(url, headers)).result;
   }
 
   async function testCommand(
@@ -298,10 +337,18 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       const config = validateProviderConfig(input.kind, input.config);
       const id = input.id ?? newId('prv');
       const existing = deps.repos.providers.get(id);
+      const fromEnv = input.secretFromEnv === true;
+      if (fromEnv && input.secret !== undefined) {
+        throw badRequest('a provider cannot both store a secret and read one from the environment');
+      }
+      if (fromEnv && deps.secrets.backend !== 'env') {
+        throw badRequest(`secretFromEnv requires ${SECRETS_BACKEND_ENV_VAR}=env`);
+      }
       const willHaveSecret =
-        input.secret === undefined
+        fromEnv ||
+        (input.secret === undefined
           ? existing !== undefined && existing.secretRef !== null
-          : input.secret.length > 0;
+          : input.secret.length > 0);
       if (input.kind === 'anthropic' && !willHaveSecret) {
         throw badRequest('anthropic providers require an API key');
       }
@@ -311,10 +358,20 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       if (input.secret !== undefined) {
         try {
           await deps.secrets.set(key, input.secret);
-        } catch {
-          throw new RpcError('internal', 'secret storage unavailable');
+        } catch (error) {
+          // The secret layer names the backend, the platform fix, or the variable to
+          // set. Never replace that with a bare failure, and never include the value.
+          const message = error instanceof Error ? error.message.trim() : '';
+          throw new RpcError(
+            'internal',
+            message.length > 0 ? message : secretsBridgeUnavailableMessage(),
+          );
         }
         secretRef = input.secret.length > 0 ? key : null;
+      } else if (fromEnv) {
+        // Only the reference is recorded. The key is read from the environment when
+        // the provider is used, so nothing is written to the database or the keyring.
+        secretRef = key;
       }
 
       const view = deps.repos.providers.upsert({
@@ -325,7 +382,32 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
         ...(secretRef === undefined ? {} : { secretRef }),
       });
       const seeds = configuredModelInputs(config);
-      if (seeds !== null) deps.repos.providers.replaceModels(view.id, seeds);
+      if (seeds !== null) {
+        const manual = deps.repos.providers.listManualModels(view.id);
+        const manualById = new Map(manual.map((model) => [model.modelId, model]));
+        const seeded = new Set(seeds.map((model) => model.modelId));
+        const kept = seeds.map((seed) =>
+          manualById.has(seed.modelId) ? { ...seed, manual: true } : seed,
+        );
+        const seedHasDefault = kept.some((seed) => seed.isDefault);
+        const extra = manual
+          .filter((model) => !seeded.has(model.modelId))
+          .map((model) => ({
+            modelId: model.modelId,
+            label: model.label,
+            contextWindow: model.contextWindow ?? null,
+            maxOutputTokens: model.maxOutputTokens ?? null,
+            capabilities: model.capabilities ?? null,
+            reasoningEffort: model.reasoningEffort ?? null,
+            source: 'manual',
+            // The seed list owns the default. A manual row that used to be the default
+            // must not survive beside the new one, or council can review on it.
+            isDefault: seedHasDefault ? false : model.isDefault,
+            stale: false,
+            manual: true,
+          }));
+        deps.repos.providers.replaceModels(view.id, [...kept, ...extra]);
+      }
       emitUpdated();
       refreshModelsAfterSave(view.id);
       return view;
@@ -344,29 +426,36 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       const provider = deps.repos.providers.get(id);
       if (provider === undefined) throw notFound('provider not found');
       const config = provider.config;
-      switch (provider.kind) {
-        case 'claude':
-          return testClaude(configString(config, 'pathToClaudeCodeExecutable'));
-        case 'codex':
-          return testCodex(configuredCommand(config['command']));
-        case 'acp':
-          return testCommand(
-            'agy',
-            HINTS.acp,
-            configuredCommand(config['command']) ?? configuredCommand(config['agentCommand']),
-          );
-        case 'opencode':
-          return testCommand(
-            'opencode',
-            HINTS.opencode,
-            configuredCommand(config['command']) ?? configuredCommand(config['agentCommand']),
-          );
-        case 'openai-compatible':
-          return testOpenAI(config, provider.secretRef);
-        case 'anthropic':
-          return testAnthropic(config, provider.secretRef);
-        default:
-          return { ok: false, detail: `unsupported provider kind: ${String(provider.kind)}` };
+      try {
+        switch (provider.kind) {
+          case 'claude':
+            return await testClaude(configString(config, 'pathToClaudeCodeExecutable'));
+          case 'codex':
+            return await testCodex(configuredCommand(config['command']));
+          case 'acp':
+            return await testCommand(
+              'agy',
+              HINTS.acp,
+              configuredCommand(config['command']) ?? configuredCommand(config['agentCommand']),
+            );
+          case 'opencode':
+            return await testCommand(
+              'opencode',
+              HINTS.opencode,
+              configuredCommand(config['command']) ?? configuredCommand(config['agentCommand']),
+            );
+          case 'openai-compatible':
+            return await testOpenAI(config, provider.secretRef);
+          case 'anthropic':
+            return await testAnthropic(config, provider.secretRef);
+          default:
+            return { ok: false, detail: `unsupported provider kind: ${String(provider.kind)}` };
+        }
+      } catch (error) {
+        // A missing environment key is an expected result of a test, not a crash: the
+        // card shows the message, which names the variable to set.
+        if (error instanceof EnvSecretMissingError) return { ok: false, detail: error.message };
+        throw error;
       }
     },
 
@@ -378,6 +467,20 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
     },
 
     models: (providerId, refresh = false) => discoverFor(providerId, refresh),
+
+    addModel: (providerId, modelId, label) => {
+      if (deps.repos.providers.get(providerId) === undefined) {
+        throw notFound('provider not found');
+      }
+      const parsed = ModelIdSchema.safeParse(modelId.trim());
+      if (!parsed.success) throw badRequest('model id is invalid');
+      const cleaned = label?.trim();
+      return deps.repos.providers.addManualModel(
+        providerId,
+        parsed.data,
+        cleaned !== undefined && cleaned.length > 0 ? cleaned : parsed.data,
+      );
+    },
 
     login: (providerId) => logins.start(providerId),
     cancelLogin: (loginId) => logins.cancel(loginId),

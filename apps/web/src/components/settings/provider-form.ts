@@ -70,6 +70,8 @@ export interface ProviderValidationOptions {
   /** False when editing: an already stored secret does not need to be retyped. */
   isNew?: boolean;
   hasExistingSecret?: boolean;
+  /** True with `TUFFCODE_SECRETS_BACKEND=env`: the key lives in the environment. */
+  secretsFromEnv?: boolean;
 }
 
 export interface ProviderPayloadOptions extends ProviderValidationOptions {
@@ -84,6 +86,7 @@ export interface ProviderPayload {
   label: string;
   config: Record<string, unknown>;
   secret?: string;
+  secretFromEnv?: boolean;
 }
 
 export interface ParsedHeaders {
@@ -389,7 +392,10 @@ export function validateProviderDraft(
 
   if (auth === 'api-key') {
     const needsSecret =
-      preset?.requiresSecret === true && options.isNew !== false && !options.hasExistingSecret;
+      preset?.requiresSecret === true &&
+      options.isNew !== false &&
+      !options.hasExistingSecret &&
+      options.secretsFromEnv !== true;
     if (needsSecret && !draft.secret.trim()) {
       errors.secret = 'API key is required.';
     }
@@ -513,6 +519,9 @@ export function buildProviderPayload(
 
   const secret = draft.secret.trim();
   if (auth === 'api-key' && secret) payload.secret = secret;
+  // Env mode records the reference only. The key is read from the environment when
+  // the provider is used, so nothing is written to the database or the keyring.
+  if (auth === 'api-key' && options.secretsFromEnv === true) payload.secretFromEnv = true;
 
   return payload;
 }

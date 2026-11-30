@@ -5,13 +5,15 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   applyThemeChrome,
-  readPersistedTheme,
+  handleSystemThemeUpdate,
+  readPersistedThemePreference,
   resolveTheme,
   TITLE_BAR_HEIGHT,
   themeChrome,
   windowChromeOptions,
   type ThemeChromeTarget,
 } from './theme';
+import type { Theme } from './bridge';
 
 const tempDirs: string[] = [];
 
@@ -123,27 +125,31 @@ describe('theme chrome', () => {
   });
 });
 
-describe('readPersistedTheme', () => {
+describe('readPersistedThemePreference', () => {
   it('reads a persisted light theme', () => {
-    expect(readPersistedTheme(writeTheme(tempDir(), 'light'))).toBe('light');
+    expect(readPersistedThemePreference(writeTheme(tempDir(), 'light'))).toBe('light');
   });
 
   it('reads a named light palette as light chrome', () => {
-    expect(readPersistedTheme(writeTheme(tempDir(), 'solarized-light'))).toBe('light');
-    expect(readPersistedTheme(writeTheme(tempDir(), 'catppuccin-latte'))).toBe('light');
+    expect(readPersistedThemePreference(writeTheme(tempDir(), 'solarized-light'))).toBe('light');
+    expect(readPersistedThemePreference(writeTheme(tempDir(), 'catppuccin-latte'))).toBe('light');
   });
 
   it('reads a persisted dark theme', () => {
-    expect(readPersistedTheme(writeTheme(tempDir(), 'dark'))).toBe('dark');
+    expect(readPersistedThemePreference(writeTheme(tempDir(), 'dark'))).toBe('dark');
+  });
+
+  it('keeps the system preference so the OS can drive the chrome', () => {
+    expect(readPersistedThemePreference(writeTheme(tempDir(), 'system'))).toBe('system');
   });
 
   it('falls back to dark when the database or row is missing', () => {
     const dir = tempDir();
-    expect(readPersistedTheme(join(dir, 'missing.db'))).toBe('dark');
+    expect(readPersistedThemePreference(join(dir, 'missing.db'))).toBe('dark');
 
     const empty = join(dir, 'empty.db');
     openSettingsDb(empty).close();
-    expect(readPersistedTheme(empty)).toBe('dark');
+    expect(readPersistedThemePreference(empty)).toBe('dark');
   });
 
   it('reads a light theme while the server holds a WAL connection open', () => {
@@ -153,13 +159,62 @@ describe('readPersistedTheme', () => {
       .prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)')
       .run('theme', JSON.stringify('light'), new Date().toISOString());
     try {
-      expect(readPersistedTheme(file)).toBe('light');
+      expect(readPersistedThemePreference(file)).toBe('light');
     } finally {
       server.close();
     }
   });
 
   it('falls back to dark when the stored value is not a theme', () => {
-    expect(readPersistedTheme(writeTheme(tempDir(), 'blue'))).toBe('dark');
+    expect(readPersistedThemePreference(writeTheme(tempDir(), 'blue'))).toBe('dark');
+  });
+});
+
+describe('handleSystemThemeUpdate', () => {
+  /** Drives the same sequence the `nativeTheme` updated listener runs in main.ts. */
+  function driveUpdate(preference: Theme, shouldUseDarkColors: boolean) {
+    const { target, overlays, backgrounds } = createTarget();
+    const sent: string[] = [];
+    const updated = (): void => {
+      const resolved = handleSystemThemeUpdate(preference, { shouldUseDarkColors });
+      if (resolved === null) return;
+      applyThemeChrome(target, resolved);
+      sent.push(resolved);
+    };
+    return { updated, overlays, backgrounds, sent };
+  }
+
+  it('repaints to light and notifies the renderer when the OS flips under system', () => {
+    const { updated, overlays, backgrounds, sent } = driveUpdate('system', false);
+
+    updated();
+
+    expect(overlays).toEqual([
+      { color: '#f4f4f5', symbolColor: '#18181b', height: TITLE_BAR_HEIGHT },
+    ]);
+    expect(backgrounds).toEqual(['#ffffff']);
+    expect(sent).toEqual(['light']);
+  });
+
+  it('repaints to dark when the OS flips the other way', () => {
+    const { updated, overlays, backgrounds, sent } = driveUpdate('system', true);
+
+    updated();
+
+    expect(overlays).toEqual([
+      { color: '#01000000', symbolColor: '#f8fafc', height: TITLE_BAR_HEIGHT },
+    ]);
+    expect(backgrounds).toEqual(['#000000']);
+    expect(sent).toEqual(['dark']);
+  });
+
+  it('leaves an explicit dark or light preference untouched', () => {
+    for (const preference of ['light', 'dark'] as const) {
+      const { updated, overlays, backgrounds, sent } = driveUpdate(preference, true);
+      updated();
+      expect(overlays).toEqual([]);
+      expect(backgrounds).toEqual([]);
+      expect(sent).toEqual([]);
+    }
   });
 });

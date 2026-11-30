@@ -1,5 +1,12 @@
-import { afterEach, describe, expect, it } from 'vitest';
-import { createSecretBridge, type SecretPort } from './bridge.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { envSecretName } from '@tuffcode/contracts';
+import {
+  EnvSecretMissingError,
+  EnvSecretReadOnlyError,
+  createSecretBridge,
+  secretsBridgeUnavailableMessage,
+  type SecretPort,
+} from './bridge.js';
 
 interface FakePort extends SecretPort {
   sent: unknown[];
@@ -51,7 +58,7 @@ describe('secret bridge', () => {
 
   it('sends exactly a secret.get request and resolves the matching result', async () => {
     const port = createFakePort();
-    const bridge = createSecretBridge(port);
+    const bridge = createSecretBridge(port, { env: {} });
     bridges.push(bridge);
 
     const pending = bridge.get('provider:prv_1');
@@ -69,7 +76,7 @@ describe('secret bridge', () => {
 
   it('resolves a MessageEvent-wrapped reply and a raw payload alike', async () => {
     const port = createFakePort();
-    const bridge = createSecretBridge(port);
+    const bridge = createSecretBridge(port, { env: {} });
     bridges.push(bridge);
 
     // Electron's utility process wraps parentPort payloads in a MessageEvent.
@@ -85,7 +92,7 @@ describe('secret bridge', () => {
 
   it('accepts the desktop reply shape without a type discriminator', async () => {
     const port = createFakePort();
-    const bridge = createSecretBridge(port);
+    const bridge = createSecretBridge(port, { env: {} });
     bridges.push(bridge);
 
     const pending = bridge.get('provider:prv_1');
@@ -100,7 +107,7 @@ describe('secret bridge', () => {
 
   it('forwards an empty secret value on set and resolves on success', async () => {
     const port = createFakePort();
-    const bridge = createSecretBridge(port);
+    const bridge = createSecretBridge(port, { env: {} });
     bridges.push(bridge);
 
     const pending = bridge.set('provider:prv_1', '');
@@ -118,7 +125,7 @@ describe('secret bridge', () => {
 
   it('ignores unknown ids and wrong types, and resolves concurrent requests by id', async () => {
     const port = createFakePort();
-    const bridge = createSecretBridge(port);
+    const bridge = createSecretBridge(port, { env: {} });
     bridges.push(bridge);
 
     const first = bridge.get('provider:prv_a');
@@ -137,7 +144,7 @@ describe('secret bridge', () => {
 
   it('resolves null for an empty or failed value', async () => {
     const port = createFakePort();
-    const bridge = createSecretBridge(port);
+    const bridge = createSecretBridge(port, { env: {} });
     bridges.push(bridge);
 
     const empty = bridge.get('provider:prv_a');
@@ -151,15 +158,33 @@ describe('secret bridge', () => {
 
   it('times out a pending request with a clear error', async () => {
     const port = createFakePort();
-    const bridge = createSecretBridge(port, { timeoutMs: 10 });
+    const bridge = createSecretBridge(port, { env: {}, timeoutMs: 10 });
     bridges.push(bridge);
 
     await expect(bridge.get('provider:prv_a')).rejects.toThrow(/timed out/);
   });
 
+  it('accepts a slow reply that arrives after the old five second timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const port = createFakePort();
+      const bridge = createSecretBridge(port, { env: {} });
+      bridges.push(bridge);
+
+      const pending = bridge.set('provider:prv_a', 'sk-slow');
+      const request = lastRequest(port);
+      vi.advanceTimersByTime(6_000);
+      port.replyRaw({ id: request['id'], ok: true });
+
+      await expect(pending).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rejects every pending request when the port closes', async () => {
     const port = createFakePort();
-    const bridge = createSecretBridge(port);
+    const bridge = createSecretBridge(port, { env: {} });
     bridges.push(bridge);
 
     const first = bridge.get('provider:prv_a');
@@ -170,18 +195,72 @@ describe('secret bridge', () => {
     await expect(second).rejects.toThrow('secret bridge closed');
   });
 
-  it('has no fallback without a port and never reads the environment', async () => {
-    process.env['TUFFCODE_TEST_SECRET'] = 'from-env';
-    try {
-      const bridge = createSecretBridge(undefined);
-      bridges.push(bridge);
-      expect(bridge.available).toBe(false);
-      await expect(bridge.get('provider:prv_a')).resolves.toBeNull();
-      await expect(bridge.set('provider:prv_a', 'value')).rejects.toThrow(
-        'secret storage unavailable',
-      );
-    } finally {
-      delete process.env['TUFFCODE_TEST_SECRET'];
-    }
+  it('has no fallback without a port and never reads the environment unasked', async () => {
+    const bridge = createSecretBridge(undefined, {
+      env: { TUFFCODE_SECRET_PROVIDER_PRV_A: 'from-env' },
+    });
+    bridges.push(bridge);
+    expect(bridge.available).toBe(false);
+    expect(bridge.backend).toBe('none');
+    await expect(bridge.get('provider:prv_a')).resolves.toBeNull();
+    await expect(bridge.set('provider:prv_a', 'value')).rejects.toThrow(
+      secretsBridgeUnavailableMessage(),
+    );
+  });
+
+  it('reads the documented variable when the env backend is selected', async () => {
+    const bridge = createSecretBridge(undefined, {
+      env: {
+        TUFFCODE_SECRETS_BACKEND: 'env',
+        TUFFCODE_SECRET_PROVIDER_PRV_1: 'sk-from-environment',
+      },
+    });
+    bridges.push(bridge);
+
+    expect(bridge.backend).toBe('env');
+    expect(bridge.available).toBe(true);
+    expect(envSecretName('provider:prv_1')).toBe('TUFFCODE_SECRET_PROVIDER_PRV_1');
+    await expect(bridge.get('provider:prv_1')).resolves.toBe('sk-from-environment');
+  });
+
+  it('names the missing variable instead of reporting a bare failure', async () => {
+    const bridge = createSecretBridge(undefined, { env: { TUFFCODE_SECRETS_BACKEND: 'env' } });
+    bridges.push(bridge);
+
+    const failure = await bridge.get('provider:prv_missing').catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(EnvSecretMissingError);
+    expect((failure as EnvSecretMissingError).variable).toBe(
+      'TUFFCODE_SECRET_PROVIDER_PRV_MISSING',
+    );
+    expect((failure as Error).message).toContain('TUFFCODE_SECRET_PROVIDER_PRV_MISSING');
+  });
+
+  it('never writes a key in env mode and says where the key belongs', async () => {
+    const env = {
+      TUFFCODE_SECRETS_BACKEND: 'env',
+      TUFFCODE_SECRET_PROVIDER_PRV_1: 'sk-kept',
+    };
+    const bridge = createSecretBridge(undefined, { env });
+    bridges.push(bridge);
+
+    const failure = await bridge.set('provider:prv_1', 'sk-new').catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(EnvSecretReadOnlyError);
+    expect((failure as Error).message).toContain('TUFFCODE_SECRET_PROVIDER_PRV_1');
+    expect(env.TUFFCODE_SECRET_PROVIDER_PRV_1).toBe('sk-kept');
+    await expect(bridge.get('provider:prv_1')).resolves.toBe('sk-kept');
+  });
+
+  it('keeps safeStorage as the default when only a secret variable is set', async () => {
+    const port = createFakePort();
+    const bridge = createSecretBridge(port, {
+      env: { TUFFCODE_SECRET_PROVIDER_PRV_A: 'from-env' },
+    });
+    bridges.push(bridge);
+
+    expect(bridge.backend).toBe('safeStorage');
+    const pending = bridge.get('provider:prv_a');
+    expect(lastRequest(port)['type']).toBe('secret.get');
+    port.reply({ id: lastRequest(port)['id'], ok: true, value: 'sk-keyring' });
+    await expect(pending).resolves.toBe('sk-keyring');
   });
 });
