@@ -553,7 +553,7 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   },
   'terminal.open': {
     params: { threadId: 't1', cols: 120, rows: 30 },
-    result: { terminalId: 'term1' },
+    result: { terminalId: 'term1', shellFamily: 'posix' },
   },
   'terminal.input': { params: { terminalId: 'term1', data: 'ls\r' }, result: {} },
   'terminal.resize': { params: { terminalId: 'term1', cols: 100, rows: 40 }, result: {} },

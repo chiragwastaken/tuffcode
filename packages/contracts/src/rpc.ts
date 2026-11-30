@@ -427,7 +427,11 @@ export const methods = {
       cols: z.number().int().positive(),
       rows: z.number().int().positive(),
     }),
-    result: z.object({ terminalId: IdSchema }),
+    result: z.object({
+      terminalId: IdSchema,
+      /** The resolved shell's quoting family, so the renderer can build `cd` for it. */
+      shellFamily: z.enum(['posix', 'powershell', 'cmd']),
+    }),
   },
   'terminal.input': {
     params: z.object({ terminalId: IdSchema, data: z.string() }),
