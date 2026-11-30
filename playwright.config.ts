@@ -25,18 +25,21 @@ const mobilePort = Number(process.env['TUFFCODE_MOBILE_PORT'] ?? freePort());
 const mobileBaseUrl = process.env['TUFFCODE_MOBILE_URL'] ?? 'http://127.0.0.1:' + mobilePort;
 
 /**
- * A run that names only mobile.spec.ts drives a served build, so it must not pay for the
- * Electron build in global setup. Every other invocation (the full suite, a single
- * Electron spec, a --project filter) still builds first, because those tests launch the
- * packaged app.
+ * A run that names only a served-browser spec (mobile.spec.ts or android.spec.ts)
+ * drives the web server, so it must not pay for the Electron build in global setup.
+ * Every other invocation (the full suite, a single Electron spec, a --project filter)
+ * still builds first, because those tests launch the packaged app.
  */
 const specArguments = process.argv.slice(2).filter((argument) => argument.endsWith('.spec.ts'));
-const mobileOnlyRun =
-  specArguments.length > 0 && specArguments.every((argument) => argument.includes('mobile.spec'));
+const servedBrowserRun =
+  specArguments.length > 0 &&
+  specArguments.every(
+    (argument) => argument.includes('mobile.spec') || argument.includes('android.spec'),
+  );
 
 export default defineConfig({
   testDir: './e2e',
-  ...(mobileOnlyRun ? {} : { globalSetup: './e2e/global-setup.ts' }),
+  ...(servedBrowserRun ? {} : { globalSetup: './e2e/global-setup.ts' }),
   fullyParallel: false,
   workers: 1,
   forbidOnly: Boolean(process.env['CI']),
@@ -47,7 +50,7 @@ export default defineConfig({
   // The budget is global on purpose: no per-assertion weakening and no retries.
   expect: { timeout: 30_000 },
   reporter: [['list'], ['html', { open: 'never' }]],
-  use: { trace: 'retain-on-failure' },
+  use: { trace: 'retain-on-failure', screenshot: 'only-on-failure' },
   webServer: {
     command: 'node scripts/mobile-test-server.mjs',
     // A LAN or Tailscale run binds that address, so the readiness probe follows it.
@@ -59,17 +62,49 @@ export default defineConfig({
   projects: [
     {
       name: 'electron',
-      testIgnore: /mobile\.spec\.ts$/,
+      testIgnore: /(mobile|android)\.spec\.ts$/,
     },
     {
       name: 'pixel-7',
       testMatch: /mobile\.spec\.ts$/,
       use: { ...devices['Pixel 7'], baseURL: mobileBaseUrl },
     },
+    // The mandated Android range is 360 px to 430 px wide. Both ends run Chromium with
+    // touch and a mobile viewport so the phone shell is proven across that span.
+    {
+      name: 'mobile-360',
+      testMatch: /mobile\.spec\.ts$/,
+      use: {
+        browserName: 'chromium',
+        viewport: { width: 360, height: 640 },
+        isMobile: true,
+        hasTouch: true,
+        deviceScaleFactor: 2,
+        baseURL: mobileBaseUrl,
+      },
+    },
+    {
+      name: 'mobile-430',
+      testMatch: /mobile\.spec\.ts$/,
+      use: {
+        browserName: 'chromium',
+        viewport: { width: 430, height: 932 },
+        isMobile: true,
+        hasTouch: true,
+        deviceScaleFactor: 2,
+        baseURL: mobileBaseUrl,
+      },
+    },
     {
       name: 'iphone-13',
       testMatch: /mobile\.spec\.ts$/,
       use: { ...devices['iPhone 13'], baseURL: mobileBaseUrl },
+    },
+    {
+      // A real phone over adb. It skips with scripts/mobile-adb.mjs's message when no
+      // device is attached, and never touches a local browser fixture.
+      name: 'android',
+      testMatch: /android\.spec\.ts$/,
     },
   ],
 });

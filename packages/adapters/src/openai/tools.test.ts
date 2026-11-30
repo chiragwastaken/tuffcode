@@ -79,6 +79,36 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
 
+// Grandchildren are reaped by the OS on the platform clock, so these tests poll the real
+// pid; fake timers cannot drive another process.
+// The adapters package targets ES2023, so Promise.withResolvers is not in its lib.
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function expectGone(pid: number): Promise<void> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      throw error;
+    }
+    if (Date.now() >= deadline) throw new Error(`process ${String(pid)} is still alive`);
+    await delay(25);
+  }
+}
+
+/** The pid echoed by the shell fixture; the first line is the only number printed. */
+function echoedPid(output: string): number {
+  const match = /^(\d+)$/m.exec(output);
+  if (match === null) throw new Error(`no grandchild pid in output: ${output}`);
+  return Number.parseInt(match[1] ?? '', 10);
+}
+
 describe('read and edit', () => {
   it('rejects edit before read', async () => {
     await writeFile(join(root, 'a.txt'), 'alpha' + LF);
@@ -693,6 +723,59 @@ describe('bash', () => {
     expect(result.output).toContain('timed out after 1000ms');
     expect(result.output).not.toContain('no output for');
   });
+
+  it.runIf(process.platform !== 'win32')(
+    'kills a background grandchild when the idle watchdog stops the command',
+    async () => {
+      const result = await executeTool(
+        'bash',
+        { command: 'sleep 300 & echo $!; wait', idle_timeout_ms: 800 },
+        context(),
+        createToolSessionState(),
+        deps,
+      );
+      expect(result.isError).toBe(true);
+      expect(result.output).toContain('[no output for 800ms');
+      await expectGone(echoedPid(result.output));
+    },
+  );
+
+  it.runIf(process.platform !== 'win32')(
+    'kills a background grandchild when the hard timeout stops the command',
+    async () => {
+      const result = await executeTool(
+        'bash',
+        { command: 'sleep 300 & echo $!; sleep 300', timeout_ms: 1000 },
+        context(),
+        createToolSessionState(),
+        deps,
+      );
+      expect(result.isError).toBe(true);
+      expect(result.output).toContain('timed out after 1000ms');
+      await expectGone(echoedPid(result.output));
+    },
+  );
+
+  it.runIf(process.platform !== 'win32')(
+    'kills a background grandchild when the turn is aborted',
+    async () => {
+      const controller = new AbortController();
+      const running = executeTool(
+        'bash',
+        { command: 'sleep 300 & echo $!; wait', timeout_ms: 10000 },
+        context({ signal: controller.signal }),
+        createToolSessionState(),
+        deps,
+      );
+      // The abort has to land while the command is silent, so it needs the real clock.
+      setTimeout(() => {
+        controller.abort();
+      }, 300);
+      const result = await running;
+      expect(result.output).toContain('[aborted]');
+      await expectGone(echoedPid(result.output));
+    },
+  );
 });
 
 describe('isReadOnlyCommand', () => {
@@ -983,6 +1066,10 @@ describe('classifyExtraTool', () => {
     expect(decisions('mcp', { action: 'list' })).toEqual(['deny', 'allow', 'allow', 'allow']);
   });
 
+  it('allows a config listing in every mode because it only reads rows', () => {
+    expect(decisions('config', { action: 'list' })).toEqual(['allow', 'allow', 'allow', 'allow']);
+  });
+
   it('classifies the write actions across the four modes', () => {
     expect(decisions('memory', { action: 'add' })).toEqual(['deny', 'approve', 'allow', 'allow']);
     expect(decisions('mcp', { action: 'call' })).toEqual(['deny', 'approve', 'approve', 'allow']);
@@ -1030,12 +1117,20 @@ describe('classifyExtraTool', () => {
     expect(classifyExtraTool('mcp', { action: 'call' }, 'accept-edits')).toBe('approve');
   });
 
-  it('denies an unknown or missing action in every mode', () => {
+  it('denies an unknown or missing action for every extra tool', () => {
     for (const mode of MODES) {
       expect(classifyExtraTool('mcp', { action: 'destroy' }, mode)).toBe('deny');
       expect(classifyExtraTool('memory', {}, mode)).toBe('deny');
       expect(classifyExtraTool('config', { action: 'provider.delete' }, mode)).toBe('deny');
+      expect(classifyExtraTool('config', { action: 'Provider.Add' }, mode)).toBe('deny');
     }
+  });
+
+  it('trims a config action before classifying it', () => {
+    expect(classifyExtraTool('config', { action: 'provider.add ' }, 'read-only')).toBe('deny');
+    expect(classifyExtraTool('config', { action: 'provider.add' }, 'read-only')).toBe('deny');
+    expect(classifyExtraTool('config', { action: 'provider.add ' }, 'full-auto')).toBe('approve');
+    expect(classifyExtraTool('config', { action: 'provider.add' }, 'full-auto')).toBe('approve');
   });
 });
 

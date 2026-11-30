@@ -282,7 +282,18 @@ export function mapUsage(params: unknown, state: CodexTurnState): AdapterEvent[]
 
   const inputTokens = readInteger(last.inputTokens);
   const outputTokens = readInteger(last.outputTokens);
-  if (inputTokens === null && outputTokens === null) return [];
+  const cachedInputTokens = readInteger(last.cachedInputTokens);
+  const cacheWriteInputTokens = readInteger(last.cacheWriteInputTokens);
+  const reasoningOutputTokens = readInteger(last.reasoningOutputTokens);
+  if (
+    inputTokens === null &&
+    outputTokens === null &&
+    cachedInputTokens === null &&
+    cacheWriteInputTokens === null &&
+    reasoningOutputTokens === null
+  ) {
+    return [];
+  }
 
   return [
     {
@@ -290,6 +301,9 @@ export function mapUsage(params: unknown, state: CodexTurnState): AdapterEvent[]
       turnId: state.turnId,
       ...(inputTokens === null ? {} : { inputTokens }),
       ...(outputTokens === null ? {} : { outputTokens }),
+      ...(cachedInputTokens === null ? {} : { cachedInputTokens }),
+      ...(cacheWriteInputTokens === null ? {} : { cacheWriteInputTokens }),
+      ...(reasoningOutputTokens === null ? {} : { reasoningOutputTokens }),
     },
   ];
 }
