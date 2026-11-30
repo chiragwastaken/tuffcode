@@ -471,6 +471,51 @@ describe('prompt planning', () => {
     );
   });
 
+  it('keeps the MCP sentence for a child whose profile offers it', () => {
+    // The runner forces extra:false for every child because no profile offers config, but
+    // every profile offers mcp. The capability must follow the profile, not that flag,
+    // or the prompt drops the sentence while allowedToolSchemas still offers the tool.
+    const ctx = setup();
+    ctx.repos.threads.create({
+      id: 'thr_child_mcp',
+      projectId: 'prj_p',
+      parentThreadId: 'thr_p',
+      title: 'explorer child',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      executionMode: 'work',
+      permissionMode: 'ask',
+      status: 'idle',
+      worktreePath: null,
+      branch: null,
+      baseBranch: 'main',
+      createdAt: ISO,
+      updatedAt: ISO,
+    });
+    ctx.repos.subagents.create({
+      childId: 'sub_child_mcp',
+      threadId: 'thr_p',
+      type: 'explorer',
+      providerId: 'prv_test',
+      model: 'model-x',
+      status: 'running',
+      task: 'map the code',
+      createdAt: ISO,
+    });
+    ctx.repos.subagents.setRunning('sub_child_mcp', 'thr_child_mcp', ISO);
+
+    const handler = createPromptHandlers({
+      repos: ctx.repos,
+      runner: { serverToolsFor: () => ALL_SERVER_TOOLS },
+    }).get('prompt.preview');
+    if (handler === undefined) throw new Error('prompt.preview is not registered');
+
+    const child = handler({ threadId: 'thr_child_mcp', message: 'map the code' }) as PreviewResult;
+    expect(child.sections.find((section) => section.name === 'investigation')?.text).toContain(
+      'List MCP tools',
+    );
+  });
+
   it('reports the injected brain ids and their reasons', () => {
     const ctx = setup();
     const rule = ctx.repos.brain.upsert({

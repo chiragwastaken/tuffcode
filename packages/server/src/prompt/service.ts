@@ -84,10 +84,15 @@ function promptCapabilities(
     profile.offer.some((entry) => entry === name || (prefixed && entry.startsWith(`${name}:`)));
   const fileTools: readonly string[] = profile?.offer ?? settings.enabledTools;
   const extraTool = toolOptions?.extra ?? true;
+  // A child is forced to extra:false because no profile offers config, but every profile
+  // offers mcp, so the mcp capability must follow the child-aware extra rather than the
+  // runner's config-only flag. Otherwise the prompt drops the MCP sentence while
+  // allowedToolSchemas still offers the tool.
+  const extraAllowed = profile === undefined ? extraTool : allows('memory', true);
   return {
     subagent: allows('subagent') && (toolOptions?.subagent ?? settings.capabilities.subagents),
-    extra: profile === undefined ? extraTool : allows('memory', true),
-    mcp: extraTool && allows('mcp', true) && (toolOptions?.mcp ?? settings.capabilities.connectors),
+    extra: extraAllowed,
+    mcp: extraAllowed && allows('mcp', true) && (toolOptions?.mcp ?? settings.capabilities.connectors),
     todo: allows('todo') && (toolOptions?.todo ?? settings.capabilities.todo),
     skill: allows('skill') && (toolOptions?.skill ?? settings.capabilities.skills),
     webFetch: allows('web_fetch') && (toolOptions?.webFetch ?? settings.capabilities.webFetch),
