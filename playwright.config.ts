@@ -25,18 +25,21 @@ const mobilePort = Number(process.env['TUFFCODE_MOBILE_PORT'] ?? freePort());
 const mobileBaseUrl = process.env['TUFFCODE_MOBILE_URL'] ?? 'http://127.0.0.1:' + mobilePort;
 
 /**
- * A run that names only mobile.spec.ts drives a served build, so it must not pay for the
- * Electron build in global setup. Every other invocation (the full suite, a single
- * Electron spec, a --project filter) still builds first, because those tests launch the
- * packaged app.
+ * A run that names only a served-browser spec (mobile.spec.ts or android.spec.ts)
+ * drives the web server, so it must not pay for the Electron build in global setup.
+ * Every other invocation (the full suite, a single Electron spec, a --project filter)
+ * still builds first, because those tests launch the packaged app.
  */
 const specArguments = process.argv.slice(2).filter((argument) => argument.endsWith('.spec.ts'));
-const mobileOnlyRun =
-  specArguments.length > 0 && specArguments.every((argument) => argument.includes('mobile.spec'));
+const servedBrowserRun =
+  specArguments.length > 0 &&
+  specArguments.every(
+    (argument) => argument.includes('mobile.spec') || argument.includes('android.spec'),
+  );
 
 export default defineConfig({
   testDir: './e2e',
-  ...(mobileOnlyRun ? {} : { globalSetup: './e2e/global-setup.ts' }),
+  ...(servedBrowserRun ? {} : { globalSetup: './e2e/global-setup.ts' }),
   fullyParallel: false,
   workers: 1,
   forbidOnly: Boolean(process.env['CI']),
@@ -59,7 +62,7 @@ export default defineConfig({
   projects: [
     {
       name: 'electron',
-      testIgnore: /mobile\.spec\.ts$/,
+      testIgnore: /(mobile|android)\.spec\.ts$/,
     },
     {
       name: 'pixel-7',
@@ -96,6 +99,12 @@ export default defineConfig({
       name: 'iphone-13',
       testMatch: /mobile\.spec\.ts$/,
       use: { ...devices['iPhone 13'], baseURL: mobileBaseUrl },
+    },
+    {
+      // A real phone over adb. It skips with scripts/mobile-adb.mjs's message when no
+      // device is attached, and never touches a local browser fixture.
+      name: 'android',
+      testMatch: /android\.spec\.ts$/,
     },
   ],
 });

@@ -9,6 +9,7 @@
     "build:server": "node scripts/build-server.mjs",
     "smoke:server": "node scripts/smoke-server.mjs",
     "bench:memory": "node scripts/bench-memory.mjs",
+    "mobile:adb": "node scripts/mobile-adb.mjs",
     "build:win": "pnpm --filter @tuffcode/desktop run build:win",
     "typecheck": "pnpm -r --if-present run typecheck && tsc --noEmit -p e2e/tsconfig.json",
     "lint": "oxlint .",
@@ -16,6 +17,7 @@
     "fmt:check": "oxfmt --check .",
     "test": "vitest run --passWithNoTests",
     "test:e2e": "playwright test",
+    "test:android": "playwright test --project=android",
     "check": "pnpm typecheck && pnpm lint && pnpm check:emdash",
     "check:emdash": "node scripts/check-emdash.mjs"
   },
