@@ -255,13 +255,13 @@ export const MEMORY_TOOL: ExtraToolSchema = {
 export const CONFIG_TOOL: ExtraToolSchema = {
   name: 'config',
   description:
-    'Change Tuffcode configuration through validated services. JSON strings: capabilities, args, env, secretEnv. Credentials: secret (alias apiKey) for provider.add, token for an http MCP server, secretEnv for a stdio server. OS keychain only, never echoed.',
+    'Change Tuffcode configuration. list returns provider ids, labels and models and MCP server ids, labels and transports. JSON strings: capabilities, args, env, secretEnv. Secrets: secret (alias apiKey), token for http MCP, secretEnv for stdio; OS keychain only, never echoed.',
   parameters: {
     type: 'object',
     properties: {
       action: {
         type: 'string',
-        description: 'provider.add, provider.model.add, mcp.add, settings.set.',
+        description: 'list, provider.add, provider.model.add, mcp.add, settings.set.',
       },
       providerId: {
         type: 'string',

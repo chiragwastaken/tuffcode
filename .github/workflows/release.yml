@@ -38,11 +38,11 @@ jobs:
       - name: Set version from tag
         shell: bash
         run: |
-          node -e "
+          VERSION="${GITHUB_REF_NAME#v}" node -e "
             const fs = require('node:fs');
             const file = 'apps/desktop/package.json';
             const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
-            pkg.version = process.env.GITHUB_REF_NAME.replace(/^v/, '');
+            pkg.version = process.env.VERSION;
             fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
           "
 
@@ -60,36 +60,313 @@ jobs:
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
         run: pnpm --filter @tuffcode/desktop run build:win
 
-      # The release is created here, not by electron-builder, so a rerun on a
-      # tag whose release already exists is deterministic: reuse it when it is
-      # present and create it from the tag otherwise.
+      # A release must not ship an unsigned installer when signing is
+      # configured. Without CSC_LINK an unsigned build is the expected state, so
+      # the check only fires when the secret is present. Same check as the
+      # nightly's installer step.
+      - name: Assert the installer is signed when signing is configured
+        shell: pwsh
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+        run: |
+          $installer = Get-ChildItem apps/desktop/dist/Tuffcode-Setup-*.exe | Select-Object -First 1
+          if (-not $installer) { throw "no Tuffcode-Setup-*.exe in apps/desktop/dist" }
+          $status = (Get-AuthenticodeSignature -FilePath $installer.FullName).Status
+          Write-Host "installer $($installer.Name) signature $status, CSC_LINK configured: $([bool]$env:CSC_LINK)"
+          if ($env:CSC_LINK -and $status -ne 'Valid') {
+            throw "CSC_LINK is set but the installer signature status is $status"
+          }
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: |
+            apps/desktop/dist/Tuffcode-Setup-*.exe
+            apps/desktop/dist/latest.yml
+            apps/desktop/dist/*.blockmap
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # A release must not carry a tree that fails its own gates. pnpm check is
+      # typecheck, lint and the emdash scan, and it is platform independent.
+      # pnpm test is deliberately not here: the ubuntu unit suite is red on main
+      # in four files tracked by issue #223 (run 46290078102 failed exactly those
+      # four), so a test gate in the publish path would make every release red
+      # for a bug that is not this workflow's to fix. The suite stays CI's job,
+      # where it runs on every pull request.
+      - name: Check
+        run: pnpm check
+
+      - name: Set version from tag
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}" node -e "
+            const fs = require('node:fs');
+            const file = 'apps/desktop/package.json';
+            const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+            pkg.version = process.env.VERSION;
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
+          "
+
+      - name: Build server and renderer
+        run: |
+          pnpm build:server
+          pnpm --filter @tuffcode/desktop run build
+
+      # Same CLI overrides as the nightly workflow, so the asset names match
+      # whether or not PR #50's electron-builder.yml linux block is merged.
+      # PR #50 moves the icon set, the maintainer and the homepage into the
+      # config. Until it lands, a linux build fails three ways on this tree:
+      # the icon falls back to win.icon (icon.ico) and the icon tool rejects it
+      # with 'Unsupported input format ".ico"'; deb needs a maintainer and a
+      # project homepage (run 46290054223). Each override applies only while the
+      # config lacks the value, so #50 wins when it lands and nothing here has
+      # to be deleted.
+      - name: Build AppImage and deb
+        run: |
+          extra=()
+          [ -d apps/desktop/resources/icons ] \
+            || extra+=(-c.linux.icon="$PWD/apps/web/public/icons/icon-512.png")
+          grep -q '^[[:space:]]*maintainer:' apps/desktop/electron-builder.yml \
+            || extra+=(-c.linux.maintainer='chiragwastaken <chiragdesign7275@gmail.com>')
+          [ -n "$(node -p "require('./apps/desktop/package.json').homepage || ''")" ] \
+            || extra+=(-c.extraMetadata.homepage='https://github.com/tuffcode-net/tuffcode')
+          pnpm --filter @tuffcode/desktop exec electron-builder --linux AppImage deb --publish never \
+            "${extra[@]}" \
+            -c.linux.executableName=tuffcode \
+            -c.appImage.artifactName='Tuffcode-${version}-${arch}.AppImage' \
+            -c.deb.artifactName='Tuffcode_${version}_${arch}.deb'
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            apps/desktop/dist/Tuffcode-*.AppImage
+            apps/desktop/dist/Tuffcode_*.deb
+            apps/desktop/dist/latest-linux.yml
+            apps/desktop/dist/*.blockmap
+          if-no-files-found: error
+
+  # One publisher for both platforms: a release must never appear before
+  # latest-linux.yml exists, which a per-platform publish inside each build job
+  # cannot guarantee.
+  publish:
+    name: Publish release
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # gh release resolves the repository from the checkout, and --verify-tag
+      # needs the tag locally, so the publish job checks out the tagged commit
+      # with full history even though it builds nothing. Without this, run
+      # 46203587641 failed with "fatal: not a git repository" on
+      # `gh release create`.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download both artifact sets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
       - name: Ensure release exists
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # --verify-tag is the guard that stops a missing tag from being
+          # created off the default branch and publishing a build under a
+          # typo'd name. Assert it explicitly first so the failure names the
+          # tag even if the checkout is ever dropped again.
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" >/dev/null \
+            || { echo "::error::tag $GITHUB_REF_NAME does not exist on the remote"; exit 1; }
+          prerelease=""
+          case "$GITHUB_REF_NAME" in
+            *-*) prerelease="--prerelease" ;;
+          esac
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft')
             echo "Release $GITHUB_REF_NAME already exists (draft: $draft); reusing it."
+            echo "CREATED_DRAFT=$draft" >> "$GITHUB_ENV"
           else
-            echo "Release $GITHUB_REF_NAME is missing; creating it."
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md."
+            # Draft first, always. A release must never be visible to users or
+            # to electron-updater before the assets and both manifests have been
+            # verified, so it is created as a draft and the publish step is the
+            # only thing that clears the flag, after verification.
+            echo "Release $GITHUB_REF_NAME is missing; creating it as a draft."
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft $prerelease \
+              --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md."
+            echo "CREATED_DRAFT=true" >> "$GITHUB_ENV"
           fi
+          echo "release $GITHUB_REF_NAME isDraft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft')"
 
-      # Deterministic asset upload: --clobber replaces anything a previous run
-      # attached and adds whatever is missing.
+      # --clobber replaces anything a previous run attached and adds whatever is
+      # missing, so a rerun on the same tag is deterministic.
       - name: Upload release assets
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$GITHUB_REF_NAME" apps/desktop/dist/Tuffcode-Setup-*.exe apps/desktop/dist/latest.yml apps/desktop/dist/*.blockmap --clobber
+        run: |
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            dist/release-windows/* dist/release-linux/*
 
-      # Deleting and recreating a tag (v0.3.1) makes GitHub turn the existing
-      # release into a draft: the release object survives, the published flag
-      # does not. Assets then upload and verify fine while the release stays
-      # invisible to users and to electron-updater, so publishing gets its own
-      # step after the upload. An already published release is left untouched:
-      # no tag, asset, note or title change.
+      # Verify before publishing so a bad upload never becomes visible. The
+      # checksums are parsed out of the manifests and compared with the digest
+      # of the bytes that were just uploaded, not with the asset names alone.
+      - name: Verify assets and manifest checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          assets=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+          echo "Release $GITHUB_REF_NAME assets:"
+          printf '%s\n' "$assets"
+          missing=0
+          grep -Eq '^Tuffcode-Setup-.*\.exe$' <<<"$assets" || { echo "::error::missing Tuffcode-Setup-*.exe"; missing=1; }
+          grep -Eq '^Tuffcode-.*\.AppImage$' <<<"$assets" || { echo "::error::missing AppImage"; missing=1; }
+          grep -Eq '^Tuffcode_.*\.deb$' <<<"$assets" || { echo "::error::missing deb"; missing=1; }
+          for name in latest.yml latest-linux.yml; do
+            grep -qx "$name" <<<"$assets" || { echo "::error::missing $name"; missing=1; }
+          done
+          # electron-builder packs Linux blockmaps inside the artifacts: the
+          # AppImage manifest entry carries blockMapSize and the deb has none, so
+          # exactly one external blockmap exists, for the Windows exe.
+          grep -Eq '^Tuffcode-Setup-.*\.exe\.blockmap$' <<<"$assets" || { echo "::error::missing the installer blockmap"; missing=1; }
+          if grep -Eq '\.(AppImage|deb)\.blockmap$' <<<"$assets"; then
+            echo "::error::Linux blockmaps are embedded, not external assets"
+            missing=1
+          fi
+          [ "$missing" -eq 0 ] || exit 1
+
+          # electron-updater stores the digest as base64 of the raw SHA-512, so
+          # convert sha512sum's hex before comparing.
+          #
+          # Every entry under `files:` is checked, not just the primary one:
+          # latest-linux.yml lists the AppImage and the deb, so a deb that never
+          # built, or one whose bytes changed after packaging, has to fail here
+          # rather than ship as an update nobody can apply.
+          pairs() {
+            awk '/^[[:space:]]*- url:/{ url = $3 } /^[[:space:]]+sha512:/{ if (url != "") { print url, $2; url = "" } }' "$1"
+          }
+
+          # An entry whose sha512 line is absent entirely never reaches pairs(),
+          # so it would be neither counted nor rejected. Counting the url lines
+          # is what makes "every entry is checked" true: a manifest that names
+          # two files but verifies one has to fail.
+          declared() {
+            awk '/^[[:space:]]*- url:/{ n++ } END { print n + 0 }' "$1"
+          }
+
+          verify_manifest() {
+            manifest=$1
+            if [ ! -f "$manifest" ]; then
+              echo "::error::$manifest is missing from the asset set"
+              return 1
+            fi
+            version=$(awk '/^version:/{print $2}' "$manifest")
+            if [ "$version" != "${GITHUB_REF_NAME#v}" ]; then
+              echo "::error::$manifest declares version $version, not the tag $GITHUB_REF_NAME"
+              return 1
+            fi
+            count=0
+            while read -r file expected; do
+              count=$((count + 1))
+              if [ -z "$expected" ]; then
+                echo "::error::$manifest lists $file with no sha512"
+                return 1
+              fi
+              if [ ! -f "$file" ]; then
+                echo "::error::$manifest names $file, which is not in the asset set"
+                return 1
+              fi
+              actual=$(sha512sum "$file" | cut -d' ' -f1 | xxd -r -p | base64 -w0)
+              echo "$manifest: $file sha512 $actual"
+              if [ "$expected" != "$actual" ]; then
+                echo "::error::$file sha512 does not match $manifest"
+                return 1
+              fi
+            done < <(pairs "$manifest")
+            declared_count=$(declared "$manifest")
+            if [ "$declared_count" -ne "$count" ]; then
+              echo "::error::$manifest lists $declared_count file(s) but only $count were verified"
+              return 1
+            fi
+            if [ "$count" -eq 0 ]; then
+              echo "::error::$manifest lists no files"
+              return 1
+            fi
+            # electron-updater downloads the top-level path first, so that pair
+            # has to be one of the entries checked above, not an unchecked extra.
+            top=$(awk '/^path:/{print $2}' "$manifest")
+            if [ -z "$top" ] || ! pairs "$manifest" | cut -d' ' -f1 | grep -qx "$top"; then
+              echo "::error::$manifest top-level path '$top' is not one of its files entries"
+              return 1
+            fi
+            echo "$manifest: verified $count file(s), version $version"
+          }
+
+          # Compare against the bytes the release actually serves, not the local
+          # build directory.
+          mkdir -p downloaded && cd downloaded
+          gh release download "$GITHUB_REF_NAME" --clobber
+          verify_manifest latest.yml
+          verify_manifest latest-linux.yml
+
+          # The Linux update metadata must keep the AppImage's embedded blockmap,
+          # and a deb entry must never claim one. This catches a manifest that
+          # lost the map even when the checksum still matches.
+          if ! awk '/url:/ { app = ($0 ~ /\.AppImage$/) } app && /blockMapSize:/ { found = 1 } END { exit(found ? 0 : 1) }' latest-linux.yml; then
+            echo "::error::latest-linux.yml has no blockMapSize for the AppImage"
+            exit 1
+          fi
+          # The same awk with a positive control: exit 0 when a deb blockMapSize
+          # is found, so the `if` fires exactly on the defect. The previous
+          # inversion passed clean manifests and failed correct ones.
+          if awk '/url:/ { deb = ($0 ~ /\.deb$/) } deb && /blockMapSize:/ { found = 1 } END { exit(found ? 0 : 1) }' latest-linux.yml; then
+            echo "::error::latest-linux.yml claims a blockMapSize for the deb"
+            exit 1
+          fi
+
+          # Publishing is the next step and it only clears a draft, so the
+          # release has to still be a draft here. A release that went visible
+          # before verification must not pass as if draft-first had held.
+          if [ "${CREATED_DRAFT:-false}" = "true" ]; then
+            draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft')
+            if [ "$draft" != "true" ]; then
+              echo "::error::release $GITHUB_REF_NAME is not a draft before publishing (isDraft: $draft)"
+              exit 1
+            fi
+            echo "release $GITHUB_REF_NAME is still a draft; the publish step clears it"
+          fi
+
+      # A draft is invisible to users and to electron-updater. Publishing gets
+      # its own step after the upload and the checksum check. An already
+      # published release is left untouched.
       - name: Publish release
         shell: bash
         env:
@@ -103,37 +380,15 @@ jobs:
             echo "Release $GITHUB_REF_NAME is already published; nothing to do."
           fi
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: tuffcode-windows-${{ github.ref_name }}
-          path: |
-            apps/desktop/dist/Tuffcode-Setup-*.exe
-            apps/desktop/dist/latest.yml
-            apps/desktop/dist/*.blockmap
-          if-no-files-found: error
-
-      # Fail the release if it is still a draft or any required asset is
-      # absent, and always print the state and assets that are present so a
-      # partial upload or an unpublished release is visible in the log.
-      - name: Verify release assets
+      - name: Verify published state
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft')
-          assets=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
-          echo "Release $GITHUB_REF_NAME (draft: $draft) assets:"
-          printf '%s\n' "$assets"
-          missing=0
+          pre=$(gh release view "$GITHUB_REF_NAME" --json isPrerelease --jq '.isPrerelease')
+          echo "Release $GITHUB_REF_NAME (draft: $draft, prerelease: $pre)"
           if [ "$draft" != "false" ]; then
             echo "::error::release $GITHUB_REF_NAME is still a draft (isDraft: $draft)"
-            missing=1
-          fi
-          grep -Eq '^Tuffcode-Setup-.*\.exe$' <<<"$assets" || { echo "::error::missing Tuffcode-Setup-*.exe"; missing=1; }
-          grep -Eq '^latest\.yml$' <<<"$assets" || { echo "::error::missing latest.yml"; missing=1; }
-          grep -Eq '\.blockmap$' <<<"$assets" || { echo "::error::missing blockmap"; missing=1; }
-          if [ "$missing" -ne 0 ]; then
-            echo "Release verification failed: the release is not published or assets are missing."
             exit 1
           fi
