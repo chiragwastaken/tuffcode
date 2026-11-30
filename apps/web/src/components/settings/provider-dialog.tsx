@@ -1,4 +1,5 @@
 import type { ProviderView } from '@tuffcode/contracts';
+import { envSecretName } from '@tuffcode/contracts';
 import {
   Button,
   DialogContent,
@@ -44,6 +45,9 @@ export function ProviderDialog({ open, onOpenChange, provider }: ProviderDialogP
   const rpc = useRpc();
   const providers = useAppStore((state) => state.providers);
   const upsertProvider = useAppStore((state) => state.upsertProvider);
+  const secrets = useAppStore((state) => state.bootstrap?.secrets);
+  const secretsFromEnv = secrets?.mode === 'env';
+  const storageDetail = secrets?.mode === 'unavailable' ? (secrets.detail ?? null) : null;
 
   const [selected, setSelected] = useState<ProviderPreset | null>(null);
   const [draft, setDraft] = useState<ProviderDraft>(() => providerDraftFromView(provider));
@@ -533,7 +537,7 @@ export function ProviderDialog({ open, onOpenChange, provider }: ProviderDialogP
     const existingId = provider?.id ?? targetId ?? provisionalId ?? undefined;
     const current = existingId ? providers.find((entry) => entry.id === existingId) : undefined;
     const hasExistingSecret = current?.hasSecret ?? provider?.hasSecret;
-    const nextErrors = validateProviderDraft(draft, { isNew, hasExistingSecret });
+    const nextErrors = validateProviderDraft(draft, { isNew, hasExistingSecret, secretsFromEnv });
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
 
@@ -546,6 +550,7 @@ export function ProviderDialog({ open, onOpenChange, provider }: ProviderDialogP
         existingConfig: current?.config,
         isNew,
         hasExistingSecret,
+        secretsFromEnv,
       });
       const saved = await rpc.request('providers.upsert', payload);
       upsertProvider(saved);
@@ -581,7 +586,11 @@ export function ProviderDialog({ open, onOpenChange, provider }: ProviderDialogP
           ? 'Tuffcode talks to this endpoint on your machine.'
           : auth === 'cli'
             ? 'The agent process runs locally and speaks ACP over stdio.'
-            : 'Your key is stored locally by the server and never shown again.';
+            : secretsFromEnv
+              ? 'Keys come from the environment. Tuffcode does not store them.'
+              : storageDetail !== null
+                ? 'The OS keyring cannot store a key right now; the notice below says why.'
+                : 'Your key is stored locally by the server and never shown again.';
 
   return (
     <DialogRoot open={open} onOpenChange={handleOpenChange}>
@@ -659,6 +668,13 @@ export function ProviderDialog({ open, onOpenChange, provider }: ProviderDialogP
                       isFullForm={isFullForm}
                       showLabel={showLabel}
                       hasSavedSecret={provider?.hasSecret ?? false}
+                      secretsFromEnv={secretsFromEnv}
+                      storageDetail={storageDetail}
+                      envVariable={
+                        secretsFromEnv && activeProviderId !== null
+                          ? envSecretName(`provider:${activeProviderId}`)
+                          : null
+                      }
                       detection={detection}
                       serverError={serverError}
                       detecting={detecting}

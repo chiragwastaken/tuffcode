@@ -16,6 +16,7 @@ const RESULT: SearchResult = {
 function fakeSecrets(store = new Map<string, string>()): Secrets {
   return {
     available: true,
+    backend: 'safeStorage',
     get: async (key) => store.get(key) ?? null,
     set: async (key, value) => {
       if (value.length === 0) store.delete(key);
@@ -98,6 +99,7 @@ describe('search RPC handlers', () => {
     const search = createSearchHolder({
       secrets: {
         available: true,
+        backend: 'safeStorage',
         get: async () => null,
         set: async () => {
           throw new Error('keychain locked');

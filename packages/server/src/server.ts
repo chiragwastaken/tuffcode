@@ -57,7 +57,12 @@ import { createTerminalHandlers } from './pty/handlers.js';
 import { TerminalService } from './pty/service.js';
 import { createRpcHandlers, type RpcHandlers } from './rpc.js';
 import { createRunner, type Runner } from './runner/runner.js';
-import { createSecretBridge, type SecretPort, type Secrets } from './secrets/bridge.js';
+import { SECRETS_BACKEND_ENV_VAR, envSecretsSelected } from '@tuffcode/contracts';
+import {
+  createSecretBridge,
+  type SecretPort,
+  type Secrets,
+} from './secrets/bridge.js';
 import { createSkillHandlers } from './skills/handlers.js';
 import { createSubagents } from './subagents/service.js';
 import { backfillTitles } from './titles.js';
@@ -281,6 +286,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const logger = options.logger ?? createLogger({ dir: logsDir(), channel: 'server' });
   const adapterLogger = createLogger({ dir: logsDir(), channel: 'adapter' });
   const secrets = createSecretBridge(options.parentPort);
+  logger.info('secret storage backend', { backend: secrets.backend });
+  if (
+    !envSecretsSelected(process.env) &&
+    (process.env[SECRETS_BACKEND_ENV_VAR] ?? '').trim().length > 0
+  ) {
+    logger.warn('ignoring an unknown secrets backend switch', {
+      variable: SECRETS_BACKEND_ENV_VAR,
+      accepted: 'env',
+    });
+  }
   const searchHolder = createSearchHolder({
     secrets,
     settings: () => repos.settings.get(),
@@ -470,6 +485,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       const worktree = thread.worktreePath ?? project?.path;
       return worktree === undefined ? { files: [] } : lsp.summaryFor(worktree);
     },
+    secretBackend: secrets.backend,
   };
 
   const commands: RpcHandlers = new Map([

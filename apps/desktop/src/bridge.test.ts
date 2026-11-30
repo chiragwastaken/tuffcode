@@ -3,6 +3,7 @@ import { parseBrowserViewBounds } from './bridge';
 import {
   attachBrowserBridge,
   attachSecretBridge,
+  bootstrapWithLiveSecrets,
   createRetainer,
   deliverNotification,
   handleChildMessage,
@@ -13,11 +14,12 @@ import {
   parseTrayReport,
   type BrowserPage,
   type NotificationDelivery,
+  type BootstrapInfo,
   type NotificationShowOptions,
   type SecretBridgeChild,
   type SecretBridgeLogger,
 } from './bridge';
-import type { SecretStore } from './secrets';
+import type { SecretStore, SecretsStatus } from './secrets';
 
 interface LogCall {
   message: string;
@@ -51,24 +53,40 @@ function createChild(): { child: SecretBridgeChild; messages: unknown[] } {
 interface StoreOptions {
   available?: boolean;
   backend?: string;
-  unavailableError?: string;
+  /** Force the resolved mode; the default follows `available`. */
+  mode?: 'safeStorage' | 'env' | 'unavailable';
   failGet?: Error;
   failSet?: Error;
+}
+
+function storeStatus(options: StoreOptions): SecretsStatus {
+  const backend = options.backend ?? 'gnome_libsecret';
+  const mode = options.mode ?? (options.available === false ? 'unavailable' : 'safeStorage');
+  if (mode === 'safeStorage') {
+    return { mode, backend, encryptionAvailable: true, detail: null };
+  }
+  if (mode === 'env') {
+    return {
+      mode,
+      backend,
+      encryptionAvailable: options.available ?? true,
+      detail:
+        'Tuffcode cannot store keys because it is running with TUFFCODE_SECRETS_BACKEND=env. Set the key in the environment of the Tuffcode process instead; nothing is written to disk.',
+    };
+  }
+  return {
+    mode,
+    backend,
+    encryptionAvailable: false,
+    detail: `Tuffcode cannot store keys because no unlocked login keyring is available (safeStorage backend: ${backend}). Unlock your login keyring in GNOME Keyring or KWallet, or set a keyring password, then try again. To run without storing keys, start Tuffcode with TUFFCODE_SECRETS_BACKEND=env and set each key in its environment.`,
+  };
 }
 
 function createStore(initial: Record<string, string> = {}, options: StoreOptions = {}) {
   const values = new Map(Object.entries(initial));
   const store: SecretStore = {
-    status: () => ({
-      available: options.available ?? true,
-      backend: options.backend ?? 'gnome_libsecret',
-      error:
-        options.available === false
-          ? (options.unavailableError ??
-            'The secret backend cannot encrypt secrets. Start and unlock a keyring, then restart Tuffcode.')
-          : null,
-    }),
-    available: () => options.available ?? true,
+    status: () => storeStatus(options),
+    available: () => storeStatus(options).mode === 'safeStorage',
     read: () => Object.fromEntries(values),
     write: () => undefined,
     get: (key) => {
@@ -98,6 +116,45 @@ function createStore(initial: Record<string, string> = {}, options: StoreOptions
   };
   return { store, values };
 }
+
+describe('bootstrapWithLiveSecrets', () => {
+  const boot: BootstrapInfo = {
+    port: 4321,
+    token: 'token',
+    version: '1.0.0',
+    platform: 'linux',
+    home: '/home/tester',
+    secrets: {
+      mode: 'unavailable',
+      backend: 'basic_text',
+      encryptionAvailable: false,
+      detail: 'Tuffcode cannot store keys because no unlocked login keyring is available.',
+    },
+  };
+
+  it('answers with the status read now, not the one captured at boot', () => {
+    const next = bootstrapWithLiveSecrets(boot, {
+      mode: 'safeStorage',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: true,
+      detail: null,
+    });
+
+    expect(next.secrets).toEqual({
+      mode: 'safeStorage',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: true,
+      detail: null,
+    });
+    expect(next).toMatchObject({ port: 4321, token: 'token', home: '/home/tester' });
+    // The stored reply is never mutated; a later request recomputes from it.
+    expect(boot.secrets.mode).toBe('unavailable');
+  });
+
+  it('keeps the boot status when no live store exists yet', () => {
+    expect(bootstrapWithLiveSecrets(boot, null)).toBe(boot);
+  });
+});
 
 describe('handleChildMessage', () => {
   it('returns a stored secret for secret.get', async () => {
@@ -205,13 +262,8 @@ describe('handleChildMessage', () => {
   });
 
   it('refuses reads and writes when the secret backend is unavailable', async () => {
-    const unavailable =
-      'The secret backend is "basic_text", which does not protect secrets. Start and unlock a keyring (gnome-keyring or KWallet), then restart Tuffcode.';
     const { child, messages } = createChild();
-    const { store, values } = createStore(
-      { openai: 'sk-test' },
-      { available: false, backend: 'basic_text', unavailableError: unavailable },
-    );
+    const { store, values } = createStore({ openai: 'sk-test' }, { available: false });
 
     const getReply = await handleChildMessage(
       child,
@@ -226,10 +278,32 @@ describe('handleChildMessage', () => {
 
     expect(getReply).toMatchObject({ id: 'r9', ok: false });
     expect(setReply).toMatchObject({ id: 'r10', ok: false });
-    expect(getReply).toHaveProperty('error', unavailable);
-    expect(setReply).toHaveProperty('error', unavailable);
+    expect(getReply).toHaveProperty(
+      'error',
+      expect.stringMatching(/cannot store keys.*no unlocked login keyring.*gnome_libsecret/i),
+    );
+    expect(setReply).toHaveProperty(
+      'error',
+      expect.stringMatching(/TUFFCODE_SECRETS_BACKEND=env/),
+    );
     expect(values).toEqual(new Map([['openai', 'sk-test']]));
     expect(messages).toEqual([getReply, setReply]);
+  });
+
+  it('refuses a set in env mode and writes nothing', async () => {
+    const { child, messages } = createChild();
+    const { store, values } = createStore({}, { mode: 'env' });
+
+    const reply = await handleChildMessage(
+      child,
+      { id: 'r-env', type: 'secret.set', key: 'provider:prv_1', value: 'sk-env' },
+      store,
+    );
+
+    expect(reply).toMatchObject({ id: 'r-env', ok: false });
+    expect(reply).toHaveProperty('error', expect.stringMatching(/TUFFCODE_SECRETS_BACKEND=env/));
+    expect(values.size).toBe(0);
+    expect(messages).toEqual([reply]);
   });
 
   it('never puts a secret value in a reply or a log line', async () => {

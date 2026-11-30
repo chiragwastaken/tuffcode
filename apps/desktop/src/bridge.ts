@@ -1,5 +1,9 @@
 import type { Logger } from '@tuffcode/shared';
-import type { SecretStatus, SecretStore } from './secrets';
+// This module is bundled into the sandboxed preload, so it must not import a workspace
+// package at runtime: a preload cannot resolve node_modules. Types only, which erase.
+import type { SecretStore, SecretsStatus } from './secrets';
+
+export type { SecretsMode, SecretsStatus } from './secrets';
 
 export interface BootstrapInfo {
   port: number;
@@ -7,8 +11,20 @@ export interface BootstrapInfo {
   version: string;
   platform: string;
   home: string;
-  /** Backend and remedy for the secret store; never contains a secret value. */
-  secrets: SecretStatus;
+  /** What Electron reports about secret storage; the renderer renders it verbatim. */
+  secrets: SecretsStatus;
+}
+
+/**
+ * The `getBootstrap` answer. Port, token and version come from boot, but the
+ * secret-storage status is the one read now, so unlocking the keyring clears the
+ * Settings banner without a restart. A null status keeps the boot value.
+ */
+export function bootstrapWithLiveSecrets(
+  info: BootstrapInfo,
+  status: SecretsStatus | null,
+): BootstrapInfo {
+  return status === null ? info : { ...info, secrets: status };
 }
 
 export type Theme = 'dark' | 'light' | 'system';
@@ -346,7 +362,6 @@ export interface SecretBridgeHost extends SecretBridgeChild {
 
 export type SecretBridgeLogger = Pick<Logger, 'warn'>;
 
-const UNAVAILABLE_ERROR = 'OS encryption is unavailable, so Tuffcode cannot read or store secrets.';
 const UNKNOWN_TYPE_ERROR = 'Unknown secret message type.';
 const MISSING_KEY_ERROR = 'The secret request is missing its key.';
 const MISSING_VALUE_ERROR = 'The secret request is missing its value.';
@@ -397,15 +412,24 @@ function unavailableReply(
   secretStore: SecretStore,
   logger: SecretBridgeLogger | undefined,
 ): SecretReply | null {
-  let status: SecretStatus;
+  let status: SecretsStatus;
   try {
     status = secretStore.status();
   } catch {
-    status = { available: false, backend: 'unknown', error: UNAVAILABLE_ERROR };
+    status = {
+      mode: 'unavailable',
+      backend: 'unknown',
+      encryptionAvailable: false,
+      detail: 'Tuffcode cannot store keys because the OS keyring could not be read.',
+    };
   }
-  if (status.available) return null;
-  logger?.warn('refused a secret request because the secret backend is unavailable', { id });
-  return { id, ok: false, error: status.error ?? UNAVAILABLE_ERROR };
+  if (status.mode === 'safeStorage') return null;
+  logger?.warn('refused a secret request because keys cannot be stored', {
+    id,
+    mode: status.mode,
+    backend: status.backend,
+  });
+  return { id, ok: false, error: status.detail };
 }
 
 async function resolveRequest(

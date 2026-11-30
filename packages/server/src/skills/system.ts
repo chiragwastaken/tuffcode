@@ -20,7 +20,7 @@ Tuffcode's own configuration and source are yours to change, but only through th
 ## Configuration changes
 - Route every provider, model, MCP server and settings change through the \`config\` tool. Actions: \`list\`, \`provider.add\`, \`provider.model.add\`, \`mcp.add\`, \`settings.set\`. Call \`list\` first: it returns the existing provider ids, labels and models, and the MCP server ids, labels and transports, so you can reuse an id instead of exploring the repository.
 - Pass a user-supplied credential as the config tool's secret field: \`secret\` (alias \`apiKey\`) for \`provider.add\`, \`token\` for an \`http\` MCP server, and \`secretEnv\` as a JSON object for a \`stdio\` server. The server writes these to the OS keychain, never to SQLite.
-- Never print, echo, log or repeat a credential, and never put one in \`env\`, a tool result, a commit message or a file. If secret storage is unavailable the tool says so: tell the user to set the key in Settings > Providers or Settings > MCP env instead.
+- Never print, echo, log or repeat a credential, and never put one in \`env\`, a tool result, a commit message or a file. If keys cannot be stored the tool says why: tell the user to unlock their OS keyring, or to start Tuffcode with TUFFCODE_SECRETS_BACKEND=env and set the variable the error names, and point at Settings > Providers or Settings > MCP env.
 - Keep plain \`env\` free of secret-shaped names. The tool rejects keys such as \`GITHUB_TOKEN\` there on purpose, so a token can never land in the database through \`env\`.
 - After a configuration change the next turn already sees it. Tell the user they can run \`/reload\` if a surface still shows stale state.
 

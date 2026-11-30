@@ -1,10 +1,10 @@
 import { EventEmitter } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { McpServer, McpTool } from '@tuffcode/contracts';
+import { envSecretName, type McpServer, type McpTool } from '@tuffcode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEventBus } from '../events.js';
-import type { Secrets } from '../secrets/bridge.js';
+import { createEnvSecrets, type Secrets } from '../secrets/bridge.js';
 import { createTestContext, type TestContext } from '../test-support.js';
 import { MCP_PROTOCOL_VERSION, type McpChild } from './client.js';
 import { MCP_TOOL_CACHE_TTL_MS, createMcpService, type McpService } from './service.js';
@@ -189,10 +189,13 @@ describe('MCP service', () => {
   });
 });
 
-function fakeSecrets(): Pick<Secrets, 'get' | 'set'> & { values: Map<string, string> } {
+function fakeSecrets(): Pick<Secrets, 'get' | 'set' | 'backend'> & {
+  values: Map<string, string>;
+} {
   const values = new Map<string, string>();
   return {
     values,
+    backend: 'safeStorage',
     get: (key) => Promise.resolve(values.get(key) ?? null),
     set: (key, value) => {
       values.set(key, value);
@@ -288,6 +291,51 @@ describe('MCP connector auth', () => {
     await expect(service.test(saved.id)).resolves.toMatchObject({ ok: true });
     expect(remote.seen.every((entry) => entry.apiKey === 'key-1')).toBe(true);
     expect(remote.seen.every((entry) => entry.authorization === undefined)).toBe(true);
+  });
+
+  it('refuses to store a connector credential in env mode and writes no row', async () => {
+    const service = createMcpService(ctx.repos, {
+      secrets: createEnvSecrets({ TUFFCODE_SECRETS_BACKEND: 'env' }),
+    });
+
+    // A server with no secretRef never reads the environment, so the message must not
+    // promise a variable that nothing would read.
+    await expect(
+      service.save({
+        label: 'remote',
+        transport: 'http',
+        url: 'https://mcp.example.com/mcp',
+        authMode: 'bearer',
+        secret: 'token-1',
+      }),
+    ).rejects.toThrow(/not read from the environment/);
+    expect(ctx.repos.mcp.list()).toHaveLength(0);
+  });
+
+  it('names the variable for a server that already reads one in env mode', async () => {
+    const stored = createMcpService(ctx.repos, { secrets: fakeSecrets() });
+    const saved = await stored.save({
+      label: 'remote',
+      transport: 'http',
+      url: 'https://mcp.example.com/mcp',
+      authMode: 'bearer',
+      secret: 'token-1',
+    });
+
+    const envService = createMcpService(ctx.repos, {
+      secrets: createEnvSecrets({ TUFFCODE_SECRETS_BACKEND: 'env' }),
+    });
+    await expect(
+      envService.save({
+        id: saved.id,
+        label: 'remote',
+        transport: 'http',
+        url: 'https://mcp.example.com/mcp',
+        authMode: 'bearer',
+        secret: 'token-2',
+      }),
+    ).rejects.toThrow(envSecretName(`mcp:${saved.id}`));
+    expect(ctx.repos.mcp.secretRef(saved.id)).toBe(`mcp:${saved.id}`);
   });
 
   it('composes the prefix into the stored header value', async () => {

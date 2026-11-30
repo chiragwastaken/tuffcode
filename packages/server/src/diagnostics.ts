@@ -7,6 +7,7 @@ import { MIGRATIONS } from './db/index.js';
 import type { Repos } from './db/repos/index.js';
 import type { RpcHandler, RpcHandlers } from './rpc.js';
 import type { Runner } from './runner/runner.js';
+import type { SecretsBackend } from './secrets/bridge.js';
 
 export interface WarningLog {
   push(message: string): void;
@@ -35,6 +36,8 @@ export interface DiagnosticsInput {
   secretBridgeAvailable: boolean;
   /** Per-file counts for `diagnostics.get`; absent means the language servers are off. */
   diagnostics?: (threadId: string) => { files: DiagnosticsFileSummary[] };
+  /** Which backend reads keys: `safeStorage`, `env`, or `none`. Never a value. */
+  secretBackend: SecretsBackend;
 }
 
 function threadCounts(repos: Repos): { total: number; byStatus: Record<string, number> } {
@@ -71,6 +74,7 @@ export function exportDiagnostics(input: DiagnosticsInput): { path: string } {
     settings: input.repos.settings.get(),
     providers: input.repos.providers.list(),
     secretBridgeAvailable: input.secretBridgeAvailable,
+    secretBackend: input.secretBackend,
     counts: {
       projects: input.repos.projects.list().length,
       threads,

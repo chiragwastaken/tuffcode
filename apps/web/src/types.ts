@@ -1,3 +1,15 @@
+/** How this app can obtain API keys; the desktop reports it after `safeStorage` is ready. */
+export type SecretsMode = 'safeStorage' | 'env' | 'unavailable';
+
+export interface SecretsStatus {
+  mode: SecretsMode;
+  /** Electron's selected OS backend, for example `gnome_libsecret` or `basic_text`. */
+  backend: string;
+  encryptionAvailable: boolean;
+  /** Why keys cannot be stored, with the platform fix; null when they can. */
+  detail: string | null;
+}
+
 export interface BootstrapInfo {
   port: number;
   /** Bearer token from the desktop preload. Absent in a browser, where the socket
@@ -13,6 +25,8 @@ export interface BootstrapInfo {
   deviceName?: string;
   /** Stable id of the server that served the page, not of this session. */
   deviceId?: string;
+  /** Absent in a served page, where the server owns key storage. */
+  secrets?: SecretsStatus;
 }
 
 /** The `GET /bootstrap` payload a served origin returns to a browser. */

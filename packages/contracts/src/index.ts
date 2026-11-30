@@ -4,6 +4,7 @@ export * from './entities.js';
 export * from './events.js';
 export * from './peers.js';
 export * from './remote.js';
+export * from './secrets.js';
 export * from './rpc.js';
 export * from './settings.js';
 export * from './themes.js';

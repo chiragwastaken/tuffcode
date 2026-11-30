@@ -5,11 +5,16 @@ import {
   type ProviderView,
 } from '@tuffcode/contracts';
 import type { ClaudeModelQueryFn } from '@tuffcode/adapters';
+import { SECRETS_BACKEND_ENV_VAR } from '@tuffcode/contracts';
 import { newId } from '@tuffcode/shared';
 import type { Repos } from '../db/repos/index.js';
 import { badRequest, notFound, RpcError } from '../errors.js';
 import type { EventBus } from '../events.js';
-import type { Secrets } from '../secrets/bridge.js';
+import {
+  EnvSecretMissingError,
+  secretsBridgeUnavailableMessage,
+  type Secrets,
+} from '../secrets/bridge.js';
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { configuredCommand, resolveCliPath, runCommand, type RunCommand } from './command.js';
 import { DEFAULT_ANTHROPIC_BASE_URL, validateProviderConfig } from './config.js';
@@ -32,6 +37,12 @@ export interface ProvidersUpsertInput {
   label: string;
   config: Record<string, unknown>;
   secret?: string;
+  /**
+   * The provider authenticates with a key that already lives in the environment
+   * (`TUFFCODE_SECRETS_BACKEND=env`). Only the reference is recorded; no value is
+   * written anywhere.
+   */
+  secretFromEnv?: boolean;
 }
 
 export interface ProviderTestResult {
@@ -167,13 +178,22 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
   ): Promise<ProviderModelsResult> {
     const provider = deps.repos.providers.get(providerId);
     if (provider === undefined) throw notFound('provider not found');
-    const secret = await secretFor(provider.secretRef);
-    return providerModels(
-      deps.repos,
-      provider,
-      { ...discoveryFor(secret), allowRegistryFetch: registry },
-      refresh,
-    );
+    try {
+      const secret = await secretFor(provider.secretRef);
+      return await providerModels(
+        deps.repos,
+        provider,
+        { ...discoveryFor(secret), allowRegistryFetch: registry },
+        refresh,
+      );
+    } catch (error) {
+      // A missing environment key is reported by name in the provider's card, not as a
+      // masked internal error.
+      if (error instanceof EnvSecretMissingError) {
+        return { models: [], source: 'manual', error: error.message };
+      }
+      throw error;
+    }
   }
 
   /**
@@ -317,10 +337,18 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       const config = validateProviderConfig(input.kind, input.config);
       const id = input.id ?? newId('prv');
       const existing = deps.repos.providers.get(id);
+      const fromEnv = input.secretFromEnv === true;
+      if (fromEnv && input.secret !== undefined) {
+        throw badRequest('a provider cannot both store a secret and read one from the environment');
+      }
+      if (fromEnv && deps.secrets.backend !== 'env') {
+        throw badRequest(`secretFromEnv requires ${SECRETS_BACKEND_ENV_VAR}=env`);
+      }
       const willHaveSecret =
-        input.secret === undefined
+        fromEnv ||
+        (input.secret === undefined
           ? existing !== undefined && existing.secretRef !== null
-          : input.secret.length > 0;
+          : input.secret.length > 0);
       if (input.kind === 'anthropic' && !willHaveSecret) {
         throw badRequest('anthropic providers require an API key');
       }
@@ -330,10 +358,20 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       if (input.secret !== undefined) {
         try {
           await deps.secrets.set(key, input.secret);
-        } catch {
-          throw new RpcError('internal', 'secret storage unavailable');
+        } catch (error) {
+          // The secret layer names the backend, the platform fix, or the variable to
+          // set. Never replace that with a bare failure, and never include the value.
+          const message = error instanceof Error ? error.message.trim() : '';
+          throw new RpcError(
+            'internal',
+            message.length > 0 ? message : secretsBridgeUnavailableMessage(),
+          );
         }
         secretRef = input.secret.length > 0 ? key : null;
+      } else if (fromEnv) {
+        // Only the reference is recorded. The key is read from the environment when
+        // the provider is used, so nothing is written to the database or the keyring.
+        secretRef = key;
       }
 
       const view = deps.repos.providers.upsert({
@@ -388,29 +426,36 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       const provider = deps.repos.providers.get(id);
       if (provider === undefined) throw notFound('provider not found');
       const config = provider.config;
-      switch (provider.kind) {
-        case 'claude':
-          return testClaude(configString(config, 'pathToClaudeCodeExecutable'));
-        case 'codex':
-          return testCodex(configuredCommand(config['command']));
-        case 'acp':
-          return testCommand(
-            'agy',
-            HINTS.acp,
-            configuredCommand(config['command']) ?? configuredCommand(config['agentCommand']),
-          );
-        case 'opencode':
-          return testCommand(
-            'opencode',
-            HINTS.opencode,
-            configuredCommand(config['command']) ?? configuredCommand(config['agentCommand']),
-          );
-        case 'openai-compatible':
-          return testOpenAI(config, provider.secretRef);
-        case 'anthropic':
-          return testAnthropic(config, provider.secretRef);
-        default:
-          return { ok: false, detail: `unsupported provider kind: ${String(provider.kind)}` };
+      try {
+        switch (provider.kind) {
+          case 'claude':
+            return await testClaude(configString(config, 'pathToClaudeCodeExecutable'));
+          case 'codex':
+            return await testCodex(configuredCommand(config['command']));
+          case 'acp':
+            return await testCommand(
+              'agy',
+              HINTS.acp,
+              configuredCommand(config['command']) ?? configuredCommand(config['agentCommand']),
+            );
+          case 'opencode':
+            return await testCommand(
+              'opencode',
+              HINTS.opencode,
+              configuredCommand(config['command']) ?? configuredCommand(config['agentCommand']),
+            );
+          case 'openai-compatible':
+            return await testOpenAI(config, provider.secretRef);
+          case 'anthropic':
+            return await testAnthropic(config, provider.secretRef);
+          default:
+            return { ok: false, detail: `unsupported provider kind: ${String(provider.kind)}` };
+        }
+      } catch (error) {
+        // A missing environment key is an expected result of a test, not a crash: the
+        // card shows the message, which names the variable to set.
+        if (error instanceof EnvSecretMissingError) return { ok: false, detail: error.message };
+        throw error;
       }
     },
 

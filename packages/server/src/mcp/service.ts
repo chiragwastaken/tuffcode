@@ -1,8 +1,15 @@
-import type { McpAuthMode, McpServer, McpServerLaunch, McpTool } from '@tuffcode/contracts';
+import {
+  SECRETS_BACKEND_ENV_VAR,
+  envSecretName,
+  type McpAuthMode,
+  type McpServer,
+  type McpServerLaunch,
+  type McpTool,
+} from '@tuffcode/contracts';
 import type { McpRepo, UpsertMcpServerInput } from '../db/repos/index.js';
 import { badRequest, notFound } from '../errors.js';
 import type { EventBus } from '../events.js';
-import type { Secrets } from '../secrets/bridge.js';
+import { secretsBridgeUnavailableMessage, type Secrets } from '../secrets/bridge.js';
 import { createMcpClient, type McpCallResult, type McpClient, type McpSpawnFn } from './client.js';
 import {
   createHttpMcpClient,
@@ -39,7 +46,7 @@ export interface McpServiceOptions {
   spawnFn?: McpSpawnFn;
   now?: () => number;
   /** Holds connector credentials; absent means http servers run without them. */
-  secrets?: Pick<Secrets, 'get' | 'set'>;
+  secrets?: Pick<Secrets, 'get' | 'set' | 'backend'>;
   fetchFn?: McpFetch;
   /** Receives `mcp.updated` so Settings and the plugin dialog refresh live. */
   bus?: EventBus;
@@ -243,7 +250,18 @@ export function createMcpService(
             : undefined;
       // Refuse before writing anything, so a missing bridge never leaves a half-made row.
       if (credential !== undefined && credential.length > 0 && options.secrets === undefined) {
-        throw badRequest('secret storage is unavailable');
+        throw badRequest(secretsBridgeUnavailableMessage());
+      }
+      // The env backend never stores, so refuse before the row exists. A row gets a
+      // secretRef only when a credential was stored, so a server without one can never
+      // read the environment: say that instead of naming a variable nothing will read.
+      if (credential !== undefined && credential.length > 0 && options.secrets?.backend === 'env') {
+        const ref = existing === undefined ? null : repos.mcp.secretRef(existing.id);
+        throw badRequest(
+          ref === null
+            ? `MCP connector credentials are not read from the environment, so Tuffcode cannot store this one while it runs with ${SECRETS_BACKEND_ENV_VAR}=env. Save the server without authentication, or start Tuffcode without that variable so the OS keyring can store the credential.`
+            : `Tuffcode cannot store keys because it is running with ${SECRETS_BACKEND_ENV_VAR}=env. This server already reads ${envSecretName(ref)} from the environment; set it there instead. Nothing was written to disk.`,
+        );
       }
       // Changing the mode invalidates the stored credential, which belonged to the old one.
       const modeChanged = row.authMode !== undefined && existing !== undefined && row.authMode !== existing.authMode;

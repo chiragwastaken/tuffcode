@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createSecretStore,
+  secretStorageDiagnostic,
   SecretsCorruptError,
   SecretsUnavailableError,
   type SecretStoreOptions,
@@ -71,19 +72,46 @@ afterEach(() => {
   }
 });
 
+/**
+ * The cause and remedy each platform names. `secretStorageDiagnostic` falls through
+ * to the Windows sentence for anything other than linux or darwin, so the lookup
+ * below mirrors that branch instead of assuming linux.
+ */
+const platformDetail = {
+  linux: {
+    cause: 'no unlocked login keyring',
+    remedy: 'Unlock your login keyring in GNOME Keyring or KWallet',
+  },
+  darwin: {
+    cause: 'the macOS Keychain is unavailable',
+    remedy: 'Unlock the login keychain in Keychain Access',
+  },
+  win32: {
+    cause: 'Windows credential encryption (DPAPI) is unavailable',
+    remedy: 'Sign in to Windows with your own user profile',
+  },
+} as const;
+
+const platforms = ['linux', 'darwin', 'win32'] as const;
+
 describe('createSecretStore', () => {
   it('refuses to write when OS encryption is unavailable', () => {
     const filePath = temporaryStorePath();
     const store = createSecretStore({
       filePath,
       backend: backendWith('gnome_libsecret', false),
+      platform: 'linux',
     });
 
     expect(store.available()).toBe(false);
-    expect(store.status()).toMatchObject({ available: false, backend: 'gnome_libsecret' });
+    expect(store.status()).toMatchObject({
+      mode: 'unavailable',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: false,
+    });
     expect(() => store.write({ openai: 'sk-test' })).toThrow(SecretsUnavailableError);
     expect(() => store.write({ openai: 'sk-test' })).toThrow(/gnome_libsecret/);
-    expect(() => store.write({ openai: 'sk-test' })).toThrow(/cannot encrypt secrets/);
+    expect(() => store.write({ openai: 'sk-test' })).toThrow(/cannot store keys/);
     expect(() => store.write({ openai: 'sk-test' })).toThrow(/unlock/i);
     expect(existsSync(filePath)).toBe(false);
     expect(safeStorageMock.encryptString).not.toHaveBeenCalled();
@@ -94,10 +122,14 @@ describe('createSecretStore', () => {
     const store = createSecretStore({ filePath, backend: backendWith('basic_text') });
 
     expect(store.available()).toBe(false);
-    expect(store.status()).toMatchObject({ available: false, backend: 'basic_text' });
-    expect(store.status().error).toMatch(/basic_text/);
-    expect(store.status().error).toMatch(/does not protect secrets/);
-    expect(store.status().error).toMatch(/unlock/i);
+    expect(store.status()).toMatchObject({
+      mode: 'unavailable',
+      backend: 'basic_text',
+      encryptionAvailable: false,
+    });
+    expect(store.status().detail).toMatch(/basic_text/);
+    expect(store.status().detail).toMatch(/does not protect secrets/);
+    expect(store.status().detail).toMatch(/unlock/i);
     expect(() => store.write({ openai: 'sk-test' })).toThrow(/basic_text/);
     expect(existsSync(filePath)).toBe(false);
     expect(safeStorageMock.encryptString).not.toHaveBeenCalled();
@@ -120,7 +152,12 @@ describe('createSecretStore', () => {
         filePath: temporaryStorePath(),
         backend: backendWith(backend),
       });
-      expect(store.status()).toEqual({ available: true, backend, error: null });
+      expect(store.status()).toEqual({
+        mode: 'safeStorage',
+        backend,
+        encryptionAvailable: true,
+        detail: null,
+      });
     },
   );
 
@@ -130,7 +167,12 @@ describe('createSecretStore', () => {
         filePath: temporaryStorePath(),
         backend: backendWith(backend),
       });
-      expect(store.status()).toEqual({ available: true, backend, error: null });
+      expect(store.status()).toEqual({
+        mode: 'safeStorage',
+        backend,
+        encryptionAvailable: true,
+        detail: null,
+      });
       expect(store.available()).toBe(true);
     }
   });
@@ -144,7 +186,109 @@ describe('createSecretStore', () => {
     expect(getSelectedStorageBackend).toHaveBeenCalledTimes(1);
 
     getSelectedStorageBackend.mockReturnValue('basic_text');
-    expect(store.status()).toEqual({ available: true, backend: 'gnome_libsecret', error: null });
+    expect(store.status()).toEqual({
+      mode: 'safeStorage',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: true,
+      detail: null,
+    });
+  });
+
+  it.each(platforms)('names the unavailable %s store, the fix, and the env way out', (platform) => {
+    safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
+    safeStorageMock.getSelectedStorageBackend.mockReturnValue('gnome_libsecret');
+    const filePath = temporaryStorePath();
+    const store = createSecretStore({
+      filePath,
+      platform,
+      backend: backendWith('gnome_libsecret', false),
+    });
+    const expected = platformDetail[platform];
+
+    expect(store.status()).toMatchObject({
+      mode: 'unavailable',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: false,
+    });
+    expect(store.status().detail).toContain(expected.cause);
+    expect(store.status().detail).toContain(expected.remedy);
+    let message = '';
+    try {
+      store.write({ openai: 'sk-test' });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain('cannot store keys');
+    expect(message).toContain(expected.cause);
+    expect(message).toContain(expected.remedy);
+    expect(message).toContain('gnome_libsecret');
+    expect(message).toContain('TUFFCODE_SECRETS_BACKEND=env');
+    expect(message).not.toContain('sk-test');
+    for (const other of platforms) {
+      if (other !== platform) expect(message).not.toContain(platformDetail[other].cause);
+    }
+    expect(existsSync(filePath)).toBe(false);
+  });
+
+  it('names the running platform store when no platform is injected', () => {
+    safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
+    safeStorageMock.getSelectedStorageBackend.mockReturnValue('gnome_libsecret');
+    const store = createSecretStore({
+      filePath: temporaryStorePath(),
+      backend: backendWith('gnome_libsecret', false),
+    });
+    const expected =
+      process.platform === 'linux' || process.platform === 'darwin'
+        ? platformDetail[process.platform]
+        : platformDetail.win32;
+
+    expect(store.status().detail).toContain(expected.cause);
+    expect(store.status().detail).toContain(expected.remedy);
+  });
+
+  it('keeps the encryption result when the backend cannot be read', () => {
+    const store = createSecretStore({
+      filePath: temporaryStorePath(),
+      backend: {
+        ...backendWith('gnome_libsecret'),
+        getSelectedStorageBackend: () => {
+          throw new Error('not supported here');
+        },
+      },
+    });
+
+    expect(store.status()).toMatchObject({
+      mode: 'safeStorage',
+      backend: 'unknown',
+      encryptionAvailable: true,
+    });
+  });
+
+  it('reports env mode even when the keyring is locked', () => {
+    safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
+    process.env['TUFFCODE_SECRETS_BACKEND'] = 'env';
+    try {
+      const store = createSecretStore({
+        filePath: temporaryStorePath(),
+        backend: backendWith('basic_text', false),
+      });
+
+      expect(store.status()).toMatchObject({
+        mode: 'env',
+        backend: 'basic_text',
+        encryptionAvailable: false,
+      });
+      expect(store.status().detail).toContain('TUFFCODE_SECRETS_BACKEND=env');
+    } finally {
+      delete process.env['TUFFCODE_SECRETS_BACKEND'];
+    }
+  });
+
+  it('names the platform store in the diagnostic', () => {
+    const status = { backend: 'unknown', encryptionAvailable: false };
+    expect(secretStorageDiagnostic(status, 'darwin')).toContain('macOS Keychain');
+    expect(secretStorageDiagnostic(status, 'win32')).toContain('DPAPI');
+    expect(secretStorageDiagnostic(status, 'linux')).toContain('GNOME Keyring');
   });
 
   it('encrypts the payload instead of writing plaintext', () => {
