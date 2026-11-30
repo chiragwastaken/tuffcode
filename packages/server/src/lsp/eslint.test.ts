@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -166,40 +166,38 @@ describe('createEslintProvider', () => {
     }
   });
 
-  // Windows runners cannot create a symlink without developer mode; the 8.3 short
-  // spelling of the temp directory covers the same mismatch in manager.test.ts.
-  it.skipIf(process.platform === 'win32')(
-    'lints when the worktree and the file path are spelled differently',
-    async () => {
-      const { root, text } = await fixture();
-      const linked = `${root}-link`;
-      await symlink(root, linked, 'dir');
-      // The editor resolved the file path while the worktree kept its linked spelling.
-      const filePath = join(await realpath(root), 'a.js');
-      try {
-        const runCommand = vi.fn<EslintRunner>(async () => REAL_OUTPUT);
-        const provider = createEslintProvider({
-          resolveCommand: async () => '/usr/bin/eslint',
-          runCommand,
-          platform: 'linux',
-        });
+  it('lints when the worktree and the file path are spelled differently', async () => {
+    const { root, text } = await fixture();
+    const linked = `${root}-link`;
+    // A junction needs no privilege on Windows, so this also covers the 8.3 short
+    // spelling of the temp directory there.
+    await symlink(root, linked, process.platform === 'win32' ? 'junction' : 'dir');
+    // The editor resolved the file path while the worktree kept its linked spelling.
+    const filePath = join(await realpath(root), 'a.js');
+    try {
+      const runCommand = vi.fn<EslintRunner>(async () => REAL_OUTPUT);
+      const provider = createEslintProvider({
+        resolveCommand: async () => '/usr/bin/eslint',
+        runCommand,
+        platform: 'linux',
+      });
 
-        const diagnostics = await provider.diagnosticsFor({
-          worktree: linked,
-          filePath,
-          text,
-        });
+      const diagnostics = await provider.diagnosticsFor({
+        worktree: linked,
+        filePath,
+        text,
+      });
 
-        expect(diagnostics?.[0]?.code).toBe('no-debugger');
-        // The CLI runs in the worktree as its owner named it, with the relative path
-        // taken from the spelling that matched.
-        expect(runCommand).toHaveBeenCalledWith(
-          expect.objectContaining({ cwd: linked, args: expect.arrayContaining(['a.js']) }),
-        );
-      } finally {
-        await rm(linked, { recursive: true, force: true });
-        await rm(root, { recursive: true, force: true });
-      }
-    },
-  );
+      expect(diagnostics?.[0]?.code).toBe('no-debugger');
+      // The CLI runs in the worktree as its owner named it, with the relative path
+      // taken from the spelling that matched.
+      expect(runCommand).toHaveBeenCalledWith(
+        expect.objectContaining({ cwd: linked, args: expect.arrayContaining(['a.js']) }),
+      );
+    } finally {
+      // Unlink the link itself; a recursive remove must never walk into the target.
+      await unlink(linked);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
