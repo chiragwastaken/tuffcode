@@ -1,4 +1,5 @@
 import type { AdapterLogger } from '@tuffcode/contracts';
+import { DEFAULT_IDLE_TIMEOUT_MS, StreamInterrupted, readWithIdleTimeout } from '../stream.js';
 
 const MAX_EVENT_BYTES = 1024 * 1024;
 const LF = String.fromCharCode(10);
@@ -8,6 +9,8 @@ const SEPARATORS = ['\r\n\r\n', '\n\n', '\r\r'] as const;
 export interface SseOptions {
   signal?: AbortSignal;
   logger?: AdapterLogger;
+  /** A read that stays pending this long fails as a dead socket. */
+  idleTimeoutMs?: number;
 }
 
 type ParsedEvent =
@@ -46,6 +49,17 @@ function parseEvent(block: string): ParsedEvent {
   }
 }
 
+/** The provider marks a response finished on the chunk that carries `finish_reason`. */
+function hasFinishReason(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const choices = (value as Record<string, unknown>).choices;
+  if (!Array.isArray(choices)) return false;
+  return choices.some((choice) => {
+    if (typeof choice !== 'object' || choice === null) return false;
+    return typeof (choice as Record<string, unknown>).finish_reason === 'string';
+  });
+}
+
 export async function* streamSse(
   body: ReadableStream<Uint8Array>,
   options: SseOptions = {},
@@ -54,9 +68,11 @@ export async function* streamSse(
   const decoder = new TextDecoder();
   const signal = options.signal;
   const logger = options.logger;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   let buffer = '';
   let overflow = false;
   let finished = false;
+  let terminal = false;
 
   const drain = function* (): Generator<unknown> {
     while (!finished) {
@@ -72,6 +88,7 @@ export async function* streamSse(
       if (parsed.kind === 'invalid') {
         logger?.debug('openai sse payload skipped', { reason: 'invalid json' });
       } else if (parsed.kind === 'data') {
+        if (hasFinishReason(parsed.value)) terminal = true;
         yield parsed.value;
       }
     }
@@ -91,7 +108,9 @@ export async function* streamSse(
   try {
     while (!finished) {
       if (signal?.aborted) return;
-      const chunk = await reader.read();
+      const chunk = await readWithIdleTimeout(reader, idleTimeoutMs, () =>
+        new StreamInterrupted('openai stream idle for ' + String(idleTimeoutMs) + ' ms'),
+      );
       if (chunk.done) break;
       buffer += decoder.decode(chunk.value, { stream: true });
 
@@ -122,8 +141,12 @@ export async function* streamSse(
       if (parsed.kind === 'invalid') {
         logger?.debug('openai sse payload skipped', { reason: 'invalid json' });
       } else if (parsed.kind === 'data') {
+        if (hasFinishReason(parsed.value)) terminal = true;
         yield parsed.value;
       }
+    }
+    if (!finished && !terminal) {
+      throw new StreamInterrupted('openai stream ended before finish_reason');
     }
   } catch (error) {
     if (signal?.aborted) return;
