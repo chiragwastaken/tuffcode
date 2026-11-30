@@ -241,6 +241,7 @@ function fakeRunner(disposed: string[]): Runner {
     },
     disposeAll: async () => undefined,
     recoverOrphanedRuns: () => undefined,
+    serverToolsFor: () => undefined,
   };
 }
 
@@ -298,6 +299,7 @@ function approvalRunner(bus: EventBus, titles: Map<string, string>): Runner {
     disposeThread: async () => undefined,
     disposeAll: async () => undefined,
     recoverOrphanedRuns: () => undefined,
+    serverToolsFor: () => undefined,
   };
 }
 

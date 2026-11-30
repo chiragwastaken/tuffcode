@@ -255,13 +255,13 @@ export const MEMORY_TOOL: ExtraToolSchema = {
 export const CONFIG_TOOL: ExtraToolSchema = {
   name: 'config',
   description:
-    'Change Tuffcode configuration through validated services. JSON strings: capabilities, args, env, secretEnv. Credentials: secret (alias apiKey) for provider.add, token for an http MCP server, secretEnv for a stdio server. OS keychain only, never echoed.',
+    'Change Tuffcode configuration. list returns provider ids, labels and models and MCP server ids, labels and transports. JSON strings: capabilities, args, env, secretEnv. Secrets: secret (alias apiKey), token for http MCP, secretEnv for stdio; OS keychain only, never echoed.',
   parameters: {
     type: 'object',
     properties: {
       action: {
         type: 'string',
-        description: 'provider.add, provider.model.add, mcp.add, settings.set.',
+        description: 'list, provider.add, provider.model.add, mcp.add, settings.set.',
       },
       providerId: {
         type: 'string',
@@ -442,3 +442,28 @@ export const EXTRA_TOOL_SCHEMAS: readonly ExtraToolSchema[] = [
   SKILL_TOOL,
   WEB_FETCH_TOOL,
 ];
+
+/** One function spec in the shape an app-server accepts in `dynamicTools`. */
+export interface ToolFunctionSpec {
+  type: 'function';
+  name: string;
+  description: string;
+  inputSchema: ToolParameters;
+}
+
+/**
+ * Wraps a prompt-owned tool schema as an app-server function spec. The wire name is
+ * camelCase because the Codex app-server deserializes with `rename_all = "camelCase"`.
+ */
+export function toolFunctionSpec(tool: {
+  name: string;
+  description: string;
+  parameters: ToolParameters;
+}): ToolFunctionSpec {
+  return {
+    type: 'function',
+    name: tool.name,
+    description: tool.description,
+    inputSchema: tool.parameters,
+  };
+}

@@ -1,7 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { ServerEvent } from '@tuffcode/contracts';
+import { killProcessTree } from '@tuffcode/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEventBus, type EventBus } from '../events.js';
 import { commandExists } from '../pty/shell.js';
@@ -42,6 +44,42 @@ class FakePty implements LoginPty {
 }
 
 const hasCmd = process.platform === 'win32' && commandExists('cmd.exe');
+
+// The pty group is reaped by the OS on the platform clock, so the cancel test polls the
+// real pid; fake timers cannot drive another process.
+function delay(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+}
+
+async function readPid(path: string): Promise<number> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      const pid = Number.parseInt(readFileSync(path, 'utf8').trim(), 10);
+      if (Number.isInteger(pid)) return pid;
+    } catch {
+      // The shell has not written the pid yet.
+    }
+    if (Date.now() >= deadline) throw new Error(`no pid written to ${path}`);
+    await delay(25);
+  }
+}
+
+async function expectGone(pid: number): Promise<void> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      throw error;
+    }
+    if (Date.now() >= deadline) throw new Error(`process ${String(pid)} is still alive`);
+    await delay(25);
+  }
+}
 
 interface Spawned {
   file: string;
@@ -236,6 +274,54 @@ describe('provider login', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.runIf(process.platform !== 'win32')(
+    'cancel kills the pty process group by default',
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'tuffcode-login-'));
+      const pidFile = join(dir, 'pid');
+      // A detached shell stands in for the pty: node-pty also makes the child a session
+      // leader, so -pid is its process group.
+      const shell = spawn(
+        '/bin/sh',
+        ['-c', `sleep 300 & echo $! > ${JSON.stringify(pidFile)}; sleep 300`],
+        { detached: true, stdio: 'ignore' },
+      );
+      let ptyKilled = false;
+      const pty: LoginPty = {
+        get pid() {
+          return shell.pid ?? 0;
+        },
+        onData() {},
+        onExit() {},
+        kill() {
+          ptyKilled = true;
+        },
+      };
+      const real = createProviderLogins({
+        repos: ctx.repos,
+        bus,
+        resolveCommand: async (name) => (name === 'claude' ? '/bin/true' : null),
+        spawnPty: () => pty,
+      });
+      try {
+        ctx.repos.providers.upsert({
+          id: 'prv_real',
+          kind: 'claude',
+          label: 'Claude',
+          config: {},
+        });
+        const { loginId } = await real.start('prv_real');
+        const grandchild = await readPid(pidFile);
+        await real.cancel(loginId);
+        expect(ptyKilled).toBe(true);
+        await expectGone(grandchild);
+      } finally {
+        killProcessTree(shell.pid ?? 0);
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('rejects a subscription provider whose CLI is missing', async () => {
     ctx.repos.providers.upsert({ id: 'prv_codex', kind: 'codex', label: 'Codex', config: {} });

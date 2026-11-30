@@ -2,18 +2,23 @@ import { randomBytes } from 'node:crypto';
 import {
   client,
   methods,
+  MCP_PROTOCOL_VERSION,
+  McpOverAcpProvider,
   PROTOCOL_VERSION,
   type AgentCapabilities,
   type ClientApp,
   type ClientConnection,
   type InitializeResponse,
+  type McpOutcome,
+  type McpRequestHandler,
+  type McpServerRegistration,
   type NewSessionRequest,
   type PromptResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionUpdate,
   type StopReason,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import type {
   AdapterCapabilities,
   AdapterEvent,
@@ -21,7 +26,18 @@ import type {
   AdapterSession,
   ApprovalChoice,
   TurnContext,
+  TurnToolOptions,
 } from '@tuffcode/contracts';
+import { SUBAGENT_TOOL_NAME } from '@tuffcode/prompt';
+import { z } from 'zod';
+import { isExtraToolName } from '../extra-tools.js';
+import { classifyExtraTool, classifySubagentTool } from '../openai/tools.js';
+import { redactToolInput } from '../redact.js';
+import { profileAllows, resolveChildApproval } from '../tool-policy.js';
+import {
+  TUFFCODE_SERVER_NAME,
+  type TuffcodeToolSpec,
+} from '../tuffcode-tool-specs.js';
 import {
   buildPromptBlocks,
   choosePermissionOption,
@@ -100,7 +116,51 @@ export interface AcpSessionOptions {
    */
   readonly connect: (app: ClientApp) => ClientConnection;
   readonly terminate: () => Promise<void>;
+  /**
+   * The server-owned tools this adapter can execute for a turn, or undefined when the
+   * server gave it no extra tool runner. They are served over MCP once the agent
+   * advertises the ACP MCP transport.
+   */
+  readonly tools?: (ctx: TurnContext) => TuffcodeToolSpec[];
   readonly handshakeTimeoutMs?: number;
+}
+
+/**
+ * Whether the agent advertises the unstable ACP MCP transport. The capability is not
+ * in the stable `McpCapabilities` type, so it is read defensively rather than assumed.
+ */
+function supportsAcpMcp(capabilities: AgentCapabilities | undefined): boolean {
+  const mcp = capabilities?.mcpCapabilities as unknown as Record<string, unknown> | undefined;
+  return mcp?.['acp'] === true;
+}
+
+/** The harness tool a child profile should be asked about, by ACP tool kind. */
+function childProfileName(kind: string | null | undefined): string | null {
+  switch (kind) {
+    case 'edit':
+    case 'delete':
+    case 'move':
+      return 'edit';
+    case 'execute':
+      return 'bash';
+    case 'fetch':
+      return 'web_fetch';
+    case 'read':
+    case 'search':
+    case 'think':
+      return 'read';
+    default:
+      return null;
+  }
+}
+
+/** One spec as an MCP `tools/list` result shows it. */
+function toolDefinition(spec: TuffcodeToolSpec): Record<string, unknown> {
+  return {
+    name: spec.name,
+    description: spec.description,
+    inputSchema: z.toJSONSchema(z.object(spec.schema)),
+  };
 }
 
 function errorMessage(error: unknown): string {
@@ -137,6 +197,11 @@ class AcpSession implements AdapterSession {
     models: false,
   };
   private readonly localId = `acp_${randomBytes(8).toString('hex')}`;
+  /** Serves Tuffcode's server tools to the agent over the ACP connection. */
+  private readonly mcp: McpOverAcpProvider | null;
+  private mcpRegistration: McpServerRegistration | null = null;
+  /** The turn that created the session; tool calls outside a turn fall back to it. */
+  private mcpCtx: TurnContext | null = null;
   private connection: ClientConnection | null = null;
   private sessionId: string | null = null;
   private sessionCwd: string | null = null;
@@ -146,10 +211,11 @@ class AcpSession implements AdapterSession {
   private translation: TranslationState = emptyTranslationState;
   private disposed = false;
 
-  constructor(options: AcpSessionOptions) {
+  constructor(options: AcpSessionOptions, mcp: McpOverAcpProvider | null) {
     this.options = options;
     this.providerId = options.providerId;
     this.logger = options.logger;
+    this.mcp = mcp;
   }
 
   get id(): string {
@@ -158,6 +224,148 @@ class AcpSession implements AdapterSession {
 
   get capabilities(): AdapterCapabilities {
     return this.capabilitiesValue;
+  }
+
+  /**
+   * The server tools this session can execute. A vendor agent only reaches them when
+   * it advertises the ACP MCP transport, so the prompt never names one it cannot call.
+   */
+  get serverTools(): TurnToolOptions {
+    const extra = this.options.tools !== undefined && supportsAcpMcp(this.agentCapabilities);
+    return { subagent: false, extra, todo: extra, skill: extra, webFetch: extra, mcp: extra };
+  }
+
+  /** Serves `server/discover`, `tools/list` and `tools/call` from the shared specs. */
+  private readonly handleMcpRequest: McpRequestHandler = async (operation) => {
+    const ctx = this.active?.ctx ?? this.mcpCtx;
+    const specs = ctx === null ? [] : (this.options.tools?.(ctx) ?? []);
+    if (operation.method === 'server/discover') {
+      return {
+        result: {
+          resultType: 'complete',
+          supportedVersions: [MCP_PROTOCOL_VERSION],
+          capabilities: { tools: {} },
+          _meta: {
+            'io.modelcontextprotocol/serverInfo': {
+              name: TUFFCODE_SERVER_NAME,
+              version: '1.0.0',
+            },
+          },
+        },
+      };
+    }
+    if (operation.method === 'tools/list') {
+      return { result: { resultType: 'complete', tools: specs.map(toolDefinition) } };
+    }
+    if (operation.method === 'tools/call') {
+      return this.callMcpTool(specs, operation.params, ctx, operation.requestId);
+    }
+    return { error: { code: -32601, message: `method not supported: ${operation.method}` } };
+  };
+
+  /** A tool failure the agent reads as text, never a transport error. */
+  private toolError(text: string): McpOutcome {
+    return {
+      result: {
+        resultType: 'complete',
+        content: [{ type: 'text', text }],
+        isError: true,
+      },
+    };
+  }
+
+  /** Runs one tool call in this process, through the same specs the harness uses. */
+  private async callMcpTool(
+    specs: readonly TuffcodeToolSpec[],
+    params: Record<string, unknown> | undefined,
+    ctx: TurnContext | null,
+    requestId: string,
+  ): Promise<McpOutcome> {
+    const name = params?.['name'];
+    if (typeof name !== 'string') {
+      return { error: { code: -32602, message: 'tools/call requires a tool name' } };
+    }
+    const spec = specs.find((entry) => entry.name === name);
+    if (spec === undefined) {
+      return { error: { code: -32602, message: `unknown tool: ${name}` } };
+    }
+    if (ctx === null) {
+      return this.toolError('no active turn for this tool call');
+    }
+    const raw = params?.['arguments'];
+    const args =
+      typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : {};
+    // Both rules apply, profile first: a profile that forbids a tool refuses whatever
+    // the permission mode says, and read-only refuses whatever the profile says.
+    if (ctx.toolProfile !== undefined) {
+      const verdict = profileAllows(name, args, ctx.toolProfile, ctx.cwd);
+      if (!verdict.allowed) {
+        return this.toolError(verdict.reason);
+      }
+    }
+    let decision =
+      name === SUBAGENT_TOOL_NAME
+        ? classifySubagentTool(ctx.permissionMode, args)
+        : isExtraToolName(name)
+          ? classifyExtraTool(name, args, ctx.permissionMode)
+          : 'deny';
+    // A child has no approval surface. accept-edits and full-auto already grant the
+    // call, ask fails closed with the tool named, and read-only denied above.
+    if (ctx.toolProfile !== undefined) {
+      const resolved = resolveChildApproval(decision, ctx.permissionMode, name);
+      decision = resolved.decision;
+      if (decision === 'deny') {
+        return this.toolError(
+          resolved.reason ?? `tool is not allowed in ${ctx.permissionMode} mode`,
+        );
+      }
+    }
+    if (decision === 'deny') {
+      return this.toolError(`tool is not allowed in ${ctx.permissionMode} mode`);
+    }
+    if (decision === 'approve') {
+      const turn = this.active;
+      if (turn === null) {
+        return this.toolError('approval is not available outside a turn');
+      }
+      const approvalId = `apr_${randomBytes(8).toString('hex')}`;
+      const choice = await this.askApproval(turn, {
+        type: 'approval.requested',
+        turnId: ctx.turnId,
+        approvalId,
+        toolCallId: requestId,
+        name,
+        input: redactToolInput(args),
+      });
+      if (ctx.signal.aborted) {
+        return this.toolError('[interrupted]');
+      }
+      if (choice === 'deny') {
+        return this.toolError('denied by user');
+      }
+    }
+    const result = await spec.run(args);
+    return {
+      result: {
+        resultType: 'complete',
+        content: result.content,
+        ...(result.isError === true ? { isError: true } : {}),
+      },
+    };
+  }
+
+  /** Queues one approval event and waits for the matching `approve` call. */
+  private askApproval(
+    turn: ActiveTurn,
+    event: Extract<AdapterEvent, { type: 'approval.requested' }>,
+  ): Promise<ApprovalChoice> {
+    const decision = new Promise<ApprovalChoice>((resolve) => {
+      turn.approvals.set(event.approvalId, resolve);
+    });
+    turn.queue.push({ kind: 'approval', event });
+    return decision;
   }
 
   attach(connection: ClientConnection): void {
@@ -187,33 +395,67 @@ class AcpSession implements AdapterSession {
     this.active?.queue.push({ kind: 'update', update });
   }
 
+  /** A permission decision as an ACP response, with an optional reason in `_meta`. */
+  private permissionResponse(
+    request: RequestPermissionRequest,
+    choice: 'allow' | 'deny',
+    reason?: string,
+  ): RequestPermissionResponse {
+    const option = choosePermissionOption(request.options, choice);
+    const outcome = option
+      ? ({ outcome: 'selected', optionId: option.optionId } as const)
+      : ({ outcome: 'cancelled' } as const);
+    return reason === undefined ? { outcome } : { outcome, _meta: { reason } };
+  }
+
   async onPermissionRequest(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     const turn = this.active;
     if (!turn || request.sessionId !== this.sessionId) {
       return { outcome: { outcome: 'cancelled' } };
     }
-    const verdict = decidePermission(turn.ctx.permissionMode, request.toolCall.kind);
-    if (verdict !== 'ask') {
-      const option = choosePermissionOption(
-        request.options,
-        verdict === 'allow' ? 'allow' : 'deny',
+    const { ctx } = turn;
+    const verdict = decidePermission(ctx.permissionMode, request.toolCall.kind);
+    if (ctx.toolProfile !== undefined) {
+      // A child gets the same rule as its MCP tool calls: profile first, then the
+      // effect mapping, and never an approval event nothing can answer.
+      const raw = request.toolCall.rawInput;
+      const input =
+        typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const profileName = childProfileName(request.toolCall.kind);
+      if (profileName !== null) {
+        const allowed = profileAllows(profileName, input, ctx.toolProfile, ctx.cwd);
+        if (!allowed.allowed) {
+          return this.permissionResponse(request, 'deny', allowed.reason);
+        }
+      }
+      const displayName =
+        request.toolCall.name ?? request.toolCall.title ?? request.toolCall.kind ?? 'tool';
+      const effectName =
+        profileName === 'edit' ? 'edit' : displayName;
+      const resolved = resolveChildApproval(
+        verdict === 'ask' ? 'approve' : verdict,
+        ctx.permissionMode,
+        effectName,
       );
-      return option
-        ? { outcome: { outcome: 'selected', optionId: option.optionId } }
-        : { outcome: { outcome: 'cancelled' } };
+      if (resolved.decision === 'deny') {
+        return this.permissionResponse(
+          request,
+          'deny',
+          resolved.reason ?? `tool is not allowed in ${ctx.permissionMode} mode`,
+        );
+      }
+      return this.permissionResponse(request, 'allow');
+    }
+    if (verdict !== 'ask') {
+      return this.permissionResponse(request, verdict === 'allow' ? 'allow' : 'deny');
     }
 
     const approvalId = `appr_${randomBytes(8).toString('hex')}`;
     const event = translatePermissionRequest(request, turn.turnId, approvalId);
-    const decision = new Promise<ApprovalChoice>((resolve) => {
-      turn.approvals.set(approvalId, resolve);
-    });
-    turn.queue.push({ kind: 'approval', event });
-    const choice = await decision;
-    const option = choosePermissionOption(request.options, choice);
-    return option
-      ? { outcome: { outcome: 'selected', optionId: option.optionId } }
-      : { outcome: { outcome: 'cancelled' } };
+    const choice = await this.askApproval(turn, event as Extract<AdapterEvent, { type: 'approval.requested' }>);
+    return this.permissionResponse(request, choice === 'deny' ? 'deny' : 'allow');
   }
 
   approve(approvalId: string, decision: ApprovalChoice): void {
@@ -262,6 +504,11 @@ class AcpSession implements AdapterSession {
       return;
     }
     this.disposed = true;
+    const registration = this.mcpRegistration;
+    this.mcpRegistration = null;
+    if (registration !== null) {
+      await registration.dispose().catch(() => undefined);
+    }
     const turn = this.active;
     this.active = null;
     if (turn) {
@@ -289,7 +536,23 @@ class AcpSession implements AdapterSession {
     if (!connection) {
       throw new Error('ACP connection is not open');
     }
-    const request: NewSessionRequest = { cwd: ctx.cwd, mcpServers: [] };
+    // Register before session/new: the agent may list tools as soon as it connects,
+    // and the declaration must already be live when the session names it.
+    if (this.mcp !== null && this.mcpRegistration === null && this.serverTools.extra) {
+      this.mcpCtx = ctx;
+      this.mcpRegistration = this.mcp.registerServer(connection.agent, {
+        name: TUFFCODE_SERVER_NAME,
+        handler: this.handleMcpRequest,
+      });
+    }
+    const mcpServers: NewSessionRequest['mcpServers'] = [];
+    if (this.mcpRegistration !== null) {
+      // The acp transport is unstable and absent from the stable `McpServer` union.
+      mcpServers.push(
+        this.mcpRegistration.declaration as unknown as NewSessionRequest['mcpServers'][number],
+      );
+    }
+    const request: NewSessionRequest = { cwd: ctx.cwd, mcpServers };
     if (ctx.systemPrompt !== '' && this.agentCapabilities?.sessionCapabilities?.systemPrompt) {
       request.systemPrompt = {
         mode: 'append',
@@ -451,7 +714,8 @@ class AcpSession implements AdapterSession {
  * `send`, because the contract supplies `cwd` per turn.
  */
 export async function openAcpSession(options: AcpSessionOptions): Promise<AdapterSession> {
-  const state = new AcpSession(options);
+  const mcp = options.tools === undefined ? null : new McpOverAcpProvider();
+  const state = new AcpSession(options, mcp);
   const app = client({ name: 'Tuffcode' });
   app.onNotification(methods.client.session.update, ({ params }) => {
     state.onUpdate(params.sessionId, params.update);
@@ -459,6 +723,9 @@ export async function openAcpSession(options: AcpSessionOptions): Promise<Adapte
   app.onRequest(methods.client.session.requestPermission, ({ params }) =>
     state.onPermissionRequest(params),
   );
+  if (mcp !== null) {
+    app.onRequest(methods.client.mcp.message, mcp.handleRequest);
+  }
 
   const connection = options.connect(app);
   state.attach(connection);

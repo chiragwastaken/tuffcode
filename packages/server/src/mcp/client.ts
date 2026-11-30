@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { McpServer, McpTool } from '@tuffcode/contracts';
+import { killProcessTree, processTreeSpawnOptions } from '@tuffcode/shared';
 import { z } from 'zod';
 
 /**
@@ -58,6 +59,8 @@ export interface McpSpawnOptions {
   cwd?: string;
   windowsHide: boolean;
   stdio: ['pipe', 'pipe', 'pipe'];
+  /** Posix only: puts the server in its own process group so close can kill its tree. */
+  detached?: boolean;
 }
 
 /** Test seam: production uses `spawn`; tests pass a fake child. */
@@ -134,32 +137,6 @@ export function parseCallResult(raw: unknown): string {
   return capResult(parts.join(''));
 }
 
-/**
- * Kills the whole child tree on Windows, where `kill()` leaves grandchildren such as
- * a wrapper script's real server running; every other platform gets a plain kill.
- * Neither path may throw: shutdown runs from exit handlers and from `close()`.
- */
-function killChild(child: McpChild, platform: NodeJS.Platform): void {
-  const pid = child.pid;
-  if (platform === 'win32' && typeof pid === 'number') {
-    try {
-      const taskkill = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-        windowsHide: true,
-      });
-      taskkill.on('error', () => undefined);
-      taskkill.unref();
-      return;
-    } catch {
-      // taskkill missing or unrunnable: fall through to the direct kill.
-    }
-  }
-  try {
-    child.kill();
-  } catch {
-    // A child that already exited throws here; close must never surface it.
-  }
-}
-
 export function createMcpClient(server: McpServer, options: McpClientOptions = {}): McpClient {
   const timeoutMs = options.timeoutMs ?? DEFAULT_MCP_TIMEOUT_MS;
   const spawnFn = options.spawnFn ?? defaultSpawn;
@@ -169,6 +146,7 @@ export function createMcpClient(server: McpServer, options: McpClientOptions = {
     ...(server.cwd === null ? {} : { cwd: server.cwd }),
     windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
+    ...processTreeSpawnOptions(platform),
   });
 
   const pending = new Map<number, PendingRequest>();
@@ -198,7 +176,7 @@ export function createMcpClient(server: McpServer, options: McpClientOptions = {
     if (closed) return;
     closed = true;
     rejectPending(message);
-    killChild(child, platform);
+    killProcessTree(child, platform);
   }
 
   function write(value: Record<string, unknown>): void {
