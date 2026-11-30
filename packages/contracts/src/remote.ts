@@ -37,6 +37,26 @@ export const DEFAULT_REMOTE_SETTINGS: RemoteSettings = {
   allowInsecureLan: false,
 };
 
+/**
+ * How a discovered address can be used. `tailscale` is the CGNAT range or an interface
+ * named for Tailscale; `virtual` is a container, VM or tunnel bridge that a phone on the
+ * network cannot reach.
+ */
+export const BindInterfaceClassSchema = z.enum(['lan', 'loopback', 'tailscale', 'virtual']);
+export type BindInterfaceClass = z.infer<typeof BindInterfaceClassSchema>;
+
+/** One address the remote listener can bind, as the settings UI offers it. */
+export const BindCandidateSchema = z.object({
+  name: z.string().min(1),
+  address: z.string().min(1),
+  family: z.enum(['IPv4', 'IPv6']),
+  class: BindInterfaceClassSchema,
+});
+export type BindCandidate = z.infer<typeof BindCandidateSchema>;
+
+export const BindCandidateListSchema = z.object({ candidates: BindCandidateSchema.array() });
+export type BindCandidateList = z.infer<typeof BindCandidateListSchema>;
+
 /** Name of the cookie that carries a paired device session. */
 export const REMOTE_SESSION_COOKIE = 'tuffcode_session';
 
@@ -89,7 +109,17 @@ export const RemoteSessionViewSchema = z.object({
 });
 export type RemoteSessionView = z.infer<typeof RemoteSessionViewSchema>;
 
-export const PairClaimResultSchema = z.object({ session: RemoteSessionViewSchema });
+/**
+ * Names the server a client reached, not the caller. The id is generated once per
+ * database, so re-pairing or restarting the server does not change it.
+ */
+export const DeviceIdentitySchema = z.object({ deviceId: z.string() });
+export type DeviceIdentity = z.infer<typeof DeviceIdentitySchema>;
+
+export const PairClaimResultSchema = z.object({
+  session: RemoteSessionViewSchema,
+  deviceId: z.string(),
+});
 export type PairClaimResult = z.infer<typeof PairClaimResultSchema>;
 
 export const RemoteSessionListSchema = z.object({ sessions: RemoteSessionViewSchema.array() });

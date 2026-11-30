@@ -5,6 +5,7 @@ import {
   PairClaimResultSchema,
   PairCreateResultSchema,
   REMOTE_SESSION_COOKIE,
+  type RemoteSettings,
 } from '@tuffcode/contracts';
 import { tokenPath } from '@tuffcode/shared';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -162,7 +163,10 @@ describe('websocket transport', () => {
     env = undefined;
   });
 
-  async function boot(remoteEnabled = false): Promise<RunningServer> {
+  async function boot(
+    remoteEnabled = false,
+    overrides: Partial<RemoteSettings> = {},
+  ): Promise<RunningServer> {
     env = createTempEnv();
     running = await startServer({
       version: '1.2.3',
@@ -175,6 +179,7 @@ describe('websocket transport', () => {
             port: 0,
             publicUrl: 'http://192.168.1.20:4310',
             allowedOrigins: [],
+            ...overrides,
           }
         : undefined,
     });
@@ -321,6 +326,25 @@ describe('websocket transport', () => {
     sockets.push(socket);
     const response = await rpc(socket, 'req-lan', 'app.health', {});
     expect(response.ok).toBe(true);
+  });
+
+  it('accepts the published pairing host on the upgrade and refuses its neighbours', async () => {
+    const server = await boot(true, { publicUrl: 'https://phone.example.ts.net' });
+    const token = await pairDevice(server);
+    const accepted = await rawUpgradeStatus(remotePortOf(server), {
+      Host: 'phone.example.ts.net',
+      Origin: 'https://phone.example.ts.net',
+      Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+    });
+    expect(accepted).toBe(101);
+    for (const host of ['other.example.ts.net', 'evil-phone.example.ts.net']) {
+      const status = await rawUpgradeStatus(remotePortOf(server), {
+        Host: host,
+        Origin: `https://${host}`,
+        Cookie: `${REMOTE_SESSION_COOKIE}=${token}`,
+      });
+      expect(status).toBe(403);
+    }
   });
 
   it('revokes a cookie session when the file token rotates', async () => {
