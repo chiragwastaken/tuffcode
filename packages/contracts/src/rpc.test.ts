@@ -361,6 +361,7 @@ const adapterEvents: AdapterEvent[] = [
   },
   { type: 'turn.started', turnId: 'turn-1' },
   { type: 'text.delta', turnId: 'turn-1', text: 'hello' },
+  { type: 'text.reset', turnId: 'turn-1' },
   { type: 'reasoning.delta', turnId: 'turn-1', text: 'thinking' },
   {
     type: 'tool.started',

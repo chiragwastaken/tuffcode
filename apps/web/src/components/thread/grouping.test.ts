@@ -56,6 +56,39 @@ function persisted(
 }
 
 describe('groupTimeline', () => {
+  it('drops a failed attempt so a restarted reply renders once', () => {
+    // What the runner persists after the restart: the successful attempt only.
+    const persistedAnswer = 'full answer';
+    const items = groupTimeline({
+      events: [
+        event(1, { type: 'turn.started', turnId: 'turn-1' }),
+        event(2, { type: 'text.delta', turnId: 'turn-1', text: 'partial prefix ' }),
+        event(3, { type: 'text.reset', turnId: 'turn-1' }),
+        event(4, { type: 'notice', message: 'retrying', tone: 'warning' }),
+        event(5, { type: 'text.delta', turnId: 'turn-1', text: persistedAnswer }),
+        event(6, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }),
+      ],
+      messages: [
+        persisted(
+          'msg_turn-1_assistant',
+          'assistant',
+          persistedAnswer,
+          '2026-01-01T00:00:01.000Z',
+        ),
+      ],
+      userMessages: [],
+      approvals: {},
+    });
+
+    const assistants = items.filter((item) => item.kind === 'assistant');
+    expect(assistants).toHaveLength(1);
+    expect(assistants[0]).toMatchObject({
+      kind: 'assistant',
+      text: persistedAnswer,
+      streaming: false,
+    });
+  });
+
   it('places a sent user message before its turn and merges text deltas into one assistant row', () => {
     const items = groupTimeline({
       events: [

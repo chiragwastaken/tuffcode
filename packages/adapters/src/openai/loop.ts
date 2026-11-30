@@ -458,6 +458,9 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
                 attempt: streamAttempt,
                 reason: errorMessage(error),
               });
+              // The retry re-streams the whole reply; drop the prefix this attempt
+              // already showed so the transcript holds one answer, not two.
+              yield { type: 'text.reset', turnId };
               yield {
                 type: 'notice',
                 message:

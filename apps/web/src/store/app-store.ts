@@ -40,6 +40,7 @@ export function isTerminalSubagentStatus(status: SubagentStatus): boolean {
 const STRUCTURAL_EVENT_TYPES: Record<string, true> = {
   'turn.started': true,
   'turn.finished': true,
+  'text.reset': true,
   'tool.started': true,
   'tool.finished': true,
   'approval.requested': true,

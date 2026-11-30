@@ -177,6 +177,12 @@ function createChildTurnRunner(deps: { bus: EventBus; runner: Runner }) {
         buffer += payload.text;
         return;
       }
+      // A restarted request re-streams the whole reply; the failed attempt's text
+      // must not reach the parent alongside the answer.
+      if (payload.type === 'text.reset') {
+        buffer = '';
+        return;
+      }
       // The adapter reports a provider failure as an `error` frame, not a rejection;
       // keeping its text is what makes a failed child actionable for the parent.
       if (payload.type === 'error') {
