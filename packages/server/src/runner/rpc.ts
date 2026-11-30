@@ -21,6 +21,23 @@ export function createRunnerHandlers(deps: RunnerHandlerDeps): RpcHandlers {
     await deps.runner.interrupt(id);
     return {};
   });
+  handlers.set('threads.sendNow', async (params) => {
+    const { id } = params as RpcParams<'threads.sendNow'>;
+    return deps.runner.sendNow(id);
+  });
+  handlers.set('threads.steer', (params) => {
+    const { id, turnId, text } = params as RpcParams<'threads.steer'>;
+    return deps.runner.steer(id, turnId, text);
+  });
+  handlers.set('threads.steerCancel', (params) => {
+    const { id, turnId, steerId } = params as RpcParams<'threads.steerCancel'>;
+    deps.runner.steerCancel(id, turnId, steerId);
+    return {};
+  });
+  handlers.set('threads.active', (params) => {
+    const { threadId } = params as RpcParams<'threads.active'>;
+    return { turnId: deps.runner.activeTurn(threadId) };
+  });
   handlers.set('threads.approve', async (params) => {
     const { threadId, approvalId, decision } = params as RpcParams<'threads.approve'>;
     await deps.runner.approve(threadId, approvalId, decision);

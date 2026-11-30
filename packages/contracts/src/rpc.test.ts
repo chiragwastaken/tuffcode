@@ -386,6 +386,8 @@ const adapterEvents: AdapterEvent[] = [
     input: { path: 'a.txt' },
   },
   { type: 'usage', turnId: 'turn-1', inputTokens: 100, outputTokens: 20, costUsd: 0.01 },
+  { type: 'steer.accepted', turnId: 'turn-1', steerId: 'str-1', text: 'focus on tests' },
+  { type: 'steer.cancelled', turnId: 'turn-1', steerId: 'str-1' },
   { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' },
   { type: 'error', message: 'rate limited', retryable: true },
   { type: 'session.ended', reason: 'disposed' },
@@ -521,7 +523,17 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     },
     result: { turnId: 'turn-1' },
   },
+  'threads.sendNow': { params: { id: 't1' }, result: { turnId: 'turn-1' } },
   'threads.interrupt': { params: { id: 't1' }, result: {} },
+  'threads.steer': {
+    params: { id: 't1', turnId: 'turn-1', text: 'also check the docs' },
+    result: { accepted: true, turnId: 'turn-1', steerId: 'str-1' },
+  },
+  'threads.steerCancel': {
+    params: { id: 't1', turnId: 'turn-1', steerId: 'str-1' },
+    result: {},
+  },
+  'threads.active': { params: { threadId: 't1' }, result: { turnId: 'turn-1' } },
   'threads.approve': {
     params: { threadId: 't1', approvalId: 'ap1', decision: 'allow-thread' },
     result: {},
@@ -982,6 +994,7 @@ const expectedMethods: RpcMethod[] = [
   'terminal.input',
   'terminal.open',
   'terminal.resize',
+  'threads.active',
   'threads.approve',
   'threads.context',
   'threads.create',
@@ -993,6 +1006,9 @@ const expectedMethods: RpcMethod[] = [
   'threads.list',
   'threads.search',
   'threads.send',
+  'threads.sendNow',
+  'threads.steer',
+  'threads.steerCancel',
   'threads.update',
   'todos.get',
   'usage.get',
@@ -1056,7 +1072,7 @@ describe('protocol envelope', () => {
     );
   });
 
-  it('exposes exactly the seven error codes', () => {
+  it('exposes exactly the eleven error codes', () => {
     expect(RpcErrorCodeSchema.options).toEqual([
       'unauthorized',
       'bad-request',
@@ -1065,6 +1081,10 @@ describe('protocol envelope', () => {
       'provider-unavailable',
       'permission-denied',
       'internal',
+      'no-active-turn',
+      'turn-mismatch',
+      'not-steerable',
+      'steer-limit',
     ]);
   });
 });
@@ -1074,8 +1094,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 103 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(103);
+  it('exposes exactly 107 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(107);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);
@@ -1409,6 +1429,11 @@ describe('rpc methods', () => {
         'result',
         { usedTokens: 1, maxTokens: 200000, percent: 0.5, limitSource: 'guess', segments: [] },
       ],
+      ['threads.steer', 'params', { id: 't1', text: 'missing turn' }],
+      ['threads.steer', 'params', { id: 't1', turnId: 'turn-1', text: '' }],
+      ['threads.steer', 'result', { accepted: false, turnId: 'turn-1', steerId: 'str-1' }],
+      ['threads.steerCancel', 'params', { id: 't1', steerId: 'str-1' }],
+      ['threads.active', 'result', { turnId: 7 }],
     ];
 
     for (const [method, side, value] of cases) {
@@ -1418,6 +1443,20 @@ describe('rpc methods', () => {
 
   it('keeps params and results typed for callers', () => {
     const sendParams: RpcParams<'threads.send'> = { id: 't1', text: 'hello' };
+    const steerParams: RpcParams<'threads.steer'> = {
+      id: 't1',
+      turnId: 'turn-1',
+      text: 'also check the docs',
+    };
+    const steerResult: RpcResult<'threads.steer'> = {
+      accepted: true,
+      turnId: 'turn-1',
+      steerId: 'str-1',
+    };
+    const active: RpcResult<'threads.active'> = { turnId: null };
+    expect(steerParams.turnId).toBe('turn-1');
+    expect(steerResult.accepted).toBe(true);
+    expect(active.turnId).toBeNull();
     const health: RpcResult<'app.health'> = {
       version: '0.0.0',
       pid: 1,
