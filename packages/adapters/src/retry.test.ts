@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_MAX_ATTEMPTS,
+  MIN_ATTEMPTS,
   RetryBudget,
   attemptCount,
   classifyError,
@@ -24,15 +25,26 @@ function transport(code: string, name = 'TypeError'): Error {
 }
 
 describe('RetryBudget', () => {
-  it('allows nine retries so one request tops out at ten attempts', () => {
+  it('gives every request three attempts and holds nine extra retries', () => {
     const budget = new RetryBudget();
     expect(budget.maxAttempts).toBe(DEFAULT_MAX_ATTEMPTS);
+    expect(budget.minAttempts).toBe(MIN_ATTEMPTS);
+    expect(budget.extraRetriesLeft).toBe(9);
     for (let retry = 1; retry <= 9; retry += 1) {
-      expect(budget.spend()).toBe(true);
+      expect(budget.spendExtra()).toBe(true);
     }
-    expect(budget.spend()).toBe(false);
-    expect(budget.retriesSpent).toBe(9);
-    expect(budget.attemptsLeft).toBe(1);
+    expect(budget.spendExtra()).toBe(false);
+    expect(budget.extraRetriesSpent).toBe(9);
+    expect(budget.extraRetriesLeft).toBe(0);
+  });
+
+  it('keeps the floor inside a tiny budget', () => {
+    const budget = new RetryBudget(2);
+    expect(budget.minAttempts).toBe(2);
+    expect(budget.maxAttempts).toBe(2);
+    expect(budget.extraRetriesLeft).toBe(1);
+    expect(budget.spendExtra()).toBe(true);
+    expect(budget.spendExtra()).toBe(false);
   });
 
   it('rejects a budget that cannot make one attempt', () => {
@@ -196,11 +208,11 @@ describe('runWithRetry', () => {
       }),
     ).rejects.toThrow('bad request');
     expect(calls).toBe(1);
-    expect(budget.retriesSpent).toBe(0);
+    expect(budget.extraRetriesSpent).toBe(0);
   });
 
-  it('shares one budget between two request chains', async () => {
-    const budget = new RetryBudget(4);
+  it('lets one request reach ten attempts when the pool is full', async () => {
+    const budget = new RetryBudget();
     let calls = 0;
     const failing: RetryFailure = {
       retryable: true,
@@ -212,25 +224,70 @@ describe('runWithRetry', () => {
         { budget, sleep: async () => {}, logger, label: 'test', random: () => 0 },
         async () => {
           calls += 1;
-          return calls < 4 ? { ok: false, failure: failing } : { ok: true, value: 'first' };
+          return { ok: false, failure: failing };
         },
       ),
-    ).resolves.toBe('first');
-    expect(calls).toBe(4);
-    expect(budget.retriesSpent).toBe(3);
+    ).rejects.toThrow('gave up after 10 attempts');
+    expect(calls).toBe(10);
+    expect(budget.extraRetriesSpent).toBe(7);
+  });
 
-    let restarted = 0;
+  it('gives a late request three attempts when the pool is exhausted', async () => {
+    const budget = new RetryBudget();
+    const failing: RetryFailure = {
+      retryable: true,
+      className: 'server',
+      terminal: (attempts) => new Error('gave up after ' + attemptCount(attempts)),
+    };
+    const runOnce = async (): Promise<number> => {
+      let calls = 0;
+      await expect(
+        runWithRetry(
+          { budget, sleep: async () => {}, logger, label: 'test', random: () => 0 },
+          async () => {
+            calls += 1;
+            return { ok: false, failure: failing };
+          },
+        ),
+      ).rejects.toThrow();
+      return calls;
+    };
+    // The first request drains seven extras, the second spends the last two.
+    expect(await runOnce()).toBe(10);
+    expect(await runOnce()).toBe(5);
+    expect(budget.extraRetriesSpent).toBe(9);
+    // The pool is gone, but the floor is still there.
     await expect(
       runWithRetry(
         { budget, sleep: async () => {}, logger, label: 'test', random: () => 0 },
         async () => {
-          restarted += 1;
           return { ok: false, failure: failing };
         },
       ),
-    ).rejects.toThrow('gave up after 1 attempt');
-    expect(restarted).toBe(1);
-    expect(budget.retriesSpent).toBe(3);
+    ).rejects.toThrow('gave up after 3 attempts');
+  });
+
+  it('caps a 60 step turn at three attempts per request plus the pool', async () => {
+    const budget = new RetryBudget();
+    let calls = 0;
+    const failing: RetryFailure = {
+      retryable: true,
+      className: 'server',
+      terminal: (attempts) => new Error('gave up after ' + attemptCount(attempts)),
+    };
+    for (let step = 0; step < 60; step += 1) {
+      await expect(
+        runWithRetry(
+          { budget, sleep: async () => {}, logger, label: 'test', random: () => 0 },
+          async () => {
+            calls += 1;
+            return { ok: false, failure: failing };
+          },
+        ),
+      ).rejects.toThrow();
+    }
+    expect(calls).toBe(3 * 60 + 9);
+    expect(budget.extraRetriesSpent).toBe(9);
   });
 
   it('honours the server wait before the next attempt', async () => {

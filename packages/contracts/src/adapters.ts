@@ -51,15 +51,16 @@ export interface TurnContext {
 
 /**
  * A per-turn retry allowance shared by every provider request the turn makes.
- * `maxAttempts` is the total attempts one request may reach; the first attempt of
- * each request is free, so a turn with many tool steps still runs while the retries
- * it can spend stay bounded.
+ * Every request gets `minAttempts` attempts even when the pool is empty; retries
+ * above that floor draw from a shared pool, so a long turn cannot fan out into
+ * hundreds of calls.
  */
 export interface TurnRetryBudget {
   readonly maxAttempts: number;
-  readonly retriesSpent: number;
-  readonly attemptsLeft: number;
-  spend(): boolean;
+  readonly minAttempts: number;
+  readonly extraRetriesSpent: number;
+  readonly extraRetriesLeft: number;
+  spendExtra(): boolean;
 }
 
 /** One attachment as an adapter receives it, with the source already resolved. */

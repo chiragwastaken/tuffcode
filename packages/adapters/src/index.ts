@@ -12,6 +12,7 @@ export { createCodexAdapter } from './codex/index.js';
 export type { ExtraToolName, ExtraToolRunner } from './extra-tools.js';
 export {
   DEFAULT_MAX_ATTEMPTS,
+  MIN_ATTEMPTS,
   RetryBudget,
   attemptCount,
   classifyError,
