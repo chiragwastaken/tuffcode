@@ -81,6 +81,9 @@ let bootstrap: BootstrapInfo | null = null;
 let isQuitting = false;
 
 app.setName('Tuffcode');
+// Linux associates the window with its .desktop entry through this name, which must
+// match electron-builder's desktopName and land before `ready`.
+if (process.platform === 'linux') app.setDesktopName('tuffcode.desktop');
 
 // The single-instance lock is keyed on `userData`, so an override has to land before
 // `requestSingleInstanceLock()` below. Tests and parallel worktrees set this to a temp
@@ -97,14 +100,29 @@ function rendererIndexFile(): string {
     : resolve(app.getAppPath(), '../web/dist/index.html');
 }
 
+/**
+ * Linux window icon: the dev tree keeps the PNG in resources, and a packaged build may
+ * carry a copy beside the app resources. Windows keeps using the ICO from packaging.
+ */
+function linuxWindowIcon(): string | undefined {
+  if (process.platform !== 'linux') return undefined;
+  const candidates = [
+    join(currentDir, '../../resources/icon.png'),
+    join(process.resourcesPath, 'icon.png'),
+  ];
+  return candidates.find((path) => existsSync(path));
+}
+
 function createWindow(theme: ResolvedTheme): BrowserWindow {
   const { backgroundColor, titleBarOverlay } = windowChromeOptions(theme);
+  const icon = linuxWindowIcon();
   const window = new BrowserWindow({
     width: 1100,
     height: 780,
     minWidth: 400,
     minHeight: 360,
     backgroundColor,
+    ...(icon === undefined ? {} : { icon }),
     show: false,
     titleBarStyle: 'hidden',
     titleBarOverlay,
