@@ -22,6 +22,7 @@ import {
   streamAnthropicSse,
 } from './client.js';
 import {
+  approvalInputFor,
   classifyExtraTool,
   classifySubagentTool,
   classifyTool,
@@ -665,7 +666,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
               approvalId,
               toolCallId,
               name: call.name,
-              input: redactToolInput(plan.args),
+              input: redactToolInput(approvalInputFor(call.name, plan.args, toolOptions)),
             };
             const choice = await pending;
             if (signal.aborted) {

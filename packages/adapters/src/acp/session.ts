@@ -232,7 +232,15 @@ class AcpSession implements AdapterSession {
    */
   get serverTools(): TurnToolOptions {
     const extra = this.options.tools !== undefined && supportsAcpMcp(this.agentCapabilities);
-    return { subagent: false, extra, todo: extra, skill: extra, webFetch: extra, mcp: extra };
+    return {
+      subagent: false,
+      extra,
+      todo: extra,
+      skill: extra,
+      webFetch: extra,
+      webSearch: extra,
+      mcp: extra,
+    };
   }
 
   /** Serves `server/discover`, `tools/list` and `tools/call` from the shared specs. */

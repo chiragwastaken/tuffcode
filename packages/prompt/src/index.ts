@@ -10,6 +10,7 @@ export {
   TODO_TOOL,
   toolFunctionSpec,
   WEB_FETCH_TOOL,
+  WEB_SEARCH_TOOL,
 } from './tools';
 export type {
   ExtraToolName,

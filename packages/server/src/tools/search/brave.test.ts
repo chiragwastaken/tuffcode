@@ -55,6 +55,18 @@ describe('Brave search provider', () => {
     expect(JSON.stringify(results)).not.toContain(KEY);
   });
 
+  it('uses the documented site operator when a site filter is set', async () => {
+    const fetchFn = vi.fn<SearchFetch>(
+      async () => new Response(JSON.stringify(RECORDED), { status: 200 }),
+    );
+    const provider = createBraveProvider(fetchFn);
+
+    await provider.search('tuffcode', { limit: 2, site: 'docs.example.com' }, KEY);
+
+    const [url] = fetchFn.mock.calls[0]!;
+    expect(url).toBe(`${BRAVE_SEARCH_ENDPOINT}?q=site%3Adocs.example.com+tuffcode&count=2`);
+  });
+
   it('names the status and the quota on a 429', async () => {
     const provider = createBraveProvider(async () => new Response('', { status: 429 }));
 

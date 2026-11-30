@@ -15,7 +15,7 @@ import {
 } from '@tuffcode/contracts';
 import { TOOL_NAMES, type ToolName } from '@tuffcode/prompt';
 import { newId } from '@tuffcode/shared';
-import { classifyExtraTool, classifyTool } from '../openai/tools.js';
+import { approvalInputFor, classifyExtraTool, classifyTool } from '../openai/tools.js';
 import { redactToolInput } from '../redact.js';
 import {
   availableToolOptions,
@@ -303,7 +303,7 @@ class ClaudeAdapter implements AdapterSession {
                 message: `${toolName} is not allowed in ${ctx.permissionMode} mode`,
               });
             }
-            return this.requestApproval(turn, queue, toolName, input, options);
+            return this.requestApproval(turn, queue, toolName, input, options, ctx.toolOptions);
           },
           ...claudeEffort(ctx.reasoningEffort),
           ...mcpServerOptions(vendorServers, tuffcodeServer(this.deps, ctx)),
@@ -414,6 +414,7 @@ class ClaudeAdapter implements AdapterSession {
     toolName: string,
     input: Record<string, unknown>,
     options: ClaudeCanUseToolOptions,
+    toolOptions?: TurnToolOptions,
   ): Promise<ClaudePermissionResult> {
     const approvalId = newId('apr');
     const toolCallId = options.toolUseID ?? approvalId;
@@ -442,7 +443,9 @@ class ClaudeAdapter implements AdapterSession {
       approvalId,
       toolCallId,
       name: toolName,
-      input: redactToolInput(input),
+      input: redactToolInput(
+        approvalInputFor(claudeHarnessToolName(toolName) ?? toolName, input, toolOptions ?? {}),
+      ),
     });
     this.deps.logger.debug('claude approval requested', { approvalId, toolName });
 

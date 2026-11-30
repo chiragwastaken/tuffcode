@@ -49,12 +49,17 @@ describe('search service', () => {
     expect(search).toHaveBeenCalledTimes(2);
   });
 
-  it('normalizes the limit and freshness', () => {
+  it('normalizes the limit, freshness and site', () => {
     expect(normalizeSearchOptions()).toEqual({ limit: 5 });
     expect(normalizeSearchOptions({ limit: 0 })).toEqual({ limit: 1 });
     expect(normalizeSearchOptions({ limit: 99 })).toEqual({ limit: 20 });
     expect(normalizeSearchOptions({ limit: 2.6 })).toEqual({ limit: 3 });
     expect(normalizeSearchOptions({ freshness: 'day' })).toEqual({ limit: 5, freshness: 'day' });
     expect(normalizeSearchOptions({ freshness: 'hour' as never })).toEqual({ limit: 5 });
+    expect(normalizeSearchOptions({ site: '  Docs.Example.com  ' })).toEqual({
+      limit: 5,
+      site: 'docs.example.com',
+    });
+    expect(normalizeSearchOptions({ site: '   ' })).toEqual({ limit: 5 });
   });
 });

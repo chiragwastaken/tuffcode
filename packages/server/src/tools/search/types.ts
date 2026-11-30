@@ -4,6 +4,8 @@ export type SearchFreshness = 'day' | 'week' | 'month' | 'year';
 export interface SearchOptions {
   limit: number;
   freshness?: SearchFreshness;
+  /** Restrict hits to one hostname, without a scheme or path. */
+  site?: string;
 }
 
 export interface SearchResult {

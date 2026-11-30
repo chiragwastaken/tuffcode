@@ -176,6 +176,7 @@ export const EXTRA_TOOL_NAMES = [
   'skill',
   'web_fetch',
   'diagnostics',
+  'web_search',
 ] as const;
 
 export type ExtraToolName = (typeof EXTRA_TOOL_NAMES)[number];
@@ -459,6 +460,34 @@ export const DIAGNOSTICS_TOOL: ExtraToolSchema = {
   },
 };
 
+export const WEB_SEARCH_TOOL: ExtraToolSchema = {
+  name: 'web_search',
+  description:
+    'Search the web and return numbered hits with title, URL and one-line snippet. Use it to find current documentation or error text, then web_fetch a URL to read the page. Sends the query to the configured search provider.',
+  parameters: {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: 'Search query, at most 400 characters.' },
+      limit: {
+        type: 'integer',
+        description: 'Maximum hits to return. Default 5.',
+        minimum: 1,
+        maximum: 10,
+      },
+      freshness: {
+        type: 'string',
+        description: 'Restrict hits by age: day, week, month or year. Optional.',
+      },
+      site: {
+        type: 'string',
+        description: 'Restrict hits to one hostname, for example docs.example.com. Optional.',
+      },
+    },
+    required: ['query'],
+    additionalProperties: false,
+  },
+};
+
 export const EXTRA_TOOL_SCHEMAS: readonly ExtraToolSchema[] = [
   MCP_TOOL,
   MEMORY_TOOL,
@@ -467,6 +496,7 @@ export const EXTRA_TOOL_SCHEMAS: readonly ExtraToolSchema[] = [
   SKILL_TOOL,
   WEB_FETCH_TOOL,
   DIAGNOSTICS_TOOL,
+  WEB_SEARCH_TOOL,
 ];
 
 /** One function spec in the shape an app-server accepts in `dynamicTools`. */

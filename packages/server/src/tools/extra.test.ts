@@ -26,6 +26,8 @@ interface HarnessOptions {
   searchEntries?: MemorySearchResult['entries'];
   mcpTools?: McpTool[];
   callResult?: string;
+  /** The search runner behind web_search; absent keeps the tool unavailable. */
+  webSearch?: (input: { query: string; limit: number }) => Promise<string>;
   /** Makes both secret bridges fail the way a locked or missing keychain does. */
   secretStorageDown?: boolean;
   /** The `diagnostics` tool implementation under test. */
@@ -118,7 +120,10 @@ describe('extra tools', () => {
         callCalls.push({ id, tool, args });
         return options.callResult ?? 'called';
       },
-      oauthStart: async () => ({ flowId: 'flow', authorizeUrl: 'https://auth.example.com/authorize' }),
+      oauthStart: async () => ({
+        flowId: 'flow',
+        authorizeUrl: 'https://auth.example.com/authorize',
+      }),
       oauthStatus: async () => ({
         connected: false,
         needsAuth: false,
@@ -147,6 +152,7 @@ describe('extra tools', () => {
       mcp,
       brain,
       ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
+      ...(options.webSearch === undefined ? {} : { webSearch: options.webSearch }),
       emit: (event) => events.push(event),
     });
     return {
@@ -824,6 +830,33 @@ describe('extra tools', () => {
     await expect(h.run('nope', {}, 'C:/work')).resolves.toBe('unknown tool: nope');
     await expect(h.run('mcp', { action: 'nope' }, 'C:/work')).resolves.toBe(
       'unknown mcp action: nope',
+    );
+  });
+
+  it('says web_search is unavailable when no provider or key is configured', async () => {
+    const h = harness();
+
+    await expect(h.run('web_search', { query: 'tuffcode' }, 'C:/work')).resolves.toBe(
+      'web_search is unavailable',
+    );
+  });
+
+  it('parses and clamps web_search arguments before the provider call', async () => {
+    const inputs: { query: string; limit: number }[] = [];
+    const h = harness({
+      webSearch: async (input) => {
+        inputs.push(input);
+        return '1. hit';
+      },
+    });
+
+    await expect(
+      h.run('web_search', { query: '  tuffcode  ', limit: 99, freshness: 'week' }, 'C:/work'),
+    ).resolves.toBe('1. hit');
+    expect(inputs).toEqual([{ query: 'tuffcode', limit: 10, freshness: 'week' }]);
+    await expect(h.run('web_search', { query: ' ' }, 'C:/work')).resolves.toBe('query is required');
+    await expect(h.run('web_search', { query: 'q'.repeat(401) }, 'C:/work')).resolves.toBe(
+      'query must be 400 characters or fewer',
     );
   });
 });

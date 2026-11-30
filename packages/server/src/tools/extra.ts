@@ -17,6 +17,7 @@ import type { MemorySearchInput, MemorySearchResult } from '../brain/search.js';
 import type { Repos, UpsertBrainInput } from '../db/repos/index.js';
 import type { McpService } from '../mcp/service.js';
 import type { ProvidersService, ProvidersUpsertInput } from '../providers/service.js';
+import { parseWebSearchArgs, type WebSearchInput } from './search/tool.js';
 
 /**
  * The server-side extra tools, D47 to D49. The adapter harness calls `run` for the
@@ -76,6 +77,8 @@ export interface ExtraToolDeps {
   webFetch?: (url: string, maxChars: number) => Promise<string>;
   /** Reads language server diagnostics for `diagnostics`; absent leaves it unavailable. */
   diagnostics?: (input: { cwd: string; path?: string }) => Promise<string>;
+  /** Runs one formatted search for `web_search`; absent keeps the tool unavailable. */
+  webSearch?: (input: WebSearchInput) => Promise<string>;
   /** Broadcasts a server event after a config write; absent keeps writes silent. */
   emit?: (event: ServerEvent) => void;
 }
@@ -135,7 +138,9 @@ function parseCapabilities(value: unknown): ModelCapabilities | undefined {
   if (value === undefined) return undefined;
   const parsed = ModelCapabilitiesSchema.partial().safeParse(jsonValue(value, 'capabilities'));
   if (!parsed.success) {
-    throw new Error('capabilities must be an object with tools, vision, reasoning, reasoningEfforts');
+    throw new Error(
+      'capabilities must be an object with tools, vision, reasoning, reasoningEfforts',
+    );
   }
   return {
     tools: parsed.data.tools ?? false,
@@ -609,6 +614,10 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
                 ? Math.min(64000, Math.max(500, Math.floor(requested)))
                 : 20000;
             return await deps.webFetch(url, maxChars);
+          }
+          case 'web_search': {
+            if (deps.webSearch === undefined) throw new Error('web_search is unavailable');
+            return await deps.webSearch(parseWebSearchArgs(args));
           }
           default:
             throw new Error(`unknown tool: ${name}`);

@@ -68,7 +68,10 @@ export function createBraveProvider(
     id: 'brave',
     async search(query: string, options: SearchOptions, key: string): Promise<SearchResult[]> {
       const url = new URL(BRAVE_SEARCH_ENDPOINT);
-      url.searchParams.set('q', query);
+      // Brave has no dedicated site parameter; its documented `site:` operator is part
+      // of the query grammar.
+      const q = options.site === undefined ? query : `site:${options.site} ${query}`;
+      url.searchParams.set('q', q);
       url.searchParams.set('count', String(Math.min(Math.max(options.limit, 1), BRAVE_MAX_COUNT)));
       if (options.freshness !== undefined) {
         url.searchParams.set('freshness', FRESHNESS[options.freshness]);

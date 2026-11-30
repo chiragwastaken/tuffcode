@@ -41,7 +41,7 @@ export interface SearchService {
   search(query: string, options?: Partial<SearchOptions>): Promise<SearchResult[]>;
 }
 
-/** Clamps the limit and drops an unknown freshness value. */
+/** Clamps the limit, drops an unknown freshness value and normalizes the site filter. */
 export function normalizeSearchOptions(options: Partial<SearchOptions> = {}): SearchOptions {
   const raw = options.limit ?? DEFAULT_SEARCH_LIMIT;
   const limit = Math.min(
@@ -52,7 +52,14 @@ export function normalizeSearchOptions(options: Partial<SearchOptions> = {}): Se
     options.freshness !== undefined && FRESHNESS.includes(options.freshness)
       ? options.freshness
       : undefined;
-  return freshness === undefined ? { limit } : { limit, freshness };
+  const site =
+    typeof options.site === 'string' && options.site.trim().length > 0
+      ? options.site.trim().toLowerCase()
+      : undefined;
+  const normalized: SearchOptions = { limit };
+  if (freshness !== undefined) normalized.freshness = freshness;
+  if (site !== undefined) normalized.site = site;
+  return normalized;
 }
 
 export function createDefaultSearchRegistry(fetchFn?: SearchFetch): SearchProviderRegistry {

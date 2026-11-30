@@ -34,13 +34,14 @@ describe('search cache', () => {
     expect(cache.get(cacheKey('brave', 'query-104', { limit: 5 }))).toEqual([]);
   });
 
-  it('keys by provider, query, limit and freshness', () => {
+  it('keys by provider, query, limit, freshness and site', () => {
     const base = cacheKey('brave', 'tuffcode', { limit: 5 });
     expect(cacheKey('brave', ' tuffcode ', { limit: 5 })).toBe(base);
     expect(cacheKey('brave', 'tuffcode', { limit: 6 })).not.toBe(base);
     expect(cacheKey('brave', 'other', { limit: 5 })).not.toBe(base);
     expect(cacheKey('other', 'tuffcode', { limit: 5 })).not.toBe(base);
     expect(cacheKey('brave', 'tuffcode', { limit: 5, freshness: 'day' })).not.toBe(base);
+    expect(cacheKey('brave', 'tuffcode', { limit: 5, site: 'example.com' })).not.toBe(base);
   });
 
   it('clears on demand', () => {

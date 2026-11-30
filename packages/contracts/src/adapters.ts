@@ -103,6 +103,10 @@ export interface TurnToolOptions {
   todo: boolean;
   skill: boolean;
   webFetch: boolean;
+  /** Off when no search provider and key are configured, so the tool is absent. */
+  webSearch: boolean;
+  /** The configured provider id, shown on the approval card for a search. */
+  webSearchProvider?: string;
   /** mcp tool and Claude's MCP servers; false when the connectors capability is off. */
   mcp: boolean;
 }
@@ -210,7 +214,8 @@ export type ExtraToolName =
   | 'todo'
   | 'skill'
   | 'web_fetch'
-  | 'diagnostics';
+  | 'diagnostics'
+  | 'web_search';
 
 export type ExtraToolRunner = (
   name: ExtraToolName,

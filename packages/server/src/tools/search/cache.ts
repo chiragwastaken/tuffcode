@@ -18,12 +18,17 @@ export interface SearchCache {
 }
 
 /**
- * The cache identity is the provider, the trimmed query, the limit and the freshness
- * window. Freshness changes the result set, so it belongs in the key even though the
- * issue names only the first three components.
+ * The cache identity is the provider, the trimmed query, the limit, the freshness
+ * window and the site filter. Each changes the result set, so each belongs in the key.
  */
 export function cacheKey(provider: string, query: string, options: SearchOptions): string {
-  return [provider, query.trim(), String(options.limit), options.freshness ?? ''].join('\u0000');
+  return [
+    provider,
+    query.trim(),
+    String(options.limit),
+    options.freshness ?? '',
+    options.site ?? '',
+  ].join('\u0000');
 }
 
 interface CacheEntry {

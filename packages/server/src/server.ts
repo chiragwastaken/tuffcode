@@ -58,6 +58,8 @@ import { createPluginsService } from './plugins/service.js';
 import { createTodoHandlers } from './todos/rpc.js';
 import { createTodoService } from './todos/service.js';
 import { createWebFetch } from './tools/web-fetch.js';
+import { createSearchHolder } from './tools/search/holder.js';
+import { createWebSearchTool } from './tools/search/tool.js';
 import type { Subagents } from './subagents/types.js';
 import { createExtraTools } from './tools/extra.js';
 import { createRemoteSockets } from './remote-sockets.js';
@@ -178,6 +180,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const logger = options.logger ?? createLogger({ dir: logsDir(), channel: 'server' });
   const adapterLogger = createLogger({ dir: logsDir(), channel: 'adapter' });
   const secrets = createSecretBridge(options.parentPort);
+  const searchHolder = createSearchHolder({ secrets });
+  // The bridge may answer slowly or never (a headless run has no port); the tool stays
+  // absent until the read settles, and the read never rejects.
+  void searchHolder.refresh().catch(() => undefined);
   const resolveCommand = createResolveCommand();
   // Servers stay lazy: nothing spawns until the diagnostics slice asks for a file.
   const lsp = createLspManager({ resolveCommand, logger });
@@ -232,6 +238,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     },
     webFetch: createWebFetch(),
     diagnostics: createDiagnosticsTool({ manager: lsp }),
+    webSearch: async (input) => {
+      const service = searchHolder.service();
+      if (service === null) throw new Error('web_search is unavailable');
+      return createWebSearchTool(service)(input);
+    },
     emit: (event) => bus.emit(event),
   });
   // The runner needs adapter deps and the subagent service needs the runner, so the
@@ -260,6 +271,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     logger,
     secrets,
     settings: () => repos.settings.get(),
+    search: {
+      available: () => searchHolder.available(),
+      provider: () => searchHolder.provider(),
+    },
     createAdapter: (provider, secret) =>
       createAdapterForProvider(provider, adapterDeps, secret, options.adapterOverrides ?? {}),
   });

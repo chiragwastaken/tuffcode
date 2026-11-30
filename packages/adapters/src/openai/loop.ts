@@ -17,6 +17,7 @@ import {
 } from './client.js';
 import { streamSse } from './sse.js';
 import {
+  approvalInputFor,
   classifyExtraTool,
   classifySubagentTool,
   classifyTool,
@@ -583,7 +584,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
               approvalId,
               toolCallId,
               name,
-              input: redactToolInput(plan.args),
+              input: redactToolInput(approvalInputFor(name, plan.args, toolOptions)),
             };
             const choice = await pending;
             if (signal.aborted) {

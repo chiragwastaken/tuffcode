@@ -56,6 +56,7 @@ const ALL_TOOL_OPTIONS = {
   todo: true,
   skill: false,
   webFetch: false,
+  webSearch: false,
   mcp: false,
 } as const;
 

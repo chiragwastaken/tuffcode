@@ -7,6 +7,26 @@ import {
   emptySubagentModels,
 } from './index.js';
 
+describe('capabilities migration', () => {
+  it('parses a stored capabilities row written before webSearch existed', () => {
+    // The repo merges settings shallowly, so a stored object replaces the defaults
+    // wholesale. This is the exact row the previous release saved.
+    const legacy = {
+      skills: true,
+      connectors: false,
+      subagents: true,
+      todo: true,
+      worktrees: true,
+      webFetch: true,
+      browser: false,
+    };
+    const parsed = SettingsSchema.parse({ ...DEFAULT_SETTINGS, capabilities: legacy });
+    expect(parsed.capabilities).toEqual({ ...legacy, webSearch: true });
+    expect(parsed.capabilities.webSearch).toBe(true);
+    expect(parsed.capabilities.browser).toBe(false);
+  });
+});
+
 describe('subagent effort setting', () => {
   it('keeps a configured effort through a settings round trip', () => {
     const parsed = SettingsSchema.parse({

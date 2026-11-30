@@ -37,6 +37,7 @@ const NO_SERVER_TOOLS: TurnToolOptions = {
   todo: false,
   skill: false,
   webFetch: false,
+  webSearch: false,
   mcp: false,
   diagnostics: false,
 };
@@ -57,6 +58,7 @@ export function availableToolOptions(deps: AdapterDeps): TurnToolOptions {
     todo: extra,
     skill: extra,
     webFetch: extra,
+    webSearch: extra,
     mcp: extra,
     diagnostics: extra,
   };
@@ -77,6 +79,10 @@ export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToo
     todo: available.todo && wanted.todo,
     skill: available.skill && wanted.skill,
     webFetch: available.webFetch && wanted.webFetch,
+    webSearch: available.webSearch && wanted.webSearch,
+    ...(wanted.webSearchProvider === undefined
+      ? {}
+      : { webSearchProvider: wanted.webSearchProvider }),
     mcp: available.mcp && wanted.mcp,
     diagnostics: available.diagnostics === true && wanted.diagnostics === true,
   };
@@ -100,6 +106,8 @@ export function isServerToolOffered(name: string, options: TurnToolOptions): boo
       return options.webFetch;
     case 'diagnostics':
       return options.diagnostics === true;
+    case 'web_search':
+      return options.webSearch;
     default:
       return true;
   }
@@ -173,9 +181,7 @@ export function allowedToolSchemas(
       ? [...TOOL_SCHEMAS]
       : TOOL_SCHEMAS.filter((schema) => allowlist.includes(schema.name));
   const tools =
-    profile === undefined
-      ? listed
-      : listed.filter((schema) => profileOffers(profile, schema.name));
+    profile === undefined ? listed : listed.filter((schema) => profileOffers(profile, schema.name));
   // Callers that only say `extra` mean the original three tools, mcp included.
   const offered = { ...NO_SERVER_TOOLS, ...options, mcp: options.mcp ?? options.extra === true };
   const shaped = tools.map((schema) => shapeForProfile(schema, profile));
@@ -211,8 +217,7 @@ export function profileAllows(
     const allowed = [...new Set(profile.offer.map((entry) => entry.split(':')[0] ?? entry))];
     return {
       allowed: false,
-      reason:
-        'tool "' + name + '" is not offered to this agent; it may use: ' + allowed.join(', '),
+      reason: 'tool "' + name + '" is not offered to this agent; it may use: ' + allowed.join(', '),
     };
   }
   if (name === 'bash') {

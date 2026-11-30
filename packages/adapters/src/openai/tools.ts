@@ -9,6 +9,7 @@ import type {
   PermissionMode,
   ToolResultImage,
   TurnContext,
+  TurnToolOptions,
 } from '@tuffcode/contracts';
 import {
   SUBAGENT_TOOL_NAME,
@@ -204,6 +205,7 @@ const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   skill: [],
   web_fetch: [],
   diagnostics: [],
+  web_search: [],
 };
 
 /** Tools without an `action` argument; their key argument names what they do. */
@@ -211,6 +213,7 @@ const ACTIONLESS_EXTRA_TOOLS: Partial<Record<ExtraToolName, true>> = {
   skill: true,
   web_fetch: true,
   diagnostics: true,
+  web_search: true,
 };
 
 /**
@@ -233,8 +236,9 @@ export function classifyExtraTool(
   if (name === 'skill') return 'allow';
   // Reading diagnostics touches nothing in the repository or the network.
   if (name === 'diagnostics') return 'allow';
-  if (name === 'web_fetch') {
-    // A fetch reaches the network and leaves the repository, so ask until full-auto.
+  if (name === 'web_fetch' || name === 'web_search') {
+    // A fetch or a search reaches the network and leaves the repository, so ask until
+    // full-auto. A search also sends the query to a third party.
     if (mode === 'read-only') return 'deny';
     return mode === 'ask' || mode === 'accept-edits' ? 'approve' : 'allow';
   }
@@ -259,6 +263,24 @@ export function classifyExtraTool(
   // `config` writes provider rows and settings, so even full-auto shows one approval.
   if (name === 'config') return 'approve';
   return 'allow';
+}
+
+/**
+ * The input an approval card shows. A search sends its query to a third party, so the
+ * card names the provider beside the exact query; every other tool shows its own input.
+ * The executor still receives the original arguments.
+ */
+export function approvalInputFor(
+  name: string,
+  args: Record<string, unknown> | null,
+  options: Pick<TurnToolOptions, 'webSearchProvider'>,
+): Record<string, unknown> | null {
+  if (args === null) return null;
+  if (name === 'web_search' && options.webSearchProvider !== undefined) {
+    // The server's provider wins: a model-supplied `provider` must not relabel the card.
+    return { ...args, provider: options.webSearchProvider };
+  }
+  return args;
 }
 
 /** Programs whose arguments cannot write, spawn, or reach the network. */
