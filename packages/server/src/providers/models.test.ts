@@ -394,12 +394,19 @@ describe('provider model discovery', () => {
       { modelId: 'kept', label: 'Kept', contextWindow: null, isDefault: false },
     ]);
 
+    let seenUrl = '';
     const result = await providerModels(ctx.repos, provider, {
       secret: null,
-      fetchFn: fakeFetch(async () => new Response('nope', { status: 500 })),
+      retry: { sleep: async () => undefined, random: () => 0 },
+      fetchFn: fakeFetch(async (url) => {
+        seenUrl = url;
+        return new Response('nope', { status: 500 });
+      }),
     });
+    expect(seenUrl).toBe('https://gateway.test/models');
     expect(result.source).toBe('manual');
-    expect(result.error).toContain('500');
+    // Anchored so the 15s wall-clock message, which contains "500", cannot pass.
+    expect(result.error).toMatch(/^endpoint returned HTTP 500$/);
     expect(result.models.map((model) => model.modelId)).toEqual(['kept']);
   });
 
