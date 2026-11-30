@@ -232,8 +232,14 @@ async function launchAndTime(profile) {
   const child = spawn(exePath, [], {
     env: {
       ...process.env,
+      // `packages/shared/src/paths.ts` reads XDG_DATA_HOME first on posix and HOME or
+      // USERPROFILE for the home fallback. Without them a Linux run writes into the
+      // real data directory. Windows keeps LOCALAPPDATA and APPDATA.
+      HOME: profile.home,
+      USERPROFILE: profile.home,
       TUFFCODE_HOME: profile.home,
       TUFFCODE_USER_DATA: profile.userData,
+      XDG_DATA_HOME: profile.localAppData,
       LOCALAPPDATA: profile.localAppData,
       APPDATA: profile.appData,
     },
