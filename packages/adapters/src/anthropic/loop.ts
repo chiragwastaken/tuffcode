@@ -2,6 +2,7 @@ import type {
   AdapterDeps,
   AdapterEvent,
   ApprovalChoice,
+  ToolResultImage,
   TurnContext,
   TurnToolOptions,
 } from '@tuffcode/contracts';
@@ -10,8 +11,10 @@ import { newId } from '@tuffcode/shared';
 import {
   AnthropicRequestError,
   type AnthropicContentBlock,
+  type AnthropicImageBlock,
   type AnthropicMessage,
   type AnthropicRedactedThinkingBlock,
+  type AnthropicTextBlock,
   type AnthropicThinkingBlock,
   type AnthropicToolResultBlock,
   type AnthropicToolUseBlock,
@@ -34,12 +37,64 @@ import {
   PARALLEL_TOOL_LIMIT,
   profileAllows,
   RepeatedToolCallGuard,
+  resolveChildApproval,
   resolveToolOptions,
 } from '../tool-policy.js';
 import { isExtraToolName } from '../extra-tools.js';
 import { redactToolInput } from '../redact.js';
 
 const LF = String.fromCharCode(10);
+
+/** The note a non-vision model gets instead of an image it cannot see. */
+function skippedImageNotes(images: readonly ToolResultImage[]): string {
+  return images
+    .map(
+      (image, index) =>
+        `[Image skipped: ${image.name ?? `image ${index + 1}`} (${image.mediaType}); this model cannot receive images]`,
+    )
+    .join(LF);
+}
+
+/**
+ * Content for one `tool_result` block. Anthropic requires the tool result to answer its
+ * `tool_use` in the same user message, so the image block goes inside this block's
+ * content array rather than into a separate message.
+ */
+function toolResultContent(
+  result: ToolExecResult,
+  vision: boolean,
+): string | (AnthropicTextBlock | AnthropicImageBlock)[] {
+  const images = result.images ?? [];
+  if (images.length === 0) return result.output;
+  if (!vision) return `${result.output}${LF}${LF}${skippedImageNotes(images)}`;
+  const blocks: (AnthropicTextBlock | AnthropicImageBlock)[] = [
+    { type: 'text', text: result.output },
+  ];
+  for (const image of images) {
+    blocks.push({
+      type: 'image',
+      source: { type: 'base64', media_type: image.mediaType, data: image.data },
+    });
+  }
+  return blocks;
+}
+
+/**
+ * Images are turn-only: once the turn settles, a tool_result keeps only its text, so a
+ * later request never resends a screenshot, even on a non-vision turn.
+ */
+function stripToolImages(messages: AnthropicMessage[]): void {
+  for (const message of messages) {
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block.type !== 'tool_result' || !Array.isArray(block.content)) continue;
+      block.content = block.content
+        .filter((part) => part.type === 'text')
+        .map((part) => part.text)
+        .join(LF);
+    }
+  }
+}
 
 export interface RunTurnOptions {
   ctx: TurnContext;
@@ -138,9 +193,9 @@ function planToolCall(
       decision: null,
     };
   }
-  // A child's profile is the outer boundary and its verdict is final: a profile-allowed
-  // call must not become an approval, because nothing answers a child's approval.
-  const profiled = ctx.toolProfile !== undefined;
+  // A child's profile is the outer boundary, but it is not the whole ladder: a
+  // profile-allowed call still follows the permission mode, so read-only refuses
+  // whatever the profile says and a profile-forbidden call refuses in every mode.
   if (ctx.toolProfile !== undefined) {
     const verdict = profileAllows(name, args ?? {}, ctx.toolProfile, ctx.cwd);
     if (!verdict.allowed) {
@@ -154,9 +209,9 @@ function planToolCall(
   }
   let decision: PermissionDecision;
   if (name === SUBAGENT_TOOL_NAME) {
-    decision = profiled ? 'allow' : classifySubagentTool(ctx.permissionMode, args ?? {});
+    decision = classifySubagentTool(ctx.permissionMode, args ?? {});
   } else if (isExtraToolName(name)) {
-    decision = profiled ? 'allow' : classifyExtraTool(name, args ?? {}, ctx.permissionMode);
+    decision = classifyExtraTool(name, args ?? {}, ctx.permissionMode);
   } else if (!isToolName(name)) {
     return {
       args,
@@ -172,7 +227,7 @@ function planToolCall(
       decision: null,
     };
   } else {
-    decision = profiled ? 'allow' : classifyTool(name, args ?? {}, ctx.permissionMode);
+    decision = classifyTool(name, args ?? {}, ctx.permissionMode);
   }
   if (decision === 'deny') {
     return {
@@ -181,6 +236,23 @@ function planToolCall(
       result: { output: 'tool is not allowed in ' + ctx.permissionMode + ' mode', isError: true },
       decision,
     };
+  }
+  // A child turn has no approval surface. Resolve an approval from the parent's
+  // mode: accept-edits and full-auto already grant it, ask fails closed with a name.
+  if (ctx.toolProfile !== undefined) {
+    const resolved = resolveChildApproval(decision, ctx.permissionMode, name);
+    decision = resolved.decision;
+    if (decision === 'deny') {
+      return {
+        args,
+        parseError,
+        result: {
+          output: resolved.reason ?? 'tool is not allowed in ' + ctx.permissionMode + ' mode',
+          isError: true,
+        },
+        decision,
+      };
+    }
   }
   return { args, parseError, result: null, decision };
 }
@@ -232,6 +304,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
             ...(ctx.reasoningEffort !== undefined ? { reasoningEffort: ctx.reasoningEffort } : {}),
           },
           signal,
+          ctx.retryBudget,
         );
       } catch (error) {
         if (signal.aborted || isAbortError(error)) {
@@ -540,7 +613,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
           batch.set(done.index, {
             type: 'tool_result',
             tool_use_id: block?.id ?? newId('call'),
-            content: done.result.output,
+            content: toolResultContent(done.result, ctx.vision),
             ...(done.result.isError ? { is_error: true } : {}),
           });
           yield {
@@ -622,7 +695,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
           toolResults.push({
             type: 'tool_result',
             tool_use_id: toolCallId,
-            content: result.output,
+            content: toolResultContent(result, ctx.vision),
             ...(result.isError ? { is_error: true } : {}),
           });
         }
@@ -648,6 +721,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
     }
   }
 
+  stripToolImages(messages);
   yield { type: 'turn.finished', turnId, reason };
 }
 

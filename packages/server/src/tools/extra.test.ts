@@ -12,7 +12,7 @@ import type { UpsertBrainInput } from '../db/repos/index.js';
 import type { McpService, UpsertMcpWithSecretInput } from '../mcp/service.js';
 import type { ProvidersService, ProvidersUpsertInput } from '../providers/service.js';
 import { createTestContext, type TestContext } from '../test-support.js';
-import { createExtraTools, type ExtraToolBrain } from './extra.js';
+import { CONFIG_ACTIONS, createExtraTools, type ExtraToolBrain } from './extra.js';
 
 const ISO = '2026-11-24T10:00:00.000Z';
 
@@ -62,16 +62,16 @@ describe('extra tools', () => {
         if (options.secretStorageDown === true && input.secret !== undefined) {
           throw new Error('secret storage unavailable');
         }
-        return {
-          id: input.id ?? 'prv_new',
+        const id = input.id ?? 'prv_new';
+        return ctx.repos.providers.upsert({
+          id,
           kind: input.kind,
           label: input.label,
           config: ProviderConfigSchema.parse(input.config),
-          enabled: true,
-          hasSecret: input.secret !== undefined && input.secret.length > 0,
-          createdAt: ISO,
-          updatedAt: ISO,
-        };
+          ...(input.secret === undefined || input.secret.length === 0
+            ? {}
+            : { secretRef: `provider:${id}` }),
+        });
       },
       remove: async () => undefined,
       test: async () => ({ ok: false, detail: 'not implemented' }),
@@ -378,6 +378,49 @@ describe('extra tools', () => {
     expect(JSON.stringify(h.providerCalls[0]?.config)).not.toContain('sk-ant-alias');
   });
 
+  it('trims a config action before dispatch and rejects a case variant', async () => {
+    const h = harness();
+
+    await h.run(
+      'config',
+      { action: 'provider.add ', kind: 'anthropic', label: 'Spaced' },
+      'C:/work',
+    );
+    expect(h.providerCalls).toHaveLength(1);
+
+    const text = await h.run(
+      'config',
+      { action: 'Provider.Add', kind: 'anthropic', label: 'Cased' },
+      'C:/work',
+    );
+    expect(text).toContain('unknown config action: Provider.Add');
+    expect(h.providerCalls).toHaveLength(1);
+  });
+
+  it('lists the provider that provider.add just created without its secret', async () => {
+    const h = harness();
+
+    const id = await h.run(
+      'config',
+      {
+        action: 'provider.add',
+        kind: 'openai-compatible',
+        label: 'Remote',
+        baseUrl: 'https://api.example.test/v1',
+        model: 'm1',
+        secret: 'sk-created',
+      },
+      'C:/work',
+    );
+
+    const text = await h.run('config', { action: 'list' }, 'C:/work');
+
+    expect(text).toContain(`${id}: Remote [openai-compatible] models: m1 (default)`);
+    expect(text).not.toContain('sk-created');
+    expect(text).not.toContain('provider:prv_new');
+    expect(text).not.toContain('api.example.test');
+  });
+
   it('points at Settings when secret storage is unavailable and never echoes the key', async () => {
     const h = harness({ secretStorageDown: true });
 
@@ -663,15 +706,53 @@ describe('extra tools', () => {
     expect(ctx.repos.settings.get().maxOutputTokens).toBe(DEFAULT_SETTINGS.maxOutputTokens);
   });
 
+  it('lists providers with ids, labels and models and MCP servers without secrets', async () => {
+    ctx.repos.providers.upsert({
+      id: 'prv_a',
+      kind: 'openai-compatible',
+      label: 'Local',
+      config: {
+        baseUrl: 'http://localhost:1234/v1',
+        model: 'm1',
+        models: [
+          { id: 'm1', label: 'm1', isDefault: true },
+          { id: 'm2', label: 'm2' },
+        ],
+      },
+      secretRef: 'provider:prv_a',
+    });
+    ctx.repos.providers.upsert({ id: 'prv_b', kind: 'claude', label: 'Claude', config: {} });
+    ctx.repos.mcp.upsert({ label: 'files', command: 'fake-mcp' });
+    const h = harness();
+
+    const text = await h.run('config', { action: 'list' }, 'C:/work');
+
+    expect(text).toContain('prv_a: Local [openai-compatible]');
+    expect(text).toContain('models: m1 (default), m2');
+    expect(text).toContain('prv_b: Claude [claude] models: none');
+    expect(text).toContain('files [stdio] enabled');
+    expect(text).not.toContain('provider:prv_a');
+    expect(text).not.toContain('localhost');
+    expect(h.events).toEqual([]);
+  });
+
+  it('reports an unknown action with the valid actions', async () => {
+    const h = harness();
+
+    const text = await h.run('config', { action: 'provider.delete' }, 'C:/work');
+
+    expect(text).toContain('unknown config action: provider.delete');
+    expect(text).toContain('valid actions:');
+    for (const action of CONFIG_ACTIONS) expect(text).toContain(action);
+    expect(text).not.toContain('not allowed');
+  });
+
   it('returns an error string for an unknown tool or action', async () => {
     const h = harness();
 
     await expect(h.run('nope', {}, 'C:/work')).resolves.toBe('unknown tool: nope');
     await expect(h.run('mcp', { action: 'nope' }, 'C:/work')).resolves.toBe(
       'unknown mcp action: nope',
-    );
-    await expect(h.run('config', { action: 'nope' }, 'C:/work')).resolves.toBe(
-      'unknown config action: nope',
     );
   });
 });

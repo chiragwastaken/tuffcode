@@ -5,7 +5,9 @@ import {
   type AdapterDeps,
   type AdapterSession,
   type ProviderConfig,
+  type TurnContext,
 } from '@tuffcode/contracts';
+import { tuffcodeToolSpecs } from '../tuffcode-tool-specs.js';
 import { resolveAcpCommand } from './commands.js';
 import { startAcpProcess } from './process.js';
 import { openAcpSession } from './session.js';
@@ -57,6 +59,9 @@ export async function createAcpAdapter(
       logger: deps.logger,
       connect: (app) => app.connect(agentProcess.stream),
       terminate: agentProcess.terminate,
+      ...(deps.extraTool === undefined
+        ? {}
+        : { tools: (ctx: TurnContext) => tuffcodeToolSpecs(deps, ctx) }),
     });
   } catch (error) {
     await agentProcess.terminate();

@@ -48,6 +48,7 @@ function fakeSession(providerId: string): AdapterSession {
     id: `sess_${providerId}`,
     providerId,
     capabilities: { tools: true, approvals: true, resume: false, models: false },
+    serverTools: { subagent: true, extra: true, todo: true, skill: true, webFetch: true, mcp: true },
     send: () => ({
       [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }),
     }),

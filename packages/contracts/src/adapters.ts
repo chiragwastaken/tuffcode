@@ -41,6 +41,26 @@ export interface TurnContext {
   toolOptions?: TurnToolOptions;
   /** Set only for subagent child threads: the tools their type may be offered and use. */
   toolProfile?: ToolProfile;
+  /**
+   * The turn's shared retry allowance. The runner creates one per turn so a client
+   * retry and a later request on the same turn draw from one counter. Out-of-turn
+   * callers leave it unset and each request gets a fresh budget.
+   */
+  retryBudget?: TurnRetryBudget;
+}
+
+/**
+ * A per-turn retry allowance shared by every provider request the turn makes.
+ * Every request gets `minAttempts` attempts even when the pool is empty; retries
+ * above that floor draw from a shared pool, so a long turn cannot fan out into
+ * hundreds of calls.
+ */
+export interface TurnRetryBudget {
+  readonly maxAttempts: number;
+  readonly minAttempts: number;
+  readonly extraRetriesSpent: number;
+  readonly extraRetriesLeft: number;
+  spendExtra(): boolean;
 }
 
 /** One attachment as an adapter receives it, with the source already resolved. */
@@ -57,6 +77,20 @@ export interface TurnAttachment {
   width?: number;
   height?: number;
   kind: 'file' | 'image';
+}
+
+/**
+ * An image a harness tool produced, carried to the model in the same turn only. It is
+ * never written to SQLite or to a log: a screenshot of a signed-in page is as sensitive
+ * as a secret.
+ */
+export interface ToolResultImage {
+  /** Base64 bytes without a `data:` prefix. */
+  data: string;
+  /** Media type of `data`, for example `image/png`. */
+  mediaType: string;
+  /** Optional label for the text note a non-vision model receives instead. */
+  name?: string;
 }
 
 /** Server tools a turn may offer, decided per turn from capabilities and the thread kind. */
@@ -82,6 +116,12 @@ export interface AdapterSession {
   readonly id: string;
   readonly providerId: string;
   readonly capabilities: AdapterCapabilities;
+  /**
+   * The server-owned tools this session can actually execute. The runner intersects
+   * this with the per-turn policy before planning a prompt, so no turn is told about a
+   * tool its adapter cannot call. A vendor CLI with no tool channel reports all false.
+   */
+  readonly serverTools: TurnToolOptions;
   send(text: string, ctx: TurnContext): AsyncIterable<AdapterEvent>;
   approve(approvalId: string, decision: ApprovalChoice): void;
   interrupt(): Promise<void>;
