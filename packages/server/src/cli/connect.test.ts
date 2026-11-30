@@ -164,8 +164,8 @@ describe('tuffcode connect', () => {
 
     expect(listThreads).toHaveBeenCalledTimes(1);
     expect(result.host).toBe(host);
-    expect(result.deviceId).toBeUndefined();
-    expect(result.note).toContain('predates device id support');
+    expect(result.deviceId).toMatch(/^dev_[0-9a-f]{16}$/);
+    expect(result.note).toBeUndefined();
     expect(result.deviceName).toBe('cli-test');
     expect(result.expiresAt).not.toBeNull();
     expect(result.platform).toBe(process.platform);
@@ -202,8 +202,8 @@ describe('tuffcode connect', () => {
     const reused = await connectToPeer({ host, credentials: store });
 
     expect(reused.threads.map((thread) => thread.id)).toEqual(['thr_cli']);
-    expect(reused.deviceId).toBeUndefined();
-    expect(reused.note).toContain('predates device id support');
+    expect(reused.deviceId).toMatch(/^dev_[0-9a-f]{16}$/);
+    expect(reused.note).toBeUndefined();
     expect(reused.deviceName).toBe('cli-test');
   });
 
@@ -282,18 +282,18 @@ describe('tuffcode connect command', () => {
       threads: { id: string }[];
     };
     expect(Object.keys(parsed).toSorted()).toEqual([
+      'deviceId',
       'deviceName',
       'expiresAt',
       'host',
-      'note',
       'platform',
       'port',
       'threads',
       'version',
     ]);
     expect(parsed.host).toBe(host);
-    expect(parsed.deviceId).toBeUndefined();
-    expect(parsed.note).toContain('predates device id support');
+    expect(parsed.deviceId).toMatch(/^dev_[0-9a-f]{16}$/);
+    expect(parsed.note).toBeUndefined();
     expect(parsed.deviceName).toBe('cli-test');
     expect(parsed.platform).toBe(process.platform);
     expect(parsed.port).toBe(server.remotePort);

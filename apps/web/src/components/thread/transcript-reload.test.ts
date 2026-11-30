@@ -7,6 +7,7 @@ const messages: Message[] = [
   {
     id: 'msg_1',
     threadId: 'thr_1',
+    turnId: null,
     role: 'system',
     content: 'Compacted 3 earlier messages.',
     createdAt: '2026-01-01T00:00:00.000Z',

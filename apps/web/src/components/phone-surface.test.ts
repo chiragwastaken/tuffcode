@@ -3,8 +3,8 @@ import {
   PHONE_ACTION_IDS,
   PHONE_BLOCKED_ACTIONS,
   actionUnavailableReason,
-} from '../../../apps/web/src/components/actions.js';
-import { PHONE_SURFACE_METHODS, REMOTE_ALLOWED_METHODS } from './remote-policy.js';
+} from './actions.js';
+import { PHONE_SURFACE_METHODS, REMOTE_ALLOWED_METHODS } from '../../../../packages/server/src/remote-policy.js';
 
 /**
  * The phone surface is a subset of what a paired device may call. This is the guard
