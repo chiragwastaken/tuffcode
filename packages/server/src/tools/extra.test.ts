@@ -20,6 +20,7 @@ import { createDiagnosticsTool } from '../lsp/diagnostics-tool.js';
 import { McpTransportError } from '../mcp/client.js';
 import type { McpService, UpsertMcpWithSecretInput } from '../mcp/service.js';
 import type { ProvidersService, ProvidersUpsertInput } from '../providers/service.js';
+import { EnvSecretReadOnlyError } from '../secrets/bridge.js';
 import { createTestContext, type TestContext } from '../test-support.js';
 import { CONFIG_ACTIONS, createExtraTools, type ExtraToolBrain } from './extra.js';
 
@@ -646,8 +647,9 @@ describe('extra tools', () => {
     try {
       const h = harness({
         secretStorageDown: true,
-        secretStorageMessage:
-          'The environment variable TUFFCODE_SECRET_PROVIDER_PRV_NEW is not set. Tuffcode is running with TUFFCODE_SECRETS_BACKEND=env, so it reads keys from the environment and never stores them. Set TUFFCODE_SECRET_PROVIDER_PRV_NEW in the environment of the Tuffcode process and restart.',
+        // The exact text EnvSecretReadOnlyError produces: it carries the marker
+        // saveProvider matches on, so the rethrow below it is what this test exercises.
+        secretStorageMessage: new EnvSecretReadOnlyError('TUFFCODE_SECRET_PROVIDER_PRV_NEW').message,
       });
 
       const result = await h.run(
@@ -663,8 +665,13 @@ describe('extra tools', () => {
       );
 
       expect(result).toContain('TUFFCODE_SECRET_PROVIDER_PRV_NEW');
+      expect(result).toContain('nothing was written to disk');
       expect(result).not.toContain('Settings > Providers');
       expect(result).not.toContain('sk-env');
+      // The write was attempted and then refused: no row and no providers.updated event.
+      expect(h.providerCalls).toHaveLength(1);
+      expect(ctx.repos.providers.list()).toEqual([]);
+      expect(h.events).toEqual([]);
     } finally {
       if (previous === undefined) delete process.env['TUFFCODE_SECRETS_BACKEND'];
       else process.env['TUFFCODE_SECRETS_BACKEND'] = previous;
