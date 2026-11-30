@@ -1,5 +1,5 @@
 import type { Logger } from '@tuffcode/shared';
-import type { SecretStore } from './secrets';
+import type { SecretStatus, SecretStore } from './secrets';
 
 export interface BootstrapInfo {
   port: number;
@@ -7,6 +7,8 @@ export interface BootstrapInfo {
   version: string;
   platform: string;
   home: string;
+  /** Backend and remedy for the secret store; never contains a secret value. */
+  secrets: SecretStatus;
 }
 
 export type Theme = 'dark' | 'light' | 'system';
@@ -29,6 +31,17 @@ export interface NotifyRequest {
   silent?: boolean;
 }
 
+/**
+ * What the renderer reports for the tray. Ids and booleans only: the tray never needs a
+ * path, a URL or a secret, and the main process resolves the pairing link itself.
+ */
+export interface TrayReport {
+  runningThreadIds: string[];
+  keepInTray: boolean;
+  remoteEnabled: boolean;
+  awaitingApproval: boolean;
+}
+
 /** The options one notification is constructed with. */
 export interface NotificationShowOptions {
   title: string;
@@ -39,14 +52,28 @@ export interface NotificationShowOptions {
 /** The Electron surface needed to deliver one notification; faked in tests. */
 export interface NotificationDelivery {
   isSupported(): boolean;
-  /** Constructs the notification, wires its click to `route`, and shows it. */
-  show(options: NotificationShowOptions, route: string | undefined): void;
+  /**
+   * Constructs the notification, wires its click to `route`, shows it, and resolves once
+   * the daemon reports `show` or `failed`. The implementation must keep the object alive
+   * until `close` or `click`, because the libnotify action handler dies with it.
+   */
+  show(
+    options: NotificationShowOptions,
+    route: string | undefined,
+  ): Promise<NotificationShowOutcome>;
+}
+
+/** What the daemon said about one notification. */
+export interface NotificationShowOutcome {
+  shown: boolean;
+  error?: string;
 }
 
 /**
- * What actually happened to a test notification. `shown` means the notification was
- * constructed and `show()` returned; it does not mean a banner became visible,
- * because Windows Focus Assist and quiet hours can still suppress it.
+ * What actually happened to a test notification. `shown` means the daemon emitted its
+ * show event; it does not mean the user saw a banner, because Windows Focus Assist and
+ * quiet hours can still suppress it. A missing or failing daemon resolves `shown: false`
+ * with its error.
  */
 export interface NotifyTestResult {
   supported: boolean;
@@ -70,11 +97,24 @@ export interface TuffcodeBridge {
   onMenuAction(callback: (action: string) => void): () => void;
   /** Paints the native chrome for a base scheme; the renderer owns the palette. */
   setTheme(kind: 'dark' | 'light'): void;
+  /**
+   * Fires when the OS theme flips while the preference is `system`, after the native
+   * chrome has been repainted. The renderer re-resolves its palette from this.
+   */
+  onSystemThemeChange(callback: (theme: 'dark' | 'light') => void): () => void;
   checkForUpdates(): Promise<UpdateCheckOutcome>;
   notify(request: NotifyRequest): void;
   notifyTest(request: NotifyRequest): Promise<NotifyTestResult>;
   setKeepAwake(on: boolean): void;
   openExternal(url: string): void;
+  /** Caption controls for frameless windows; each resolves once the window changed. */
+  minimizeWindow(): Promise<void>;
+  toggleMaximizeWindow(): Promise<void>;
+  closeWindow(): Promise<void>;
+  /** Tray state from the renderer; ids and booleans only, never paths or secrets. */
+  reportTrayState(report: TrayReport): void;
+  /** Main asks the renderer to interrupt every running turn. */
+  onTrayStopAll(callback: (threadIds: string[]) => void): () => void;
 }
 
 export const BOOTSTRAP_CHANNEL = 'bootstrap:get';
@@ -82,11 +122,17 @@ export const CHECK_UPDATES_CHANNEL = 'updates:check';
 export const PICK_FOLDER_CHANNEL = 'dialog:pick-folder';
 export const MENU_ACTION_CHANNEL = 'menu:action';
 export const SET_THEME_CHANNEL = 'theme:set';
+export const SYSTEM_THEME_CHANNEL = 'theme:system-changed';
 export const NOTIFY_CHANNEL = 'notify:show';
 export const NOTIFY_TEST_CHANNEL = 'notify:test';
 export const KEEP_AWAKE_CHANNEL = 'power:keep-awake';
 export const OPEN_EXTERNAL_CHANNEL = 'shell:open-external';
 export const PICK_FILE_CHANNEL = 'dialog:pick-file';
+export const WINDOW_MINIMIZE_CHANNEL = 'window:minimize';
+export const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'window:toggle-maximize';
+export const WINDOW_CLOSE_CHANNEL = 'window:close';
+export const TRAY_STATE_CHANNEL = 'tray:state';
+export const TRAY_STOP_ALL_CHANNEL = 'tray:stop-all';
 
 /** Menu action prefix for a notification click: the renderer navigates to the rest. */
 export const NAVIGATE_ACTION_PREFIX = 'navigate:';
@@ -116,21 +162,50 @@ export function parseNotifyRequest(value: unknown): NotifyRequest | null {
   };
 }
 
+/** Thread ids are short and opaque; the tray only needs the list, not anything else. */
+const TRAY_THREAD_ID = /^[A-Za-z0-9_-]{1,120}$/;
+const MAX_TRAY_RUNS = 200;
+
 /**
- * Delivers one already-validated notification and reports what happened. The click
+ * Validates a tray report from the renderer. Booleans default to false when absent, and
+ * a malformed or oversized id list is rejected so the tray menu cannot be flooded.
+ */
+export function parseTrayReport(value: unknown): TrayReport | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const record = value as Record<string, unknown>;
+  const ids = record['runningThreadIds'];
+  if (!Array.isArray(ids) || ids.length > MAX_TRAY_RUNS) return null;
+  if (!ids.every((id): id is string => typeof id === 'string' && TRAY_THREAD_ID.test(id))) {
+    return null;
+  }
+  return {
+    runningThreadIds: ids,
+    keepInTray: record['keepInTray'] === true,
+    remoteEnabled: record['remoteEnabled'] === true,
+    awaitingApproval: record['awaitingApproval'] === true,
+  };
+}
+
+/**
+ * Delivers one already-validated notification and reports what the daemon did. The click
  * route is forwarded untouched; only `parseNotifyRequest` may produce one.
  */
-export function deliverNotification(
+export async function deliverNotification(
   request: NotifyRequest,
   delivery: NotificationDelivery,
-): NotifyTestResult {
+): Promise<NotifyTestResult> {
   if (!delivery.isSupported()) return { supported: false, shown: false };
   try {
-    delivery.show(
+    const outcome = await delivery.show(
       { title: request.title, body: request.body, silent: request.silent === true },
       request.route,
     );
-    return { supported: true, shown: true };
+    if (outcome.shown) return { supported: true, shown: true };
+    return {
+      supported: true,
+      shown: false,
+      ...(outcome.error === undefined ? {} : { error: outcome.error }),
+    };
   } catch (error) {
     return {
       supported: true,
@@ -138,6 +213,42 @@ export function deliverNotification(
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+export interface Retainer<T> {
+  /** Keeps `value` alive and returns its id; the oldest entry is evicted past `limit`. */
+  retain(value: T): number;
+  release(id: number): void;
+  size(): number;
+}
+
+/**
+ * Bounded strong references for native-backed objects. Electron binds a notification's
+ * libnotify action handler to the C++ object and disconnects it in the destructor, so a
+ * collected Notification drops its click.
+ */
+export function createRetainer<T>(limit: number): Retainer<T> {
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new Error('the retainer limit must be a positive integer');
+  }
+  const entries = new Map<number, T>();
+  let nextId = 0;
+  return {
+    retain(value) {
+      nextId += 1;
+      entries.set(nextId, value);
+      while (entries.size > limit) {
+        const oldest = entries.keys().next().value;
+        if (oldest === undefined) break;
+        entries.delete(oldest);
+      }
+      return nextId;
+    },
+    release(id) {
+      entries.delete(id);
+    },
+    size: () => entries.size,
+  };
 }
 
 /** Only web links leave the app; file:, javascript: and custom schemes are refused. */
@@ -206,6 +317,35 @@ const MISSING_KEY_ERROR = 'The secret request is missing its key.';
 const MISSING_VALUE_ERROR = 'The secret request is missing its value.';
 const GET_FAILED_ERROR = 'The secret could not be read.';
 const SET_FAILED_ERROR = 'The secret could not be stored.';
+const TIMEOUT_ERROR = 'The secret store did not answer in time. Unlock the keyring and try again.';
+const SECRET_TIMEOUT_MS = 15_000;
+
+/** Resolves with `work`, or rejects with the timeout error without blocking the loop. */
+function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  const timer = setTimeout(() => {
+    reject(new Error(TIMEOUT_ERROR));
+  }, timeoutMs);
+  timer.unref();
+  void work.then(
+    (value) => {
+      clearTimeout(timer);
+      resolve(value);
+    },
+    (error: unknown) => {
+      clearTimeout(timer);
+      reject(error);
+    },
+  );
+  return promise;
+}
+
+function failureReply(id: string, error: unknown, fallback: string): SecretReply {
+  if (error instanceof Error && error.message === TIMEOUT_ERROR) {
+    return { id, ok: false, error: TIMEOUT_ERROR };
+  }
+  return { id, ok: false, error: fallback };
+}
 
 function readId(message: unknown): string | null {
   if (typeof message !== 'object' || message === null || Array.isArray(message)) return null;
@@ -222,23 +362,24 @@ function unavailableReply(
   secretStore: SecretStore,
   logger: SecretBridgeLogger | undefined,
 ): SecretReply | null {
-  let available: boolean;
+  let status: SecretStatus;
   try {
-    available = secretStore.available();
+    status = secretStore.status();
   } catch {
-    available = false;
+    status = { available: false, backend: 'unknown', error: UNAVAILABLE_ERROR };
   }
-  if (available) return null;
-  logger?.warn('refused a secret request because OS encryption is unavailable', { id });
-  return { id, ok: false, error: UNAVAILABLE_ERROR };
+  if (status.available) return null;
+  logger?.warn('refused a secret request because the secret backend is unavailable', { id });
+  return { id, ok: false, error: status.error ?? UNAVAILABLE_ERROR };
 }
 
-function resolveRequest(
+async function resolveRequest(
   id: string,
   message: Record<string, unknown>,
   secretStore: SecretStore,
   logger: SecretBridgeLogger | undefined,
-): SecretReply {
+  timeoutMs: number,
+): Promise<SecretReply> {
   const { type } = message;
 
   if (type === 'secret.get') {
@@ -251,11 +392,11 @@ function resolveRequest(
     if (unavailable !== null) return unavailable;
 
     try {
-      const value = secretStore.get(key);
+      const value = await withTimeout(secretStore.getAsync(key), timeoutMs);
       return value === undefined ? { id, ok: true } : { id, ok: true, value };
     } catch (error) {
       logger?.warn('secret read failed', { id, error: errorName(error) });
-      return { id, ok: false, error: GET_FAILED_ERROR };
+      return failureReply(id, error, GET_FAILED_ERROR);
     }
   }
 
@@ -270,11 +411,11 @@ function resolveRequest(
     if (unavailable !== null) return unavailable;
 
     try {
-      secretStore.set(key, value);
+      await withTimeout(secretStore.setAsync(key, value), timeoutMs);
       return { id, ok: true };
     } catch (error) {
       logger?.warn('secret write failed', { id, error: errorName(error) });
-      return { id, ok: false, error: SET_FAILED_ERROR };
+      return failureReply(id, error, SET_FAILED_ERROR);
     }
   }
 
@@ -287,19 +428,30 @@ function resolveRequest(
  * are accepted; everything else is answered with `ok: false`. Values are never logged and
  * never echoed back, and no reply is sent for a message that has no usable id.
  */
-export function handleChildMessage(
+export async function handleChildMessage(
   child: SecretBridgeChild,
   message: unknown,
   secretStore: SecretStore,
   logger?: SecretBridgeLogger,
-): SecretReply | null {
+  timeoutMs = SECRET_TIMEOUT_MS,
+): Promise<SecretReply | null> {
   const id = readId(message);
   if (id === null) {
     logger?.warn('ignored a secret message without a usable id');
     return null;
   }
+  // The browser bridge owns its own messages; do not answer them as secret errors.
+  if (typeof message === 'object' && message !== null && 'type' in message) {
+    if (message.type === 'browser.call') return null;
+  }
 
-  const reply = resolveRequest(id, message as Record<string, unknown>, secretStore, logger);
+  const reply = await resolveRequest(
+    id,
+    message as Record<string, unknown>,
+    secretStore,
+    logger,
+    timeoutMs,
+  );
   try {
     // Electron's utilityProcess message port has no targetOrigin; the rule targets window.postMessage.
     // oxlint-disable-next-line unicorn/require-post-message-target-origin
@@ -317,6 +469,295 @@ export function attachSecretBridge(
   logger?: SecretBridgeLogger,
 ): void {
   host.on('message', (message) => {
-    handleChildMessage(host, message, secretStore, logger);
+    // The reply is posted when the async store call settles; other messages and IPC
+    // keep running while a locked keyring prompt is open.
+    void handleChildMessage(host, message, secretStore, logger).catch((error: unknown) => {
+      logger?.warn('secret request failed', { error: errorName(error) });
+    });
   });
+}
+
+
+/** The page state the browser bridge reports; it never carries page content. */
+export interface BrowserState {
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+export type BrowserReadAction = 'snapshot' | 'console' | 'requests' | 'url';
+
+export interface BrowserSnapshotNode {
+  role: string;
+  name: string;
+}
+
+export interface BrowserConsoleEntry {
+  level: string;
+  text: string;
+}
+
+export interface BrowserRequestEntry {
+  method: string;
+  url: string;
+  status: number;
+}
+
+export type BrowserReadData =
+  | { action: 'snapshot'; url: string; title: string; nodes: BrowserSnapshotNode[]; truncated: boolean }
+  | { action: 'console'; entries: BrowserConsoleEntry[]; truncated: boolean }
+  | { action: 'requests'; entries: BrowserRequestEntry[]; truncated: boolean }
+  | { action: 'url'; url: string; title: string };
+
+export type BrowserCall =
+  | { method: 'navigate'; url: string }
+  | { method: 'state' }
+  | { method: 'read'; action: BrowserReadAction };
+
+export type BrowserCallResult =
+  | { method: 'navigate'; url: string; title: string }
+  | { method: 'state'; state: BrowserState }
+  | { method: 'read'; action: BrowserReadAction; data: BrowserReadData };
+
+export type BrowserReply =
+  | { id: string; type?: 'browser.reply'; ok: true; value: BrowserCallResult }
+  | { id: string; type?: 'browser.reply'; ok: false; error: string };
+
+export type BrowserPageEvent =
+  | 'did-start-loading'
+  | 'did-stop-loading'
+  | 'did-navigate'
+  | 'did-navigate-in-page'
+  | 'page-title-updated';
+
+/** The Electron surface the bridge drives; a hidden BrowserWindow in production. */
+export interface BrowserPage {
+  loadURL(url: string): Promise<void>;
+  getURL(): string;
+  getTitle(): string;
+  isLoading(): boolean;
+  canGoBack(): boolean;
+  canGoForward(): boolean;
+  on(event: BrowserPageEvent, listener: () => void): void;
+  /** Runs one read-only script in the page and returns its JSON-safe value. */
+  evaluate(script: string): Promise<unknown>;
+  /** Recent console messages, already bounded by the page adapter. */
+  consoleEntries(): BrowserConsoleEntry[];
+  /** Recent network completions, already bounded by the page adapter. */
+  requestEntries(): BrowserRequestEntry[];
+  destroy(): void;
+}
+
+export interface BrowserHostOptions {
+  /** Creates the hidden page on the first call, so an unused browser costs nothing. */
+  createPage(): BrowserPage;
+  notify(message: unknown): void;
+  logger?: SecretBridgeLogger;
+}
+
+export interface BrowserHost {
+  /** The view slice (#67) calls this when the user takes the page over or gives it back. */
+  takeover(active: boolean): void;
+  dispose(): void;
+}
+
+const UNSUPPORTED_CALL_ERROR = 'Unsupported browser call.';
+const BROWSER_CALL_FAILED_ERROR = 'The browser call failed.';
+
+/**
+ * A bounded outline of the page, run inside the renderer. It returns roles and short
+ * accessible names only: no HTML, no attributes, no page text beyond the label. The
+ * server assigns element refs and adds the untrusted label.
+ */
+const SNAPSHOT_SCRIPT = `(() => {
+  const MAX_NODES = 120;
+  const MAX_NAME = 120;
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS']);
+  const roles = {
+    H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', H5: 'heading', H6: 'heading',
+    A: 'link', BUTTON: 'button', INPUT: 'input', TEXTAREA: 'textbox', SELECT: 'combobox',
+    IMG: 'image', P: 'text', LI: 'listitem', TABLE: 'table', FORM: 'form', NAV: 'navigation',
+    MAIN: 'main', HEADER: 'banner', FOOTER: 'contentinfo', LABEL: 'label'
+  };
+  const nodes = [];
+  let truncated = false;
+  const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim().slice(0, MAX_NAME);
+  const nameOf = (el) => clean(
+    el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('alt') || el.innerText || el.textContent
+  );
+  const walk = (el, depth) => {
+    if (nodes.length >= MAX_NODES) { truncated = true; return; }
+    if (depth > 12) return;
+    if (SKIP.has(el.tagName)) return;
+    const role = roles[el.tagName];
+    if (role !== undefined) {
+      const name = nameOf(el);
+      if (name.length > 0) nodes.push({ role, name });
+    }
+    for (const child of el.children) walk(child, depth + 1);
+  };
+  if (document.body) walk(document.body, 0);
+  return { url: location.href, title: document.title, nodes, truncated };
+})()`;
+
+/**
+ * Only an absolute http(s) URL may be loaded from the bridge. A file, javascript or
+ * data URL would let a caller reach beyond a page.
+ */
+export function parseBrowserCall(value: unknown): BrowserCall | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record['method'] === 'state') return { method: 'state' };
+  if (record['method'] === 'read') {
+    const action = record['action'];
+    if (action === 'snapshot' || action === 'console' || action === 'requests' || action === 'url') {
+      return { method: 'read', action };
+    }
+    return null;
+  }
+  if (record['method'] !== 'navigate') return null;
+  const url = record['url'];
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) return null;
+  return { method: 'navigate', url: url.slice(0, 2_048) };
+}
+
+function browserState(page: BrowserPage): BrowserState {
+  return {
+    url: page.getURL(),
+    title: page.getTitle(),
+    loading: page.isLoading(),
+    canGoBack: page.canGoBack(),
+    canGoForward: page.canGoForward(),
+  };
+}
+
+/**
+ * The Electron-main side of the browser bridge. It answers `browser.call` requests with
+ * a typed reply, and pushes `browser.state` on every page transition plus
+ * `browser.takeover` when the view says the user took over. Page content and cookies
+ * stay in the page; the messages carry only URL, title and navigation flags.
+ */
+export function attachBrowserBridge(
+  host: SecretBridgeHost,
+  options: BrowserHostOptions,
+): BrowserHost {
+  let page: BrowserPage | null = null;
+
+  function notifyState(): void {
+    if (page === null) return;
+    options.notify({ type: 'browser.state', state: browserState(page) });
+  }
+
+  function ensurePage(): BrowserPage {
+    if (page !== null) return page;
+    const created = options.createPage();
+    for (const event of [
+      'did-start-loading',
+      'did-stop-loading',
+      'did-navigate',
+      'did-navigate-in-page',
+      'page-title-updated',
+    ] satisfies BrowserPageEvent[]) {
+      created.on(event, notifyState);
+    }
+    page = created;
+    return created;
+  }
+
+  function reply(message: BrowserReply): void {
+    try {
+      // Electron's utilityProcess message port has no targetOrigin; the rule targets window.postMessage.
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin
+      host.postMessage(message);
+    } catch (error) {
+      options.logger?.warn('could not reply to the server browser request', {
+        id: message.id,
+        error: errorName(error),
+      });
+    }
+  }
+
+  async function runCall(call: BrowserCall): Promise<BrowserCallResult> {
+    const current = ensurePage();
+    if (call.method === 'state') return { method: 'state', state: browserState(current) };
+    if (call.method === 'read') {
+      if (call.action === 'url') {
+        return {
+          method: 'read',
+          action: 'url',
+          data: { action: 'url', url: current.getURL(), title: current.getTitle() },
+        };
+      }
+      if (call.action === 'console') {
+        return {
+          method: 'read',
+          action: 'console',
+          data: { action: 'console', entries: current.consoleEntries(), truncated: false },
+        };
+      }
+      if (call.action === 'requests') {
+        return {
+          method: 'read',
+          action: 'requests',
+          data: { action: 'requests', entries: current.requestEntries(), truncated: false },
+        };
+      }
+      const raw = await current.evaluate(SNAPSHOT_SCRIPT);
+      const record = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
+      const nodes = Array.isArray(record['nodes'])
+        ? record['nodes'].flatMap((node) => {
+            if (typeof node !== 'object' || node === null) return [];
+            const entry = node as Record<string, unknown>;
+            if (typeof entry['role'] !== 'string' || typeof entry['name'] !== 'string') return [];
+            return [{ role: entry['role'], name: entry['name'] }];
+          })
+        : [];
+      return {
+        method: 'read',
+        action: 'snapshot',
+        data: {
+          action: 'snapshot',
+          url: typeof record['url'] === 'string' ? record['url'] : current.getURL(),
+          title: typeof record['title'] === 'string' ? record['title'] : current.getTitle(),
+          nodes: nodes.slice(0, 120),
+          truncated: record['truncated'] === true || nodes.length > 120,
+        },
+      };
+    }
+    await current.loadURL(call.url);
+    return { method: 'navigate', url: current.getURL() || call.url, title: current.getTitle() };
+  }
+
+  host.on('message', (message) => {
+    if (typeof message !== 'object' || message === null) return;
+    const record = message as Record<string, unknown>;
+    if (record['type'] !== 'browser.call') return;
+    const id = readId(message);
+    if (id === null) {
+      options.logger?.warn('ignored a browser call without a usable id');
+      return;
+    }
+    const call = parseBrowserCall(record['call']);
+    if (call === null) {
+      reply({ id, type: 'browser.reply', ok: false, error: UNSUPPORTED_CALL_ERROR });
+      return;
+    }
+    void runCall(call).then(
+      (value) => reply({ id, type: 'browser.reply', ok: true, value }),
+      (error: unknown) => {
+        options.logger?.warn('browser call failed', { id, error: errorName(error) });
+        reply({ id, type: 'browser.reply', ok: false, error: BROWSER_CALL_FAILED_ERROR });
+      },
+    );
+  });
+
+  return {
+    takeover: (active) => options.notify({ type: 'browser.takeover', active }),
+    dispose: () => {
+      page?.destroy();
+      page = null;
+    },
+  };
 }

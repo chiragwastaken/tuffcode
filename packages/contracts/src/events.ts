@@ -44,6 +44,18 @@ export const AdapterEventSchema = z.discriminatedUnion('type', [
     text: z.string(),
   }),
   z.object({
+    /** The live turn took this message for its next tool step; no turn row was created. */
+    type: z.literal('steer.accepted'),
+    turnId: IdSchema,
+    steerId: IdSchema,
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal('steer.cancelled'),
+    turnId: IdSchema,
+    steerId: IdSchema,
+  }),
+  z.object({
     type: z.literal('tool.started'),
     turnId: IdSchema,
     toolCallId: z.string(),
@@ -76,6 +88,12 @@ export const AdapterEventSchema = z.discriminatedUnion('type', [
     turnId: IdSchema,
     inputTokens: z.number().int().nonnegative().optional(),
     outputTokens: z.number().int().nonnegative().optional(),
+    /** Input tokens the provider served from its prompt cache. */
+    cachedInputTokens: z.number().int().nonnegative().optional(),
+    /** Input tokens this turn wrote into the prompt cache. */
+    cacheWriteInputTokens: z.number().int().nonnegative().optional(),
+    /** Output tokens the model spent on reasoning, when the provider separates them. */
+    reasoningOutputTokens: z.number().int().nonnegative().optional(),
     costUsd: z.number().nonnegative().optional(),
   }),
   z.object({
@@ -93,6 +111,17 @@ export const AdapterEventSchema = z.discriminatedUnion('type', [
     type: z.literal('notice'),
     message: z.string(),
     tone: z.enum(['info', 'warning']),
+    /**
+     * Set only on the renderer's synthetic row for a range dropped by the event cap;
+     * an adapter notice never carries it. Additive, so a reader that ignores it is
+     * unaffected.
+     */
+    trimmed: z
+      .object({
+        events: z.number().int().nonnegative(),
+        toolCalls: z.number().int().nonnegative(),
+      })
+      .optional(),
   }),
   z.object({
     type: z.literal('session.ended'),
@@ -113,8 +142,25 @@ const serverEvent = <T extends string, P extends z.ZodType>(type: T, payload: P)
     type: z.literal(type),
     threadId: IdSchema.optional(),
     seq: SeqSchema.optional(),
+    /**
+     * Set only on an event proxied from a paired server, so a local frame and a
+     * forwarded one stay distinguishable. Optional: every existing frame parses
+     * unchanged, and a reader that ignores the tag sees the peer event as before.
+     */
+    peerId: IdSchema.optional(),
     payload,
   });
+
+/** Per-file counts for the Problems section; paths are worktree relative. */
+export const DiagnosticsFileSchema = z.object({
+  path: z.string(),
+  errors: z.number().int().nonnegative(),
+  warnings: z.number().int().nonnegative(),
+  sources: z.string().array(),
+});
+export type DiagnosticsFileSummary = z.infer<typeof DiagnosticsFileSchema>;
+export const DiagnosticsSummarySchema = z.object({ files: DiagnosticsFileSchema.array() });
+export type DiagnosticsSummary = z.infer<typeof DiagnosticsSummarySchema>;
 
 export const ServerEventSchema = z.discriminatedUnion('type', [
   serverEvent('thread.updated', ThreadSchema),
@@ -125,6 +171,8 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
     seq: SeqSchema,
     // The persisted row's timestamp, so a live frame and the replayed row agree.
     createdAt: IsoDateTimeSchema,
+    /** Set only when the frame was proxied from a paired server. */
+    peerId: IdSchema.optional(),
     payload: AdapterEventSchema,
   }),
   serverEvent('approval.requested', ApprovalSchema),
@@ -219,6 +267,10 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
     }),
   ),
   serverEvent('plugins.updated', InstalledPluginSchema.array()),
+  serverEvent(
+    'diagnostics.updated',
+    z.object({ threadId: IdSchema, files: DiagnosticsFileSchema.array() }),
+  ),
   /** Discovered commands changed; the palette drops its cache and refetches. */
   serverEvent('commands.updated', z.object({})),
   /** Discovered skills changed; the palette drops its cache and refetches. */
@@ -265,6 +317,17 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
     z.object({
       message: z.string(),
       code: z.string().optional(),
+      /**
+       * Set by the socket layer on a frame it replays from the in-memory ring. A live
+       * frame is unmarked, so a renderer can tell "the same failure replayed to a new
+       * socket" from "the same failure happening again".
+       */
+      replayed: z.boolean().optional(),
+      /**
+       * One id per server process, set on every warning frame. A new process failing is a
+       * new failure even when the text is identical, so the renderer keys suppression on it.
+       */
+      instance: z.string().optional(),
     }),
   ),
 ]);

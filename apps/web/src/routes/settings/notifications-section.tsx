@@ -8,6 +8,7 @@ import { SettingsRow } from '../../components/settings/settings-row';
 import { SettingsSectionHeader } from '../../components/settings/settings-section-header';
 import { useSettingsDraft } from '../../components/settings/use-settings-draft';
 import { useAppStore } from '../../store/app-store';
+import { selectThreads } from '../../store/device-registry';
 import type { NotifyTestResult } from '../../types';
 import { Toggle } from './capabilities-section';
 
@@ -56,7 +57,7 @@ export function NotificationsSection() {
     setTestState({ status: 'sending' });
     try {
       // A real thread gives the click somewhere to land; an empty store means no route.
-      const threads = useAppStore.getState().threads;
+      const threads = selectThreads(useAppStore.getState());
       const result = await bridge.notifyTest(
         testNotificationRequest(threads, !(notifications?.sound ?? true)),
       );

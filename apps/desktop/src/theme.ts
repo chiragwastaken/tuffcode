@@ -69,10 +69,11 @@ export function applyThemeChrome(target: ThemeChromeTarget, theme: ResolvedTheme
 }
 
 /**
- * Reads the persisted theme straight from the settings table so the first paint already
- * has the right chrome. Anything missing or unreadable falls back to dark.
+ * Reads the persisted theme preference, `system` included, straight from the settings
+ * table. Anything missing or unreadable falls back to dark. Read on every OS theme
+ * change so a preference the renderer has just written is never stale.
  */
-export function readPersistedTheme(file: string): ResolvedTheme {
+export function readPersistedThemePreference(file: string): Theme {
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(file, { readOnly: true });
@@ -82,10 +83,28 @@ export function readPersistedTheme(file: string): ResolvedTheme {
     const raw = row?.value;
     if (typeof raw !== 'string') return 'dark';
     const stored: unknown = JSON.parse(raw);
+    if (stored === 'system') return 'system';
     return typeof stored === 'string' && isLightThemeId(stored) ? 'light' : 'dark';
   } catch {
     return 'dark';
   } finally {
     db?.close();
   }
+}
+
+/** The slice of `nativeTheme` the OS change handler reads, so it stays testable. */
+export interface NativeThemeLike {
+  readonly shouldUseDarkColors: boolean;
+}
+
+/**
+ * The theme an OS change calls for. `null` means do nothing: an explicit dark or light
+ * preference is the user's choice and an OS flip must not repaint it.
+ */
+export function handleSystemThemeUpdate(
+  preference: Theme,
+  nativeTheme: NativeThemeLike,
+): ResolvedTheme | null {
+  if (preference !== 'system') return null;
+  return resolveTheme(preference, nativeTheme.shouldUseDarkColors);
 }

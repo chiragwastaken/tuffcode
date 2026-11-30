@@ -1,3 +1,4 @@
+import { estimateTokens } from '@tuffcode/prompt';
 import { describe, expect, it } from 'vitest';
 import { createTestContext, type TestContext } from '../test-support.js';
 import { measureContext } from './service.js';
@@ -67,6 +68,29 @@ describe('measureContext', () => {
       expect(user?.tokens).toBe(1 + 700);
       const messages = measured.segments.find((segment) => segment.name === 'messages');
       expect(messages?.tokens).toBe(0);
+    } finally {
+      ctx.dispose();
+    }
+  });
+
+  it('counts the compact digest, which the next handoff summary replays', () => {
+    const { ctx, threadId } = setup();
+    try {
+      const content = 'Compacted 12 earlier messages.\n- user: something folded';
+      ctx.repos.messages.add({
+        id: 'msg_compact_1',
+        threadId,
+        role: 'system',
+        content,
+        createdAt: ISO,
+      });
+      const thread = ctx.repos.threads.get(threadId);
+      if (thread === undefined) throw new Error('thread missing');
+
+      const measured = measureContext(ctx.repos, thread, []);
+      const messages = measured.segments.find((segment) => segment.name === 'messages');
+      // One copy: the digest is a stored row the handoff replays, not a second charge.
+      expect(messages?.tokens).toBe(estimateTokens(content));
     } finally {
       ctx.dispose();
     }

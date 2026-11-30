@@ -2,6 +2,7 @@ import { IconButton, cn } from '@tuffcode/ui';
 import { PanelRightClose, X } from 'lucide-react';
 import { Suspense, lazy, useEffect, useState } from 'react';
 import { useAppStore } from '../../store/app-store';
+import { selectThread } from '../../store/device-registry';
 import { requestTerminalAt } from '../terminal/terminal-requests';
 import { ActivityPanel } from './ActivityPanel';
 import {
@@ -65,8 +66,13 @@ export function InspectorPanel({
   onCollapse,
   promptRequest,
 }: InspectorPanelProps) {
-  const thread = useAppStore((state) => state.threads[threadId]);
-  const tabs = visibleDockTabs(dock, thread);
+  const thread = useAppStore((state) => selectThread(state, threadId));
+  const remote = useAppStore((state) => state.bootstrap?.remote === true);
+  // A paired device has no shell and no arbitrary file reads, so a persisted dock that
+  // names those tabs is filtered here as well as in the phone menu.
+  const tabs = visibleDockTabs(dock, thread).filter(
+    (tab) => !remote || (tab !== 'terminal' && tab !== 'files' && tab !== 'brain'),
+  );
   const active = activeDockTab(dock, thread);
   const [mounted, setMounted] = useState<readonly InspectorTab[]>(() => (active === null ? [] : [active]));
 
@@ -136,6 +142,7 @@ export function InspectorPanel({
               projectId={thread?.projectId ?? null}
               promptRequest={promptRequest}
               onOpenInTerminal={(path) => {
+                if (remote) return;
                 onOpenTab('terminal');
                 requestTerminalAt(path);
               }}

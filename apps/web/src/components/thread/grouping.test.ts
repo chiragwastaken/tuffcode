@@ -1,14 +1,20 @@
 import type { AdapterEvent, ThreadEventRow } from '@tuffcode/contracts';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { trimThreadEvents } from '../../store/app-store';
 import {
   groupTimeline,
   collapseToolRuns,
+  subagentGroupLabel,
   toolGroupSummary,
   toolInputText,
   toolSummary,
   type LocalUserMessage,
+  type SubagentTimelineInput,
   type TimelineItem,
 } from './grouping';
+import { NoticeRow } from './timeline-items';
 import { foldTurnSteps, groupTurnBlocks } from './turn-blocks';
 
 function event(
@@ -41,12 +47,12 @@ function message(overrides: Partial<LocalUserMessage> = {}): LocalUserMessage {
 
 function persisted(
   id: string,
-  role: 'user' | 'assistant',
+  role: 'user' | 'assistant' | 'system',
   content: string,
   createdAt: string,
   threadId = 'thread-1',
 ) {
-  return { id, threadId, role, content, createdAt } as const;
+  return { id, threadId, turnId: null, role, content, createdAt } as const;
 }
 
 describe('groupTimeline', () => {
@@ -645,6 +651,128 @@ describe('turn ordering', () => {
   });
 });
 
+describe('compacted transcript', () => {
+  const digest = [
+    'Compacted 3 earlier messages.',
+    '- user: first prompt',
+    '- assistant: first answer',
+    '- user: second prompt',
+  ].join('\n');
+
+  /**
+   * The rows a compact leaves behind: one system digest, the retained tail, and the
+   * untouched event log. The cut lands between turn-2's prompt and its answer, which
+   * is exactly how `compactThread` slices the rows.
+   */
+  function compactedSnapshot() {
+    return {
+      messages: [
+        persisted('msg_turn-2_assistant', 'assistant', 'second answer', '2026-01-01T00:00:06.000Z'),
+        persisted('msg_turn-3_user', 'user', 'third prompt', '2026-01-01T00:00:07.000Z'),
+        persisted('msg_turn-3_assistant', 'assistant', 'third answer', '2026-01-01T00:00:08.000Z'),
+        persisted('msg_compact_1', 'system', digest, '2026-01-01T00:00:09.000Z'),
+      ],
+      events: [
+        event(1, { type: 'turn.started', turnId: 'turn-1' }, '2026-01-01T00:00:01.000Z'),
+        event(
+          2,
+          {
+            type: 'tool.started',
+            turnId: 'turn-1',
+            toolCallId: 'c1',
+            name: 'read_file',
+            input: { path: 'a.ts' },
+          },
+          '2026-01-01T00:00:02.000Z',
+        ),
+        event(
+          3,
+          { type: 'tool.finished', turnId: 'turn-1', toolCallId: 'c1', output: 'ok', isError: false },
+          '2026-01-01T00:00:02.500Z',
+        ),
+        event(4, { type: 'text.delta', turnId: 'turn-1', text: 'first answer' }, '2026-01-01T00:00:03.000Z'),
+        event(5, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }, '2026-01-01T00:00:04.000Z'),
+        event(6, { type: 'text.delta', turnId: 'turn-2', text: 'second answer' }, '2026-01-01T00:00:05.000Z'),
+        event(7, { type: 'turn.finished', turnId: 'turn-2', reason: 'complete' }, '2026-01-01T00:00:06.000Z'),
+        event(8, { type: 'text.delta', turnId: 'turn-3', text: 'third answer' }, '2026-01-01T00:00:07.500Z'),
+        event(9, { type: 'turn.finished', turnId: 'turn-3', reason: 'complete' }, '2026-01-01T00:00:08.500Z'),
+      ],
+    };
+  }
+
+  it('shows the digest above the kept rows and hides every folded turn', () => {
+    const snapshot = compactedSnapshot();
+    const items = groupTimeline({ ...snapshot, userMessages: [], approvals: {} });
+
+    expect(items.map((item) => item.kind)).toEqual(['summary', 'user', 'assistant']);
+    const summary = items[0];
+    if (summary?.kind !== 'summary') throw new Error('Expected a summary row.');
+    expect(summary.text).toBe(digest);
+
+    // A folded turn keeps its events, so its answer and tools must not survive the
+    // loss of its prompt. The digest sits first even though it was written last.
+    const turns = items.flatMap((item) =>
+      'turnId' in item && item.turnId !== null ? [item.turnId] : [],
+    );
+    expect([...new Set(turns)]).toEqual(['turn-3']);
+    expect(items.some((item) => item.kind === 'tool' || item.kind === 'tool-group')).toBe(false);
+
+    const blocks = foldTurnSteps(groupTurnBlocks(items));
+    expect(blocks.map((block) => block.kind)).toEqual(['summary', 'user', 'final']);
+  });
+
+  it('renders the same transcript from the serialized rows a reload reads', () => {
+    const snapshot = compactedSnapshot();
+    const live = groupTimeline({ ...snapshot, userMessages: [], approvals: {} });
+
+    // A reload replays the stored messages and every event from seq 0 with no local
+    // echoes, so the digest has to come from the database rows alone.
+    const reloaded = JSON.parse(JSON.stringify(snapshot)) as typeof snapshot;
+    const again = groupTimeline({
+      events: reloaded.events,
+      messages: reloaded.messages,
+      userMessages: [],
+      approvals: {},
+    });
+
+    expect(again).toEqual(live);
+    expect(again[0]?.kind).toBe('summary');
+  });
+
+  it('keeps a turn started after the compact while its echo has no turn id', () => {
+    const snapshot = compactedSnapshot();
+    const items = groupTimeline({
+      events: [
+        ...snapshot.events,
+        event(10, { type: 'turn.started', turnId: 'turn-4' }, '2026-01-01T00:00:10.000Z'),
+        event(
+          11,
+          { type: 'text.delta', turnId: 'turn-4', text: 'live answer' },
+          '2026-01-01T00:00:11.000Z',
+        ),
+      ],
+      messages: snapshot.messages,
+      // The optimistic echo carries no turn id until the send response arrives, so an
+      // event that beats that response must not read as a folded turn.
+      userMessages: [
+        message({
+          id: 'echo-1',
+          turnId: null,
+          text: 'live prompt',
+          createdAt: '2026-01-01T00:00:10.000Z',
+        }),
+      ],
+      approvals: {},
+    });
+
+    expect(items.some((item) => item.kind === 'assistant' && item.text === 'live answer')).toBe(
+      true,
+    );
+    expect(items[0]?.kind).toBe('summary');
+    expect(items.some((item) => 'turnId' in item && item.turnId === 'turn-1')).toBe(false);
+  });
+});
+
 describe('streaming termination', () => {
   it('closes the older turn when a new send starts before it finishes', () => {
     const items = groupTimeline({
@@ -935,5 +1063,269 @@ describe('toolSummary', () => {
     const summary = toolSummary({ command: 'a'.repeat(200) });
     expect(summary.length).toBe(80);
     expect(summary.endsWith('...')).toBe(true);
+  });
+});
+
+function subagent(overrides: Partial<SubagentTimelineInput> = {}): SubagentTimelineInput {
+  return {
+    childId: 'child-a',
+    type: 'explorer',
+    status: 'running',
+    task: 'Map the repo',
+    ...overrides,
+  };
+}
+
+/** One parent turn that spawns every child, then a later turn with no children. */
+function spawnEvents(children: readonly SubagentTimelineInput[]): ThreadEventRow[] {
+  const rows: ThreadEventRow[] = [
+    event(1, { type: 'turn.started', turnId: 'turn-1' }),
+    event(2, { type: 'text.delta', turnId: 'turn-1', text: 'Delegating' }),
+  ];
+  children.forEach((child, index) => {
+    rows.push(
+      event(3 + index * 2, {
+        type: 'tool.started',
+        turnId: 'turn-1',
+        toolCallId: `spawn-${child.childId}`,
+        name: 'subagent',
+        input: { type: child.type, task: child.task ?? '' },
+      }),
+      event(4 + index * 2, {
+        type: 'tool.finished',
+        turnId: 'turn-1',
+        toolCallId: `spawn-${child.childId}`,
+        output: `Spawned ${child.childId}`,
+        isError: false,
+      }),
+    );
+  });
+  rows.push(
+    event(90, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }),
+    event(91, { type: 'turn.started', turnId: 'turn-2' }),
+    event(92, { type: 'text.delta', turnId: 'turn-2', text: 'Meanwhile' }),
+    event(93, { type: 'turn.finished', turnId: 'turn-2', reason: 'complete' }),
+  );
+  return rows;
+}
+
+function groupSubagents(children: readonly SubagentTimelineInput[]): TimelineItem[] {
+  return groupTimeline({
+    events: spawnEvents(children),
+    userMessages: [],
+    approvals: {},
+    subagents: children,
+    threadId: 'thread-1',
+  });
+}
+
+function subagentIds(items: readonly TimelineItem[]): string[] {
+  return items.flatMap((item) => (item.kind === 'subagent' ? [item.childId] : []));
+}
+
+function positions(items: readonly TimelineItem[]): [string, number][] {
+  return items.flatMap((item, index) =>
+    item.kind === 'subagent' ? [[item.childId, index] as [string, number]] : [],
+  );
+}
+
+describe('subagent timeline rows', () => {
+  it('keeps two settled rows and folds three live children after them', () => {
+    const items = groupSubagents([
+      subagent({ childId: 'child-a', status: 'done' }),
+      subagent({ childId: 'child-b', status: 'done' }),
+      subagent({ childId: 'child-c', status: 'running', type: 'worker' }),
+      subagent({ childId: 'child-d', status: 'queued' }),
+      subagent({ childId: 'child-e', status: 'running' }),
+    ]);
+
+    expect(items.map((item) => item.kind)).toEqual([
+      'assistant',
+      'tool-group',
+      'subagent',
+      'subagent',
+      'subagent-group',
+      'assistant',
+    ]);
+    expect(subagentIds(items)).toEqual(['child-a', 'child-b']);
+
+    const folded = items[4];
+    if (folded?.kind !== 'subagent-group') throw new Error('Expected the folded row.');
+    expect(folded.key).toBe('subagents-live-thread-1');
+    expect(folded.children.map((child) => child.childId)).toEqual([
+      'child-c',
+      'child-d',
+      'child-e',
+    ]);
+    expect(subagentGroupLabel(folded.children.length)).toBe('3 subagents');
+    // The row sits after the last settled child and before the next non-agent row.
+    expect(items[5]?.kind).toBe('assistant');
+  });
+
+  it('leaves the settled rows at the same indices with or without live children', () => {
+    const settled = [
+      subagent({ childId: 'child-a', status: 'done' }),
+      subagent({ childId: 'child-b', status: 'done' }),
+    ];
+    const before = groupSubagents(settled);
+    const after = groupSubagents([...settled, subagent({ childId: 'child-c' })]);
+
+    expect(positions(after)).toEqual(positions(before));
+    expect(positions(before)).toEqual([
+      ['child-a', 2],
+      ['child-b', 3],
+    ]);
+  });
+
+  it('renders no folded row when every child has settled', () => {
+    const items = groupSubagents([
+      subagent({ childId: 'child-a', status: 'done' }),
+      subagent({ childId: 'child-b', status: 'failed' }),
+      subagent({ childId: 'child-c', status: 'cancelled' }),
+    ]);
+
+    expect(items.some((item) => item.kind === 'subagent-group')).toBe(false);
+    expect(subagentIds(items)).toEqual(['child-a', 'child-b', 'child-c']);
+  });
+
+  it('labels a single live child in the singular', () => {
+    const items = groupSubagents([subagent({ childId: 'child-a' })]);
+    const folded = items.find((item) => item.kind === 'subagent-group');
+    if (folded?.kind !== 'subagent-group') throw new Error('Expected the folded row.');
+
+    expect(folded.children).toHaveLength(1);
+    expect(subagentGroupLabel(folded.children.length)).toBe('1 subagent');
+  });
+
+  it('treats a queued child as live', () => {
+    const items = groupSubagents([subagent({ childId: 'child-a', status: 'queued' })]);
+    const folded = items.find((item) => item.kind === 'subagent-group');
+    if (folded?.kind !== 'subagent-group') throw new Error('Expected the folded row.');
+
+    expect(folded.children.map((child) => child.status)).toEqual(['queued']);
+  });
+
+  it('keeps failed and cancelled children as their own rows', () => {
+    const items = groupSubagents([
+      subagent({ childId: 'child-a', status: 'failed' }),
+      subagent({ childId: 'child-b', status: 'cancelled' }),
+      subagent({ childId: 'child-c', status: 'running' }),
+    ]);
+
+    expect(items.map((item) => item.kind)).toEqual([
+      'assistant',
+      'tool-group',
+      'subagent',
+      'subagent',
+      'subagent-group',
+      'assistant',
+    ]);
+    expect(subagentIds(items)).toEqual(['child-a', 'child-b']);
+  });
+
+  it('takes the first live row place when nothing has settled yet', () => {
+    const items = groupSubagents([
+      subagent({ childId: 'child-a' }),
+      subagent({ childId: 'child-b' }),
+    ]);
+
+    expect(items.map((item) => item.kind)).toEqual([
+      'assistant',
+      'tool-group',
+      'subagent-group',
+      'assistant',
+    ]);
+    expect(items[2]?.kind === 'subagent-group' && items[2].children.length).toBe(2);
+  });
+
+  it('matches a live spawn call by its task before the child id is in the output', () => {
+    const items = groupTimeline({
+      events: [
+        event(1, { type: 'turn.started', turnId: 'turn-1' }),
+        event(2, {
+          type: 'tool.started',
+          turnId: 'turn-1',
+          toolCallId: 'spawn-1',
+          name: 'subagent',
+          input: { type: 'explorer', task: 'Map the repo' },
+        }),
+        event(3, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }),
+      ],
+      userMessages: [],
+      approvals: {},
+      subagents: [subagent({ childId: 'child-a', task: 'Map the repo' })],
+      threadId: 'thread-1',
+    });
+
+    expect(items.map((item) => item.kind)).toEqual(['tool', 'subagent-group']);
+  });
+
+  it('keeps a child whose spawn row is missing instead of dropping it', () => {
+    const items = groupTimeline({
+      events: [
+        event(1, { type: 'turn.started', turnId: 'turn-1' }),
+        event(2, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }),
+      ],
+      userMessages: [],
+      approvals: {},
+      subagents: [subagent({ childId: 'orphan', status: 'done', task: 'Unmatched' })],
+      threadId: 'thread-1',
+    });
+
+    expect(items.map((item) => item.kind)).toEqual(['subagent']);
+    expect(subagentIds(items)).toEqual(['orphan']);
+  });
+});
+
+describe('trimmed transcript', () => {
+  it('renders the rows that stay and the summary of the range that went', () => {
+    const events = [
+      event(1, {
+        type: 'tool.started',
+        turnId: 'turn-1',
+        toolCallId: 'call_1',
+        name: 'bash',
+        input: { command: 'first' },
+      }),
+      event(2, {
+        type: 'tool.finished',
+        turnId: 'turn-1',
+        toolCallId: 'call_1',
+        output: 'ok',
+        isError: false,
+      }),
+      event(3, {
+        type: 'tool.started',
+        turnId: 'turn-2',
+        toolCallId: 'call_2',
+        name: 'bash',
+        input: { command: 'second' },
+      }),
+      event(4, {
+        type: 'tool.finished',
+        turnId: 'turn-2',
+        toolCallId: 'call_2',
+        output: 'ok',
+        isError: false,
+      }),
+      event(5, { type: 'text.delta', turnId: 'turn-2', text: 'done' }),
+    ];
+
+    const trimmed = trimThreadEvents(events, 4);
+    expect(trimmed).toHaveLength(4);
+
+    const items = groupTimeline({ events: trimmed, userMessages: [], approvals: {} });
+    const notice = items.find((item) => item.kind === 'notice');
+    if (notice?.kind !== 'notice') throw new Error('expected the trim summary notice');
+    expect(notice.text).toContain('Trimmed 2 events (1 tool call)');
+    expect(items.some((item) => item.kind === 'tool' && item.toolCallId === 'call_2')).toBe(true);
+    expect(items.some((item) => item.kind === 'assistant' && item.text === 'done')).toBe(true);
+
+    const blocks = groupTurnBlocks(items);
+    expect(blocks.some((block) => block.kind === 'tools')).toBe(true);
+    expect(blocks.some((block) => block.kind === 'notice')).toBe(true);
+    const html = renderToStaticMarkup(createElement(NoticeRow, { item: notice }));
+    expect(html).toContain('Trimmed 2 events (1 tool call)');
+    expect(html).toContain('full transcript is still stored');
   });
 });

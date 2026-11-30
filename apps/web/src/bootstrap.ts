@@ -2,6 +2,23 @@ import type { BootstrapInfo, BootstrapResponse, TuffcodeBridge } from './types';
 
 /** Path the browser uses to learn how to reach the server that served the page. */
 export const BOOTSTRAP_PATH = '/bootstrap';
+
+/**
+ * A bootstrap 401 means this device's session is gone, not that the network failed.
+ * The boot path and the socket probe both use this to tell the two apart.
+ */
+export class BootstrapUnauthorizedError extends Error {
+  readonly status = 401;
+
+  constructor() {
+    super(`${BOOTSTRAP_PATH} answered with HTTP 401.`);
+    this.name = 'BootstrapUnauthorizedError';
+  }
+}
+
+export function isBootstrapUnauthorized(error: unknown): boolean {
+  return error instanceof BootstrapUnauthorizedError;
+}
 /** Socket path the server names in its bootstrap response, and the default. */
 export const WS_PATH = '/ws';
 
@@ -21,6 +38,25 @@ export interface BootstrapSources {
   bridge?: Partial<TuffcodeBridge>;
   fetchImpl?: typeof fetch;
   location?: BootstrapLocation;
+}
+
+/**
+ * `/bootstrap` answered, but not with success. A served page without a session cookie
+ * gets 401, which is how the web app learns it is a remote peer that still has to pair.
+ */
+export class BootstrapHttpError extends Error {
+  readonly status: number;
+  /** The server's `error` code when the body had one, so boot can name the cause. */
+  readonly code: string | undefined;
+
+  constructor(status: number, code?: string) {
+    super(
+      `${BOOTSTRAP_PATH} answered with HTTP ${status}${code === undefined ? '' : ` (${code})`}.`,
+    );
+    this.name = 'BootstrapHttpError';
+    this.status = status;
+    this.code = code;
+  }
 }
 
 /** The desktop server listens on loopback with an OS assigned port. */
@@ -49,6 +85,12 @@ function readText(source: Record<string, unknown>, key: string, allowEmpty = fal
     throw new Error(`${BOOTSTRAP_PATH} reported an empty ${key}.`);
   }
   return value;
+}
+
+function errorCodeOf(body: unknown): string | undefined {
+  if (typeof body !== 'object' || body === null) return undefined;
+  const code = (body as Record<string, unknown>).error;
+  return typeof code === 'string' && code.length > 0 ? code : undefined;
 }
 
 /** Validates the served origin's answer before anything trusts it. */
@@ -88,10 +130,33 @@ async function fetchBootstrap(fetchImpl: typeof fetch): Promise<BootstrapRespons
     credentials: 'include',
     headers: { accept: 'application/json' },
   });
+  if (response.status === 401) throw new BootstrapUnauthorizedError();
   if (!response.ok) {
-    throw new Error(`${BOOTSTRAP_PATH} answered with HTTP ${response.status}.`);
+    const body = await response.json().catch(() => undefined);
+    throw new BootstrapHttpError(response.status, errorCodeOf(body));
   }
   return parseBootstrapResponse(await response.json());
+}
+
+/**
+ * True while /bootstrap still accepts this device's cookie. A network failure is not an
+ * answer, so it reports true and lets the socket client retry with backoff. The timeout
+ * keeps a blackholed network from stalling the reconnect schedule.
+ */
+export async function probeSession(
+  fetchImpl: typeof fetch = globalThis.fetch,
+  timeoutMs = 3_000,
+): Promise<boolean> {
+  try {
+    const response = await fetchImpl(BOOTSTRAP_PATH, {
+      credentials: 'include',
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.status !== 401;
+  } catch {
+    return true;
+  }
 }
 
 /**

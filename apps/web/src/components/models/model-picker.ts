@@ -1,4 +1,12 @@
-import type { Model, ProviderKind, ProviderView } from '@tuffcode/contracts';
+import {
+  MAX_MODEL_ID_LENGTH,
+  MODEL_ID_PATTERN,
+  type Model,
+  type ProviderKind,
+  type ProviderView,
+} from '@tuffcode/contracts';
+
+export { MAX_MODEL_ID_LENGTH };
 
 /**
  * Where a provider's model list came from. `list` marks the `models.list`
@@ -128,10 +136,6 @@ export function resolvePickerKey(input: PickerKeyInput): PickerKeyAction | null 
       return null;
   }
 }
-
-const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+~-]*$/;
-
-export const MAX_MODEL_ID_LENGTH = 200;
 
 export type ManualModelCheck = { ok: true; modelId: string } | { ok: false; error: string };
 

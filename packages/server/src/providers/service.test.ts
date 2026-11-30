@@ -1,10 +1,12 @@
 import type { ProviderView } from '@tuffcode/contracts';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { selectReviewer } from '../council/family.js';
 import { createEventBus, type EventBus } from '../events.js';
 import { RpcError } from '../errors.js';
 import { createSecretBridge, type Secrets } from '../secrets/bridge.js';
 import { createTestContext, type TestContext } from '../test-support.js';
 import type { CommandResult, RunCommand } from './command.js';
+import type { RetrySeams } from './fetch-retry.js';
 import { createProviderHandlers } from './rpc.js';
 import {
   createProvidersService,
@@ -59,6 +61,7 @@ describe('providers service', () => {
       fetchFn?: typeof fetch;
       runCommand?: RunCommand;
       discovery?: ProviderDiscoveryOverrides;
+      retry?: RetrySeams;
     } = {},
   ): ProvidersService {
     return createProvidersService({
@@ -68,6 +71,7 @@ describe('providers service', () => {
       resolveCommand: async (name) => overrides.commands?.[name] ?? null,
       fetchFn: overrides.fetchFn ?? fakeFetch(async () => new Response('{}', { status: 404 })),
       ...(overrides.runCommand === undefined ? {} : { runCommand: overrides.runCommand }),
+      ...(overrides.retry === undefined ? {} : { retry: overrides.retry }),
       discovery: overrides.discovery ?? {
         queryFn: () => ({ supportedModels: async () => [] }),
         listCodexModels: async () => null,
@@ -367,6 +371,56 @@ describe('providers service', () => {
     expect(failed.detail).not.toContain('sk-live-secret');
   });
 
+  it('retries a transient 502 and reports the provider as working', async () => {
+    let calls = 0;
+    const flaky = build({
+      retry: { sleep: async () => undefined, random: () => 0 },
+      fetchFn: fakeFetch(async () => {
+        calls += 1;
+        return calls === 1
+          ? new Response('bad gateway', { status: 502 })
+          : new Response(JSON.stringify({ data: [{ id: 'recovered' }] }), { status: 200 });
+      }),
+    });
+    // Inserted directly so the background refresh after an upsert cannot spend an attempt.
+    ctx.repos.providers.upsert({
+      id: 'prv_flaky',
+      kind: 'openai-compatible',
+      label: 'Flaky',
+      config: { baseUrl: 'https://api.example.com/v1' },
+    });
+
+    await expect(flaky.test('prv_flaky')).resolves.toEqual({
+      ok: true,
+      detail: '1 models available',
+      models: ['recovered'],
+    });
+    expect(calls).toBe(2);
+  });
+
+  it('fails once on a permanent 401 instead of retrying a bad key', async () => {
+    let calls = 0;
+    const denied = build({
+      retry: { sleep: async () => undefined, random: () => 0 },
+      fetchFn: fakeFetch(async () => {
+        calls += 1;
+        return new Response('nope', { status: 401 });
+      }),
+    });
+    ctx.repos.providers.upsert({
+      id: 'prv_denied',
+      kind: 'openai-compatible',
+      label: 'Denied',
+      config: { baseUrl: 'https://api.example.com/v1' },
+    });
+
+    await expect(denied.test('prv_denied')).resolves.toEqual({
+      ok: false,
+      detail: 'endpoint returned HTTP 401',
+    });
+    expect(calls).toBe(1);
+  });
+
   it('clears the secret best effort and broadcasts the removal', async () => {
     await service.upsert({
       id: 'prv_a',
@@ -528,6 +582,176 @@ describe('providers service', () => {
       ]);
     });
     expect(queried).toEqual(['C:/tools/claude.exe']);
+  });
+
+  it('persists a hand-typed model and keeps it across a refresh', async () => {
+    const serviceWithModels = build({
+      fetchFn: fakeFetch(async () => new Response(JSON.stringify({ data: [] }), { status: 200 })),
+    });
+    const view = await serviceWithModels.upsert({
+      id: 'prv_api',
+      kind: 'openai-compatible',
+      label: 'API',
+      config: {
+        baseUrl: 'https://gateway.test/v1',
+        models: [{ id: 'seed', label: 'Seed', isDefault: true }],
+      },
+      secret: 'sk-test',
+    });
+    await serviceWithModels.models(view.id, true);
+
+    const added = serviceWithModels.addModel(view.id, 'hand-1', 'Hand 1');
+    expect(added.map((model) => model.modelId).toSorted()).toEqual(['hand-1', 'seed']);
+
+    const refreshed = await serviceWithModels.models(view.id, true);
+    expect(refreshed.models.map((model) => model.modelId).toSorted()).toEqual(['hand-1', 'seed']);
+    expect(refreshed.error).toBeUndefined();
+  });
+
+  it('keeps a hand-typed model when the endpoint rejects the key', async () => {
+    const denied = build({
+      fetchFn: fakeFetch(async () => new Response('denied', { status: 401 })),
+    });
+    const view = await denied.upsert({
+      id: 'prv_denied',
+      kind: 'openai-compatible',
+      label: 'Denied',
+      config: { baseUrl: 'https://gateway.test/v1' },
+      secret: 'sk-bad',
+    });
+    denied.addModel(view.id, 'hand-1');
+
+    const refreshed = await denied.models(view.id, true);
+    expect(refreshed.error).toContain('401');
+    expect(refreshed.models.map((model) => model.modelId)).toEqual(['hand-1']);
+  });
+
+  it('keeps a hand-typed model when the provider config is saved again', async () => {
+    const offline = build({
+      fetchFn: fakeFetch(async () => new Response('nope', { status: 500 })),
+    });
+    const view = await offline.upsert({
+      id: 'prv_api',
+      kind: 'openai-compatible',
+      label: 'API',
+      config: {
+        baseUrl: 'https://gateway.test/v1',
+        models: [{ id: 'seed', label: 'Seed', isDefault: true }],
+      },
+    });
+    offline.addModel(view.id, 'hand-1');
+
+    await offline.upsert({
+      id: view.id,
+      kind: 'openai-compatible',
+      label: 'API renamed',
+      config: {
+        baseUrl: 'https://gateway.test/v1',
+        models: [{ id: 'seed-2', label: 'Seed 2', isDefault: true }],
+      },
+    });
+
+    expect(offline.listModels(view.id).map((model) => model.modelId).toSorted()).toEqual([
+      'hand-1',
+      'seed-2',
+    ]);
+  });
+
+  it('clears a carried manual default when a save introduces a new default', async () => {
+    const offline = build({
+      fetchFn: fakeFetch(async () => new Response('nope', { status: 500 })),
+    });
+    const view = await offline.upsert({
+      id: 'prv_api',
+      kind: 'openai-compatible',
+      label: 'API',
+      config: {
+        baseUrl: 'https://gateway.test/v1',
+        family: 'openai',
+        models: [{ id: 'old-default', label: 'Old', isDefault: true }],
+      },
+    });
+    offline.addModel(view.id, 'hand-1');
+    ctx.repos.providers.replaceModels(
+      view.id,
+      ctx.repos.providers.listModels(view.id).map((model) => ({
+        modelId: model.modelId,
+        label: model.label,
+        contextWindow: model.contextWindow ?? null,
+        maxOutputTokens: model.maxOutputTokens ?? null,
+        capabilities: model.capabilities ?? null,
+        reasoningEffort: model.reasoningEffort ?? null,
+        isDefault: model.modelId === 'hand-1',
+        manual: model.modelId === 'hand-1',
+      })),
+    );
+
+    await offline.upsert({
+      id: view.id,
+      kind: 'openai-compatible',
+      label: 'API renamed',
+      config: {
+        baseUrl: 'https://gateway.test/v1',
+        family: 'openai',
+        models: [{ id: 'seed-2', label: 'Seed 2', isDefault: true }],
+      },
+    });
+
+    const models = offline.listModels(view.id);
+    expect(models.filter((model) => model.isDefault).map((model) => model.modelId)).toEqual([
+      'seed-2',
+    ]);
+    expect(models.find((model) => model.modelId === 'hand-1')?.isDefault).toBe(false);
+
+    ctx.repos.providers.upsert({
+      id: 'prv_author',
+      kind: 'claude',
+      label: 'Author',
+      config: {},
+    });
+    const reviewer = selectReviewer({
+      providers: ctx.repos.providers.list(),
+      models: (providerId) => ctx.repos.providers.listModels(providerId),
+      authorProviderId: 'prv_author',
+      authorModelId: 'claude-author',
+    });
+    expect(reviewer).toMatchObject({
+      providerId: view.id,
+      modelId: 'seed-2',
+      sameFamily: false,
+    });
+  });
+
+  it('rejects an invalid or unknown manual model', () => {
+    expect(() => service.addModel('prv_none', 'hand-1')).toThrow('provider not found');
+    const view = ctx.repos.providers.upsert({
+      id: 'prv_api',
+      kind: 'openai-compatible',
+      label: 'API',
+      config: { baseUrl: 'https://gateway.test/v1' },
+    });
+    expect(() => service.addModel(view.id, 'bad id')).toThrow('model id is invalid');
+  });
+
+  it('probes a bare base URL through the versioned models path', async () => {
+    const fallback = build({
+      fetchFn: fakeFetch(async (url) =>
+        url === 'https://gateway.test/v1/models'
+          ? new Response(JSON.stringify({ data: [{ id: 'a' }, { id: 'b' }] }), { status: 200 })
+          : new Response('no', { status: 404 }),
+      ),
+    });
+    const view = await fallback.upsert({
+      id: 'prv_api',
+      kind: 'openai-compatible',
+      label: 'API',
+      config: { baseUrl: 'https://gateway.test', models: [{ id: 'a', label: 'A' }] },
+    });
+
+    await expect(fallback.test(view.id)).resolves.toMatchObject({
+      ok: true,
+      models: ['a', 'b'],
+    });
   });
 
   it('reports a failed background discovery as a server warning', async () => {

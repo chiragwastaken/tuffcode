@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useAppStore } from '../../store/app-store';
+import { selectThread, selectThreads } from '../../store/device-registry';
 import type { InspectorTab } from '../inspector/inspector-tabs';
 import { requestPane } from '../panes/pane-requests';
 
@@ -40,9 +41,9 @@ const TOGGLES: { tab: InspectorTab; icon: LucideIcon; label: string }[] = [
  * window by default.
  */
 export function DockToolbar({ threadId, activeTab, openTabs, onToggle, onOpen }: DockToolbarProps) {
-  const thread = useAppStore((state) => state.threads[threadId]);
+  const thread = useAppStore((state) => selectThread(state, threadId));
   const browserEnabled = useAppStore((state) => state.settings?.capabilities.browser ?? true);
-  const threadsById = useAppStore((state) => state.threads);
+  const threadsById = useAppStore(selectThreads);
   const [picking, setPicking] = useState(false);
   const council = thread?.executionMode === 'council';
 

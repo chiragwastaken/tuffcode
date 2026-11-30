@@ -1,5 +1,6 @@
 import type {
   AdapterEvent,
+  DiagnosticsFileSummary,
   InstalledPlugin,
   Message,
   Project,
@@ -18,6 +19,16 @@ import type {
 } from '@tuffcode/contracts';
 import { create } from 'zustand';
 import type { BootstrapInfo, ConnectionStatus } from '../types';
+import {
+  LOCAL_DEVICE_FALLBACK_ID,
+  deviceForThread,
+  emptyLocalDevice,
+  localDevice,
+  localDeviceId,
+  mostRecentlyUpdatedThread,
+  withLocalDevice,
+  type DeviceEntry,
+} from './device-registry';
 
 export const MAX_EVENTS_PER_THREAD = 5000;
 
@@ -33,7 +44,8 @@ export function isTerminalSubagentStatus(status: SubagentStatus): boolean {
 
 /**
  * The skeleton of a transcript: turn boundaries, tool calls, approvals and errors.
- * Trimming never drops these, because losing one breaks the grouped view.
+ * Trimming drops these last and only as whole calls or turns, because a half pair
+ * breaks the grouped view.
  */
 const STRUCTURAL_EVENT_TYPES: Record<string, true> = {
   'turn.started': true,
@@ -56,22 +68,178 @@ const MERGEABLE_DELTA_TYPES: Record<string, true> = {
 };
 
 /**
- * Drops the oldest delta rows until the list fits `max`. Structural rows stay even
- * when they alone exceed the cap, so a reopened 10k-event thread still has every
- * tool call and turn boundary.
+ * The running totals a trimmed thread carries in its summary row. `events` is
+ * every row this view has dropped, `toolCalls` the subset that were tool calls.
+ */
+export interface TrimmedRange {
+  events: number;
+  toolCalls: number;
+}
+
+/** Local row id of the synthetic notice that stands in for a trimmed range. */
+const TRIM_SUMMARY_ROW_ID = 0;
+
+function trimmedRange(row: ThreadEventRow | null | undefined): TrimmedRange | null {
+  if (row === undefined || row === null || row.payload.type !== 'notice') return null;
+  return row.payload.trimmed ?? null;
+}
+
+/**
+ * True for the notice `trimThreadEvents` writes at the head of a trimmed thread.
+ * It carries the running total, so the next trim extends it instead of adding a
+ * second summary row.
+ */
+export function isTrimSummaryRow(row: ThreadEventRow | null | undefined): boolean {
+  return trimmedRange(row) !== null;
+}
+
+/** What the user reads at the top of a trimmed transcript. */
+export function trimSummaryText(trimmed: TrimmedRange): string {
+  const events = `${trimmed.events.toLocaleString('en-US')} ${
+    trimmed.events === 1 ? 'event' : 'events'
+  }`;
+  const dropped =
+    trimmed.toolCalls > 0
+      ? `${events} (${trimmed.toolCalls.toLocaleString('en-US')} ${
+          trimmed.toolCalls === 1 ? 'tool call' : 'tool calls'
+        })`
+      : events;
+  return `Trimmed ${dropped} from the start of this view to keep the thread responsive. The full transcript is still stored.`;
+}
+
+/**
+ * Bounds a thread's event list at `max` rows, whatever mix of event types it holds.
+ *
+ * Rows go in this order, oldest first: streamed deltas, then whole tool calls (both
+ * the started and the finished row, so the transcript never shows a call that cannot
+ * settle), then whole turns, then anything left. A tool-heavy thread is therefore
+ * bounded by the same cap as a text-heavy one. The newest row always survives because
+ * it carries the replay cursor.
+ *
+ * The dropped range is replaced by one summary notice at the head of the list, and a
+ * later trim extends that row's totals instead of adding another. With `max` below 2
+ * there is no room for a summary, so only the newest row is kept.
+ *
+ * Because the newest row always survives, the last resort can split the call that row
+ * belongs to. A `tool.finished` whose started row went renders nothing, never a
+ * spinner, so the transcript stays readable even then.
  */
 export function trimThreadEvents(
   events: ThreadEventRow[],
   max = MAX_EVENTS_PER_THREAD,
 ): ThreadEventRow[] {
-  const overflow = events.length - max;
-  if (overflow <= 0) return events;
+  if (events.length <= max) return events;
+  if (max < 2) return events.slice(-1);
+
+  const previous = isTrimSummaryRow(events[0]) ? events[0] : null;
+  const first = previous === null ? 0 : 1;
+  // The newest row is the replay cursor; dropping it would refetch history.
+  const last = events.length - 1;
+  // A fresh summary needs one row of the budget, an extended one already has it.
+  const required = events.length - max + (previous === null ? 1 : 0);
   const drop = new Set<number>();
-  for (let index = 0; index < events.length && drop.size < overflow; index += 1) {
-    if (!isStructuralEventType(events[index]!.type)) drop.add(index);
+  let firstDropped = -1;
+
+  const dropRow = (index: number): void => {
+    if (index < first || index >= last || drop.has(index)) return;
+    drop.add(index);
+    if (firstDropped === -1) firstDropped = index;
+  };
+
+  // 1. Streamed text and reasoning, oldest first. These are the cheapest rows to
+  //    lose: the view keeps the newest prose and the summary reports the rest.
+  for (let index = first; index < last && drop.size < required; index += 1) {
+    if (!isStructuralEventType(events[index]!.type)) dropRow(index);
   }
+
+  // 2. Whole tool calls, oldest first. Both halves go together; keeping only the
+  //    started row would leave a spinner that never settles.
+  if (drop.size < required) {
+    const calls = new Map<string, number[]>();
+    for (let index = first; index < last; index += 1) {
+      const payload = events[index]!.payload;
+      if (
+        payload.type !== 'tool.started' &&
+        payload.type !== 'tool.delta' &&
+        payload.type !== 'tool.finished'
+      ) {
+        continue;
+      }
+      const key = `${payload.turnId}\u0000${payload.toolCallId}`;
+      const group = calls.get(key);
+      if (group === undefined) calls.set(key, [index]);
+      else group.push(index);
+    }
+    for (const group of calls.values()) {
+      if (drop.size >= required) break;
+      for (const index of group) dropRow(index);
+    }
+  }
+
+  // 3. Whole turns, oldest first. A turn's tool calls went in phase 2, so this only
+  //    removes boundaries whose work is already gone.
+  if (drop.size < required) {
+    const turns = new Map<string, number[]>();
+    for (let index = first; index < last; index += 1) {
+      const payload = events[index]!.payload;
+      if (payload.type !== 'turn.started' && payload.type !== 'turn.finished') continue;
+      const group = turns.get(payload.turnId);
+      if (group === undefined) turns.set(payload.turnId, [index]);
+      else group.push(index);
+    }
+    for (const group of turns.values()) {
+      if (drop.size >= required) break;
+      for (const index of group) dropRow(index);
+    }
+  }
+
+  // 4. Last resort for a list of nothing but approvals, errors or usage rows: the
+  //    oldest goes, so the cap holds even then. The summary reports what was lost.
+  if (drop.size < required) {
+    for (let index = first; index < last && drop.size < required; index += 1) dropRow(index);
+  }
+
   if (drop.size === 0) return events;
-  return events.filter((_, index) => !drop.has(index));
+
+  let droppedEvents = 0;
+  let droppedToolCalls = 0;
+  for (const index of drop) {
+    droppedEvents += 1;
+    if (events[index]!.type === 'tool.started') droppedToolCalls += 1;
+  }
+  const before = trimmedRange(previous) ?? { events: 0, toolCalls: 0 };
+  const trimmed: TrimmedRange = {
+    events: before.events + droppedEvents,
+    toolCalls: before.toolCalls + droppedToolCalls,
+  };
+
+  const kept: ThreadEventRow[] = [];
+  for (let index = first; index < events.length; index += 1) {
+    if (!drop.has(index)) kept.push(events[index]!);
+  }
+
+  const anchor = events[firstDropped] ?? events[first]!;
+  const summary: ThreadEventRow = {
+    // Not a database row: 0 cannot collide with a row id, which is positive. This
+    // row must never leave the store, because EventRowSchema requires id > 0. If a
+    // persistence or logging path ever needs it, give it a positive id and carry the
+    // dropped totals somewhere else rather than relaxing the schema.
+    id: TRIM_SUMMARY_ROW_ID,
+    threadId: events[0]!.threadId,
+    // The seq of the first row it replaces, so it sits where the dropped range began.
+    // When the oldest rows are structural this can exceed a kept row's seq; only the
+    // last row is read as the replay cursor, so nothing orders on it today.
+    seq: previous?.seq ?? anchor.seq,
+    type: 'notice',
+    payload: {
+      type: 'notice',
+      tone: 'info',
+      message: trimSummaryText(trimmed),
+      trimmed,
+    },
+    createdAt: previous?.createdAt ?? anchor.createdAt,
+  };
+  return [summary, ...kept];
 }
 
 /**
@@ -315,8 +483,13 @@ export interface RpcRequester {
 export interface AppState {
   connection: ConnectionStatus;
   bootstrap: BootstrapInfo | null;
-  projects: Project[];
-  threads: Record<string, Thread>;
+  /**
+   * Every machine whose chats the sidebar can show. The local device is seeded from
+   * bootstrap and holds the live socket data; a peer is a snapshot added later.
+   */
+  devices: DeviceEntry[];
+  /** The device whose chats are shown; `activeThreadId` is resolved inside it. */
+  activeDeviceId: string | null;
   events: Record<string, ThreadEventRow[]>;
   messages: Record<string, Message[]>;
   settings: Settings | null;
@@ -329,6 +502,8 @@ export interface AppState {
   subagentPane: SubagentPaneState;
   /** The live todo list per thread, from `todo.updated` and `todos.get`. */
   todos: Record<string, TodoPhase[]>;
+  /** Per-file diagnostic counts per thread, from `diagnostics.updated` and `diagnostics.get`. */
+  diagnostics: Record<string, DiagnosticsFileSummary[]>;
   /** Installed plugins, refreshed by `plugins.updated`. */
   plugins: InstalledPlugin[];
 
@@ -347,6 +522,8 @@ export interface AppState {
   setSettings(settings: Settings): void;
   upsertProvider(provider: ProviderView): void;
   setActiveThread(threadId: string | null): void;
+  /** Shows another device's chats and resolves the active thread inside it. */
+  setActiveDevice(deviceId: string): void;
   subagentStarted(input: SubagentStartedInput): void;
   subagentEvent(input: SubagentEventInput): void;
   subagentFinished(input: SubagentFinishedInput): void;
@@ -362,6 +539,8 @@ export interface AppState {
    */
   mergeSubagentQuestions(questions: readonly SubagentQuestion[]): void;
   setTodos(threadId: string, phases: TodoPhase[]): void;
+  /** Replaces the per-file counts for a thread; the server sends the whole summary. */
+  setDiagnostics(threadId: string, files: DiagnosticsFileSummary[]): void;
   setPlugins(plugins: InstalledPlugin[]): void;
   mergeSubagentViews(threadId: string, views: readonly SubagentView[]): void;
   openSubagent(childId: string): void;
@@ -370,10 +549,11 @@ export interface AppState {
 }
 
 const initialState = {
+  diagnostics: {} as Record<string, DiagnosticsFileSummary[]>,
   connection: 'connecting' as ConnectionStatus,
   bootstrap: null,
-  projects: [] as Project[],
-  threads: {} as Record<string, Thread>,
+  devices: [] as DeviceEntry[],
+  activeDeviceId: null,
   events: {} as Record<string, ThreadEventRow[]>,
   messages: {} as Record<string, Message[]>,
   settings: null,
@@ -390,7 +570,35 @@ export function createAppStore() {
   return create<AppState>()((set) => ({
     ...initialState,
 
-    setBootstrap: (bootstrap) => set({ bootstrap }),
+    setBootstrap: (bootstrap) =>
+      set((state) => {
+        const id = bootstrap.deviceId ?? localDeviceId(state);
+        const existing = state.devices.find((device) => device.id === id);
+        // A preload that predates the device id seeds the fallback entry. A later
+        // bootstrap carrying the real id moves that data instead of leaving a ghost.
+        const fallback =
+          existing === undefined && bootstrap.deviceId !== undefined && state.devices.length === 1
+            ? state.devices.find((device) => device.id === LOCAL_DEVICE_FALLBACK_ID)
+            : undefined;
+        const source = existing ?? fallback;
+        const local: DeviceEntry = {
+          ...emptyLocalDevice(id, bootstrap),
+          label: source?.label ?? 'This device',
+          projects: source?.projects ?? [],
+          threads: source?.threads ?? {},
+        };
+        const others = state.devices.filter((device) => device.id !== id && device !== fallback);
+        return {
+          bootstrap,
+          devices: [local, ...others],
+          activeDeviceId:
+            state.activeDeviceId === null ||
+            state.activeDeviceId === id ||
+            state.activeDeviceId === fallback?.id
+              ? id
+              : state.activeDeviceId,
+        };
+      }),
 
     setConnection: (connection) => set({ connection }),
 
@@ -402,32 +610,34 @@ export function createAppStore() {
         rpc.request('providers.list', {}),
       ]);
 
-      set({
-        projects,
-        threads: Object.fromEntries(threads.map((thread) => [thread.id, thread])),
+      set((state) => ({
+        ...withLocalDevice(state, (device) => ({
+          ...device,
+          projects,
+          threads: Object.fromEntries(threads.map((thread) => [thread.id, thread])),
+        })),
         settings,
         providers,
-      });
+      }));
     },
 
     upsertProject: (project) =>
-      set((state) => {
-        const index = state.projects.findIndex((entry) => entry.id === project.id);
-        if (index === -1) return { projects: [...state.projects, project] };
-        const projects = state.projects.slice();
-        projects[index] = project;
-        return { projects };
-      }),
+      set((state) =>
+        withLocalDevice(state, (device) => {
+          const index = device.projects.findIndex((entry) => entry.id === project.id);
+          if (index === -1) return { ...device, projects: [...device.projects, project] };
+          const projects = device.projects.slice();
+          projects[index] = project;
+          return { ...device, projects };
+        }),
+      ),
 
     removeProject: (projectId) =>
       set((state) => {
         const removedThreadIds = new Set(
-          Object.values(state.threads)
+          Object.values(localDevice(state).threads)
             .filter((thread) => thread.projectId === projectId)
             .map((thread) => thread.id),
-        );
-        const threads = Object.fromEntries(
-          Object.entries(state.threads).filter(([threadId]) => !removedThreadIds.has(threadId)),
         );
         const events = Object.fromEntries(
           Object.entries(state.events).filter(([threadId]) => !removedThreadIds.has(threadId)),
@@ -446,8 +656,15 @@ export function createAppStore() {
           ? { open: false, activeChildId: null }
           : state.subagentPane;
         return {
-          projects: state.projects.filter((project) => project.id !== projectId),
-          threads,
+          ...withLocalDevice(state, (device) => ({
+            ...device,
+            projects: device.projects.filter((project) => project.id !== projectId),
+            threads: Object.fromEntries(
+              Object.entries(device.threads).filter(
+                ([threadId]) => !removedThreadIds.has(threadId),
+              ),
+            ),
+          })),
           events,
           messages,
           subagents,
@@ -460,14 +677,15 @@ export function createAppStore() {
       }),
 
     upsertThread: (thread) =>
-      set((state) => ({
-        threads: { ...state.threads, [thread.id]: thread },
-      })),
+      set((state) =>
+        withLocalDevice(state, (device) => ({
+          ...device,
+          threads: { ...device.threads, [thread.id]: thread },
+        })),
+      ),
 
     removeThread: (threadId) =>
       set((state) => {
-        const threads = { ...state.threads };
-        delete threads[threadId];
         const events = { ...state.events };
         delete events[threadId];
         const messages = { ...state.messages };
@@ -481,7 +699,11 @@ export function createAppStore() {
         const activeChildId = state.subagentPane.activeChildId;
         const activeChildGone = activeChildId !== null && subagents[activeChildId] === undefined;
         return {
-          threads,
+          ...withLocalDevice(state, (device) => {
+            const threads = { ...device.threads };
+            delete threads[threadId];
+            return { ...device, threads };
+          }),
           events,
           messages,
           subagents,
@@ -503,15 +725,18 @@ export function createAppStore() {
           merged === null ? [...list, event] : [...list.slice(0, -1), merged];
         const next = trimThreadEvents(appended);
 
-        const thread = state.threads[threadId];
-        const threads =
+        const thread = localDevice(state).threads[threadId];
+        const advanced =
           thread && event.seq > thread.lastSeq
-            ? { ...state.threads, [threadId]: { ...thread, lastSeq: event.seq } }
-            : state.threads;
+            ? withLocalDevice(state, (device) => ({
+                ...device,
+                threads: { ...device.threads, [threadId]: { ...thread, lastSeq: event.seq } },
+              }))
+            : null;
 
         return {
           events: { ...state.events, [threadId]: next },
-          threads,
+          ...advanced,
         };
       }),
 
@@ -545,7 +770,29 @@ export function createAppStore() {
         return { providers };
       }),
 
-    setActiveThread: (activeThreadId) => set({ activeThreadId }),
+    setActiveThread: (threadId) =>
+      set((state) => {
+        if (threadId === null) return { activeThreadId: null };
+        // A thread id is qualified by its device: opening one from another device
+        // selects that device so the router and palette resolve it there.
+        const owner = deviceForThread(state.devices, threadId);
+        return {
+          activeThreadId: threadId,
+          ...(owner === undefined ? {} : { activeDeviceId: owner.id }),
+        };
+      }),
+
+    setActiveDevice: (deviceId) =>
+      set((state) => {
+        const device = state.devices.find((entry) => entry.id === deviceId);
+        if (device === undefined) return {};
+        const kept =
+          state.activeThreadId === null ? undefined : device.threads[state.activeThreadId];
+        return {
+          activeDeviceId: device.id,
+          activeThreadId: kept?.id ?? mostRecentlyUpdatedThread(device.threads)?.id ?? null,
+        };
+      }),
 
     subagentStarted: (input) =>
       set((state) => {
@@ -699,6 +946,8 @@ export function createAppStore() {
     setTodos: (threadId, phases) => set((state) => ({ todos: { ...state.todos, [threadId]: phases } })),
 
     setPlugins: (plugins) => set({ plugins }),
+    setDiagnostics: (threadId, files) =>
+      set((state) => ({ diagnostics: { ...state.diagnostics, [threadId]: files } })),
 
     mergeSubagentViews: (threadId, views) =>
       set((state) => {

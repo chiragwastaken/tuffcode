@@ -1,4 +1,8 @@
-import type { SubagentType, ThreadEventRow } from '@tuffcode/contracts';
+import type {
+  DiagnosticsFileSummary,
+  SubagentType,
+  ThreadEventRow,
+} from '@tuffcode/contracts';
 import { Badge, Button, cn, EmptyState, IconButton, Input, ScrollArea } from '@tuffcode/ui';
 import { Activity, ChevronRight, MessageSquare, Square } from 'lucide-react';
 import { toast } from 'sonner';
@@ -8,6 +12,7 @@ import { ActivityContext } from './ActivityContext';
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../../store/app-store';
+import { selectThread } from '../../store/device-registry';
 import { useCouncilStatus } from '../council/use-council-status';
 import {
   SUBAGENT_STATUS_LABEL,
@@ -28,6 +33,9 @@ import {
   waitingItems,
   type CouncilActivity,
 } from './activity-model';
+
+/** Stable empty list: a zustand selector must not build a new array each render. */
+const NO_DIAGNOSTICS: DiagnosticsFileSummary[] = [];
 
 export interface ActivityPanelProps {
   threadId: string;
@@ -57,7 +65,7 @@ function useLiveClock(active: boolean): number {
  * and the work waiting on the user or a slot.
  */
 export function ActivityPanel({ threadId, showPrompt = false }: ActivityPanelProps) {
-  const executionMode = useAppStore((state) => state.threads[threadId]?.executionMode);
+  const executionMode = useAppStore((state) => selectThread(state, threadId)?.executionMode);
   if (executionMode === 'council') return <CouncilActivityPanel threadId={threadId} showPrompt={showPrompt} />;
   return <ActivityBody threadId={threadId} council={null} councilResolving={false} showPrompt={showPrompt} />;
 }
@@ -94,6 +102,7 @@ function ActivityBody({ threadId, council, councilResolving, showPrompt = false 
   const rpc = useRpc();
   const events = useAppStore((state) => state.events[threadId]);
   const todos = useThreadTodos(threadId);
+  const diagnostics = useAppStore((state) => state.diagnostics[threadId] ?? NO_DIAGNOSTICS);
   const progress = todoProgress(todos);
   const [messaging, setMessaging] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -108,7 +117,7 @@ function ActivityBody({ threadId, council, councilResolving, showPrompt = false 
     ),
   );
   const openSubagent = useAppStore((state) => state.openSubagent);
-  const threadStatus = useAppStore((state) => state.threads[threadId]?.status);
+  const threadStatus = useAppStore((state) => selectThread(state, threadId)?.status);
 
   // Seed open questions from the server so a reload still offers the answer box for a
   // child blocked right now. A question that already arrived by event keeps its copy.
@@ -206,6 +215,37 @@ function ActivityBody({ threadId, council, councilResolving, showPrompt = false 
     <ScrollArea className="h-full min-h-0">
       <div data-testid="activity-panel" className="flex flex-col gap-3 p-2">
         <ActivityContext threadId={threadId} showPrompt={showPrompt} />
+
+        {diagnostics.length > 0 ? (
+          <section
+            aria-label="Problems"
+            data-testid="activity-problems"
+            className="flex flex-col gap-0.5"
+          >
+            <SectionHeading
+              label="Problems"
+              count={diagnostics.reduce((total, file) => total + file.errors, 0)}
+            />
+            {diagnostics.map((file) => (
+              <div
+                key={file.path}
+                className="flex items-center gap-2 px-1 text-2xs"
+                title={`${file.sources.join(', ')}: ${file.errors} errors, ${file.warnings} warnings`}
+              >
+                <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground">
+                  {file.path}
+                </span>
+                <span className="shrink-0 tabular-nums text-error-foreground">
+                  {file.errors}E
+                </span>
+                <span className="shrink-0 tabular-nums text-muted-foreground">
+                  {file.warnings}W
+                </span>
+                <span className="shrink-0 text-muted-foreground">{file.sources.join(', ')}</span>
+              </div>
+            ))}
+          </section>
+        ) : null}
 
         {progress.total > 0 ? (
           <section aria-label="Todo" data-testid="activity-todo" className="flex flex-col gap-0.5">

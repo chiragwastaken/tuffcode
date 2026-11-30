@@ -1,6 +1,6 @@
 import { ClientRequestSchema, methods, type ThreadEventRow } from '@tuffcode/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createAppStore } from '../store/app-store';
+import { createAppStore, isTrimSummaryRow, MAX_EVENTS_PER_THREAD } from '../store/app-store';
 import {
   HEARTBEAT_MS,
   createRpcClient,
@@ -91,6 +91,7 @@ function sinkClient(appended: ThreadEventRow[]) {
         subagentAnswered: () => undefined,
         setTodos: () => undefined,
         setPlugins: () => undefined,
+        setDiagnostics: () => undefined,
       }),
     },
   });
@@ -230,6 +231,152 @@ describe('rpc client', () => {
     client.close();
   });
 
+  it('stops for good when the session probe reports a revoked device', async () => {
+    vi.useFakeTimers();
+    const onSignedOut = vi.fn();
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: async () => false,
+    });
+    client.onSignedOut(onSignedOut);
+
+    const socket = lastSocket();
+    socket.open();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(client.isSignedOut()).toBe(true);
+    expect(onSignedOut).toHaveBeenCalledTimes(1);
+    expect(client.getStatus()).toBe('closed');
+
+    // A terminal state must never dial again, no matter how long the page stays open.
+    const created = FakeSocket.instances.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.instances).toHaveLength(created);
+    client.close();
+  });
+
+  it('keeps the backoff retry when the session probe cannot reach the server', async () => {
+    vi.useFakeTimers();
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: async () => {
+        throw new Error('offline');
+      },
+    });
+
+    const socket = lastSocket();
+    socket.open();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(client.isSignedOut()).toBe(false);
+    expect(FakeSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(FakeSocket.instances).toHaveLength(2);
+    client.close();
+  });
+
+  it('dials exactly one socket for one manual Reconnect', () => {
+    const client = createClient();
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    client.reconnect();
+
+    expect(FakeSocket.instances).toHaveLength(2);
+    client.close();
+  });
+
+  it('does not dial when a signed-out device presses Reconnect', async () => {
+    vi.useFakeTimers();
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: async () => false,
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(client.isSignedOut()).toBe(true);
+    const created = FakeSocket.instances.length;
+
+    client.reconnect();
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(FakeSocket.instances).toHaveLength(created);
+    client.close();
+  });
+
+  it('does not let a probe that resolves after Reconnect dial a second socket', async () => {
+    vi.useFakeTimers();
+    let resolveProbe: (authenticated: boolean) => void = () => undefined;
+    const probe = new Promise<boolean>((resolve) => {
+      resolveProbe = resolve;
+    });
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: () => probe,
+    });
+    const first = lastSocket();
+    first.open();
+    first.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    client.reconnect();
+    expect(FakeSocket.instances).toHaveLength(2);
+
+    resolveProbe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(FakeSocket.instances).toHaveLength(2);
+    client.close();
+  });
+
+  it('still reconnects after a normal transport failure', async () => {
+    vi.useFakeTimers();
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: async () => true,
+    });
+    const socket = lastSocket();
+    socket.open();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(FakeSocket.instances).toHaveLength(2);
+    client.close();
+  });
+
   it('drops an invalid event frame and signals a protocol error', () => {
     const statuses: string[] = [];
     const client = createClient();
@@ -317,7 +464,7 @@ describe('rpc client', () => {
     client.close();
   });
 
-  it('replays 6000 structural events across 30 pages and keeps every row', async () => {
+  it('replays 6000 structural events across 30 pages and bounds the store at the cap', async () => {
     const store = createAppStore();
     const client = createRpcClient({
       url: 'ws://127.0.0.1:9999/ws',
@@ -341,12 +488,13 @@ describe('rpc client', () => {
 
     await expect(pending).resolves.toEqual({ hasMore: false });
     const rows = store.getState().events['thread-1'] ?? [];
-    expect(rows).toHaveLength(pages * pageSize);
-    expect(rows[0]?.seq).toBe(1);
+    // The replay drained every page (asserted on the cursors below), but the store
+    // holds the cap, not the whole drain: structural rows are not exempt.
+    expect(rows).toHaveLength(MAX_EVENTS_PER_THREAD);
+    expect(isTrimSummaryRow(rows[0])).toBe(true);
+    expect(rows[1]?.seq).toBe(1002);
     expect(rows.at(-1)?.seq).toBe(pages * pageSize);
-    // Structural rows are exempt from the 5000-row cap, so all 6000 survive:
-    // this proves replay drained every page, not that trimming kept the tail.
-    expect(rows.every((row) => row.type === 'tool.started')).toBe(true);
+    expect(rows.slice(1).every((row) => row.type === 'tool.started')).toBe(true);
 
     const requests = socket.sent.map((_, index) =>
       ClientRequestSchema.parse(sentFrame(socket, index)),
@@ -394,6 +542,7 @@ function recordingSink(): { calls: RecordedCall[]; sink: EventSink } {
         subagentAnswered: () => undefined,
         setTodos: () => undefined,
         setPlugins: () => undefined,
+        setDiagnostics: () => undefined,
       }),
     },
   };
@@ -457,6 +606,49 @@ describe('rpc client subagent routing', () => {
       },
     ]);
 
+    client.close();
+  });
+
+  it('withholds a peer-tagged event from default listeners and delivers it to an opt-in', () => {
+    const client = createClient();
+    const socket = lastSocket();
+    socket.open();
+
+    const local: string[] = [];
+    const peer: string[] = [];
+    client.onEvent((event) => local.push(event.type));
+    client.onEvent((event) => peer.push(`${event.type}:${String(event.peerId)}`), {
+      peerScoped: true,
+    });
+
+    socket.message({ kind: 'event', type: 'providers.updated', peerId: 'peer_x', payload: [] });
+    socket.message({ kind: 'event', type: 'providers.updated', payload: [] });
+
+    expect(local).toEqual(['providers.updated']);
+    expect(peer).toEqual(['providers.updated:peer_x', 'providers.updated:undefined']);
+    client.close();
+  });
+
+  it('does not route a peer-tagged event into the local store', () => {
+    const { calls, sink } = recordingSink();
+    const client = createRoutingClient(sink);
+    const socket = lastSocket();
+    socket.open();
+
+    socket.message({
+      kind: 'event',
+      type: 'subagent.started',
+      peerId: 'peer_x',
+      payload: { childId: 'child-1', threadId: 'thread-1', type: 'explorer', model: 'm1' },
+    });
+    expect(calls).toEqual([]);
+
+    socket.message({
+      kind: 'event',
+      type: 'subagent.started',
+      payload: { childId: 'child-2', threadId: 'thread-1', type: 'explorer', model: 'm1' },
+    });
+    expect(calls).toHaveLength(1);
     client.close();
   });
 

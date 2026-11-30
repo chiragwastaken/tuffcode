@@ -27,6 +27,34 @@ export const RemoteSettingsSchema = z.object({
   allowInsecureLan: z.boolean().default(false),
 });
 export type RemoteSettings = z.infer<typeof RemoteSettingsSchema>;
+/**
+ * True when the server must rebind the remote listener. The server's reconfigure path and
+ * the renderer's banner clearing both use this, so the two cannot drift on what a rebind
+ * is; a change to `publicUrl`, `allowedOrigins` or `allowInsecureLan` does not rebind.
+ */
+export function remoteListenerChanged(
+  previous: RemoteSettings | undefined,
+  next: RemoteSettings,
+): boolean {
+  if (previous === undefined) return true;
+  return (
+    previous.enabled !== next.enabled ||
+    previous.bindHost !== next.bindHost ||
+    previous.port !== next.port
+  );
+}
+
+/**
+ * `remote-firewall-hint` is about the address a phone opens, so only `publicUrl` can make
+ * it stale. It is separate from the rebind condition because it never rebinds.
+ */
+export function remoteHintChanged(
+  previous: RemoteSettings | undefined,
+  next: RemoteSettings,
+): boolean {
+  return previous?.publicUrl !== next.publicUrl;
+}
+
 
 export const DEFAULT_REMOTE_SETTINGS: RemoteSettings = {
   enabled: false,
@@ -36,6 +64,26 @@ export const DEFAULT_REMOTE_SETTINGS: RemoteSettings = {
   allowedOrigins: [],
   allowInsecureLan: false,
 };
+
+/**
+ * How a discovered address can be used. `tailscale` is the CGNAT range or an interface
+ * named for Tailscale; `virtual` is a container, VM or tunnel bridge that a phone on the
+ * network cannot reach.
+ */
+export const BindInterfaceClassSchema = z.enum(['lan', 'loopback', 'tailscale', 'virtual']);
+export type BindInterfaceClass = z.infer<typeof BindInterfaceClassSchema>;
+
+/** One address the remote listener can bind, as the settings UI offers it. */
+export const BindCandidateSchema = z.object({
+  name: z.string().min(1),
+  address: z.string().min(1),
+  family: z.enum(['IPv4', 'IPv6']),
+  class: BindInterfaceClassSchema,
+});
+export type BindCandidate = z.infer<typeof BindCandidateSchema>;
+
+export const BindCandidateListSchema = z.object({ candidates: BindCandidateSchema.array() });
+export type BindCandidateList = z.infer<typeof BindCandidateListSchema>;
 
 /** Name of the cookie that carries a paired device session. */
 export const REMOTE_SESSION_COOKIE = 'tuffcode_session';

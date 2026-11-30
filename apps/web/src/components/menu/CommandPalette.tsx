@@ -4,6 +4,7 @@ import { Search } from 'lucide-react';
 import { useEffect, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useAppStore } from '../../store/app-store';
+import { selectActiveThread } from '../../store/device-registry';
 import {
   ACTIONS,
   PALETTE_ACTIONS,
@@ -26,9 +27,7 @@ export function CommandPalette() {
   const [activeIndex, setActiveIndex] = useState(0);
   const ports = useActionPorts();
   const navigate = useNavigate();
-  const thread = useAppStore((state) =>
-    state.activeThreadId === null ? undefined : state.threads[state.activeThreadId],
-  );
+  const thread = useAppStore(selectActiveThread);
 
   const context = useMemo<ActionContext>(
     () => ({

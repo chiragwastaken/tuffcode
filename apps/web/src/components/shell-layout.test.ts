@@ -1,12 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import {
-  WINDOW_CONTROLS_INSET_WIN32,
   isSettingsPath,
   resolveRootView,
   shellVisibility,
   windowControlsInset,
+  windowControlsInsetStyle,
 } from './shell-layout';
 import type { Project, Thread } from '@tuffcode/contracts';
+import type { DeviceEntry } from '../store/device-registry';
+
+function device(id: string, projects: Project[], threads: Thread[]): DeviceEntry {
+  return {
+    id,
+    label: id,
+    platform: 'linux',
+    connected: true,
+    projects,
+    threads: Object.fromEntries(threads.map((entry) => [entry.id, entry])),
+  };
+}
 
 function project(id: string, lastOpenedAt: string | null = null): Project {
   return {
@@ -43,7 +55,7 @@ function thread(id: string, projectId: string, updatedAt: string): Thread {
 
 describe('resolveRootView', () => {
   it('shows the workspace empty state when no project is open', () => {
-    expect(resolveRootView({ projects: [], threads: {}, activeThreadId: null })).toEqual({
+    expect(resolveRootView({ devices: [], activeDeviceId: null, activeThreadId: null })).toEqual({
       kind: 'empty-workspace',
     });
   });
@@ -51,11 +63,13 @@ describe('resolveRootView', () => {
   it('redirects to the active thread', () => {
     expect(
       resolveRootView({
-        projects: [project('proj_1')],
-        threads: {
-          thr_a: thread('thr_a', 'proj_1', '2026-01-02T00:00:00.000Z'),
-          thr_b: thread('thr_b', 'proj_1', '2026-01-03T00:00:00.000Z'),
-        },
+        devices: [
+          device('local', [project('proj_1')], [
+            thread('thr_a', 'proj_1', '2026-01-02T00:00:00.000Z'),
+            thread('thr_b', 'proj_1', '2026-01-03T00:00:00.000Z'),
+          ]),
+        ],
+        activeDeviceId: 'local',
         activeThreadId: 'thr_a',
       }),
     ).toEqual({ kind: 'redirect', projectId: 'proj_1', threadId: 'thr_a' });
@@ -64,11 +78,13 @@ describe('resolveRootView', () => {
   it('falls back to the most recently updated thread', () => {
     expect(
       resolveRootView({
-        projects: [project('proj_1')],
-        threads: {
-          thr_a: thread('thr_a', 'proj_1', '2026-01-02T00:00:00.000Z'),
-          thr_b: thread('thr_b', 'proj_1', '2026-01-05T00:00:00.000Z'),
-        },
+        devices: [
+          device('local', [project('proj_1')], [
+            thread('thr_a', 'proj_1', '2026-01-02T00:00:00.000Z'),
+            thread('thr_b', 'proj_1', '2026-01-05T00:00:00.000Z'),
+          ]),
+        ],
+        activeDeviceId: 'local',
         activeThreadId: null,
       }),
     ).toEqual({ kind: 'redirect', projectId: 'proj_1', threadId: 'thr_b' });
@@ -77,11 +93,13 @@ describe('resolveRootView', () => {
   it('ignores the active thread when its project is gone', () => {
     expect(
       resolveRootView({
-        projects: [project('proj_1')],
-        threads: {
-          stale: thread('stale', 'proj_removed', '2026-01-09T00:00:00.000Z'),
-          live: thread('live', 'proj_1', '2026-01-02T00:00:00.000Z'),
-        },
+        devices: [
+          device('local', [project('proj_1')], [
+            thread('stale', 'proj_removed', '2026-01-09T00:00:00.000Z'),
+            thread('live', 'proj_1', '2026-01-02T00:00:00.000Z'),
+          ]),
+        ],
+        activeDeviceId: 'local',
         activeThreadId: 'stale',
       }),
     ).toEqual({ kind: 'redirect', projectId: 'proj_1', threadId: 'live' });
@@ -90,25 +108,67 @@ describe('resolveRootView', () => {
   it('asks for a thread when the project has none', () => {
     expect(
       resolveRootView({
-        projects: [project('proj_1')],
-        threads: {},
+        devices: [device('local', [project('proj_1')], [])],
+        activeDeviceId: 'local',
         activeThreadId: null,
       }),
     ).toEqual({ kind: 'no-threads' });
   });
+
+  it('resolves the active thread inside the selected device only', () => {
+    const local = device('local', [project('proj_local')], [
+      thread('thr_local', 'proj_local', '2026-01-09T00:00:00.000Z'),
+    ]);
+    const peer = device('peer', [project('proj_peer')], [
+      thread('thr_peer', 'proj_peer', '2026-01-02T00:00:00.000Z'),
+    ]);
+
+    // The local thread is newer, but it is not on the selected device.
+    expect(
+      resolveRootView({
+        devices: [local, peer],
+        activeDeviceId: 'peer',
+        activeThreadId: 'thr_local',
+      }),
+    ).toEqual({ kind: 'redirect', projectId: 'proj_peer', threadId: 'thr_peer' });
+  });
 });
 
 describe('windowControlsInset', () => {
-  it('reserves the caption button zone on win32', () => {
-    expect(windowControlsInset('win32')).toBe(140);
-    expect(WINDOW_CONTROLS_INSET_WIN32).toBe(140);
+  it('reserves the strip the overlay leaves for native caption buttons', () => {
+    expect(windowControlsInset({ x: 0, width: 987, height: 52 }, 1100)).toBe(113);
   });
 
-  it('reserves nothing on other platforms', () => {
-    expect(windowControlsInset('darwin')).toBe(0);
-    expect(windowControlsInset('linux')).toBe(0);
-    expect(windowControlsInset(undefined)).toBe(0);
-    expect(windowControlsInset(null)).toBe(0);
+  it('ignores the zero-sized rect Chromium reports before the overlay is laid out', () => {
+    expect(windowControlsInset({ x: 0, width: 0, height: 0 }, 1100)).toBe(0);
+    expect(windowControlsInset({ x: 0, width: 0, height: 52 }, 1100)).toBe(0);
+    expect(windowControlsInset({ x: 0, width: 987, height: 0 }, 1100)).toBe(0);
+    expect(windowControlsInsetStyle({ x: 0, width: 0, height: 0 }, 1100)).toBeNull();
+  });
+
+  it('reserves nothing without an overlay or when the area fills the window', () => {
+    expect(windowControlsInset(undefined, 1100)).toBe(0);
+    expect(windowControlsInset(null, 1100)).toBe(0);
+    expect(windowControlsInset({ x: 0, width: 1100, height: 52 }, 1100)).toBe(0);
+  });
+
+  it('accounts for a left inset in the titlebar area', () => {
+    expect(windowControlsInset({ x: 80, width: 900, height: 52 }, 1100)).toBe(120);
+  });
+
+  it('clamps bad geometry to half the viewport and at most 480px', () => {
+    expect(windowControlsInset({ x: 0, width: 1, height: 52 }, 1100)).toBe(480);
+    expect(windowControlsInset({ x: 0, width: 1, height: 52 }, 600)).toBe(300);
+  });
+
+  it('rounds fractional geometry and ignores an over-wide area', () => {
+    expect(windowControlsInset({ x: 0, width: 987.4, height: 52 }, 1100)).toBe(113);
+    expect(windowControlsInset({ x: 0, width: 1200, height: 52 }, 1100)).toBe(0);
+  });
+
+  it('formats the CSS value and clears it for a zero inset', () => {
+    expect(windowControlsInsetStyle({ x: 0, width: 987, height: 52 }, 1100)).toBe('113px');
+    expect(windowControlsInsetStyle(null, 1100)).toBeNull();
   });
 });
 

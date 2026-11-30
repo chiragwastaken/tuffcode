@@ -2,10 +2,9 @@ import type { AdapterDeps, AdapterLogger, TurnContext, TurnToolOptions } from '@
 import { describe, expect, it } from 'vitest';
 import {
   TUFFCODE_SERVER_NAME,
-  classifyTuffcodeTool,
-  tuffcodeServer,
   tuffcodeToolSpecs,
-} from './tuffcode-tools.js';
+} from '../tuffcode-tool-specs.js';
+import { classifyTuffcodeTool, tuffcodeServer } from './tuffcode-tools.js';
 
 const logger: AdapterLogger = {
   debug() {},
@@ -34,7 +33,7 @@ function recordingDeps(): { deps: AdapterDeps; calls: RecordedCall[] } {
         cwd: ctx.cwd,
         ...(ctx.threadId === undefined ? {} : { threadId: ctx.threadId }),
       });
-      return `${name} ok`;
+      return { output: `${name} ok`, isError: false };
     },
   };
   return { deps, calls };
@@ -47,6 +46,8 @@ function options(overrides: Partial<TurnToolOptions> = {}): TurnToolOptions {
     todo: false,
     skill: false,
     webFetch: false,
+    webSearch: false,
+    browser: false,
     mcp: true,
     ...overrides,
   };
@@ -138,6 +139,82 @@ describe('tuffcodeToolSpecs', () => {
     expect(calls[0]).toMatchObject({ name: 'mcp', args: { action: 'list' } });
   });
 
+  it('retries a retryable tool failure twice, then returns the success', async () => {
+    let attempts = 0;
+    const deps: AdapterDeps = {
+      logger,
+      resolveCommand: async () => null,
+      env: {},
+      extraTool: async () => {
+        attempts += 1;
+        return attempts <= 2
+          ? { output: 'MCP server exited with code 1', isError: true, retryable: true }
+          : { output: 'recovered', isError: false };
+      },
+    };
+    const mcp = tuffcodeToolSpecs(deps, context()).find((spec) => spec.name === 'mcp');
+    if (mcp === undefined) throw new Error('mcp is not registered');
+
+    const result = await mcp.run({ action: 'call', server: 's', tool: 't' });
+
+    expect(attempts).toBe(3);
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]?.text).toBe('recovered');
+  });
+
+  it('does not retry a permission denial', async () => {
+    let attempts = 0;
+    const deps: AdapterDeps = {
+      logger,
+      resolveCommand: async () => null,
+      env: {},
+      extraTool: async () => {
+        attempts += 1;
+        return { output: 'tool is not allowed in read-only mode', isError: true };
+      },
+    };
+    const mcp = tuffcodeToolSpecs(deps, context()).find((spec) => spec.name === 'mcp');
+    if (mcp === undefined) throw new Error('mcp is not registered');
+
+    const result = await mcp.run({ action: 'call', server: 's', tool: 't' });
+
+    expect(attempts).toBe(1);
+    expect(result.isError).toBe(true);
+    expect(result.content[0]?.text).toBe('tool is not allowed in read-only mode');
+  });
+
+  it('gives every tool call its own ten attempts', async () => {
+    let first = 0;
+    let second = 0;
+    const deps: AdapterDeps = {
+      logger,
+      resolveCommand: async () => null,
+      env: {},
+      extraTool: async (_name, args) => {
+        if (args.query === 'first') {
+          first += 1;
+          return first <= 9
+            ? { output: 'timeout', isError: true, retryable: true }
+            : { output: 'first ok', isError: false };
+        }
+        second += 1;
+        return second <= 1
+          ? { output: 'timeout', isError: true, retryable: true }
+          : { output: 'second ok', isError: false };
+      },
+    };
+    const memory = tuffcodeToolSpecs(deps, context()).find((spec) => spec.name === 'memory');
+    if (memory === undefined) throw new Error('memory is not registered');
+
+    const a = await memory.run({ action: 'search', query: 'first' });
+    const b = await memory.run({ action: 'search', query: 'second' });
+
+    expect(first).toBe(10);
+    expect(second).toBe(2);
+    expect(a.content[0]?.text).toBe('first ok');
+    expect(b.content[0]?.text).toBe('second ok');
+  });
+
   it('wraps the specs in the in-process server', () => {
     const { deps } = recordingDeps();
 
@@ -149,6 +226,15 @@ describe('tuffcodeToolSpecs', () => {
 });
 
 describe('classifyTuffcodeTool', () => {
+  it('allows every read-only browser action in every mode', () => {
+    for (const action of ['snapshot', 'console', 'requests', 'url']) {
+      for (const mode of ['read-only', 'ask', 'accept-edits', 'full-auto'] as const) {
+        expect(classifyTuffcodeTool('mcp__tuffcode__browser', { action }, mode)).toBe('allow');
+      }
+    }
+    expect(classifyTuffcodeTool('mcp__tuffcode__browser', { action: 'click' }, 'ask')).toBe('deny');
+  });
+
   it('keeps the config ladder: ask and accept-edits approve, full-auto asks once', () => {
     const input = { action: 'provider.add' };
 

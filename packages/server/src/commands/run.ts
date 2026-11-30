@@ -4,14 +4,16 @@ import type {
   Project,
   SubagentType,
   Thread,
+  ThreadStatus,
 } from '@tuffcode/contracts';
-import { SubagentTypeSchema, councilAutonomy } from '@tuffcode/contracts';
+import { isLiveThreadStatus, SubagentTypeSchema, councilAutonomy } from '@tuffcode/contracts';
 import type { Council } from '../council/types.js';
 import type { Repos } from '../db/repos/index.js';
 import { notFound } from '../errors.js';
 import type { EventBus } from '../events.js';
 import { planPrompt } from '../prompt/service.js';
 import type { Runner } from '../runner/runner.js';
+import { promptToolOptions, turnToolPolicyFor } from '../runner/turn-options.js';
 import { discoverSkills } from '../skills/discover.js';
 import { pluginCommandDirs, pluginSkillRoots } from '../skills/roots.js';
 import type { Subagents } from '../subagents/types.js';
@@ -31,7 +33,7 @@ export interface CommandRunDeps {
   council?: Council;
   subagents?: Subagents;
   /** Drops the cached adapter session so clear and compact really free context. */
-  runner?: Pick<Runner, 'disposeThread'>;
+  runner?: Pick<Runner, 'disposeThread' | 'serverToolsFor'>;
   /** Re-reads live configuration and returns the summary line `/reload` prints. */
   reload?: (projectId: string) => Promise<string>;
   onWarning?: (message: string) => void;
@@ -64,11 +66,14 @@ function previewPrompt(
   project: Project,
   message: string,
 ): PromptPreview {
+  const settings = deps.repos.settings.get();
+  const policy = turnToolPolicyFor(deps.repos, thread, settings);
   const { assembly } = planPrompt(deps.repos, {
     thread,
     project,
     message,
-    settings: deps.repos.settings.get(),
+    settings,
+    toolOptions: promptToolOptions(policy, deps.runner?.serverToolsFor(thread.id)),
   });
   return { sections: assembly.sections, total: assembly.total };
 }
@@ -80,6 +85,19 @@ function lastUserMessage(deps: CommandRunDeps, threadId: string): string {
     if (message?.role === 'user') return message.content;
   }
   return '';
+}
+
+/**
+ * A live turn owns the adapter stream, so clearing or compacting under it would let the
+ * turn settle into rows that were just deleted. The refusal names the status, so the
+ * user knows whether to wait, approve, or stop. Idle and settled statuses proceed.
+ */
+function liveTurnRefusal(
+  status: ThreadStatus,
+  action: 'clearing' | 'compacting',
+): CommandRunResult | null {
+  if (!isLiveThreadStatus(status)) return null;
+  return { kind: 'error', message: `Stop the ${status} turn before ${action}.` };
 }
 
 function helpText(
@@ -230,9 +248,8 @@ export async function runCommand(
     case 'agents':
       return { kind: 'text', text: agentsText(deps) };
     case 'clear': {
-      if (thread.status === 'running') {
-        return { kind: 'error', message: 'Stop the running turn before clearing.' };
-      }
+      const refused = liveTurnRefusal(thread.status, 'clearing');
+      if (refused !== null) return refused;
       await deps.runner?.disposeThread(thread.id);
       const result = await clearThread(deps.repos, thread.id);
       return {
@@ -244,9 +261,8 @@ export async function runCommand(
       };
     }
     case 'compact': {
-      if (thread.status === 'running') {
-        return { kind: 'error', message: 'Stop the running turn before compacting.' };
-      }
+      const refused = liveTurnRefusal(thread.status, 'compacting');
+      if (refused !== null) return refused;
       await deps.runner?.disposeThread(thread.id);
       const result = await compactThread(deps.repos, thread.id, parsed.args);
       if (result.removed === 0) {

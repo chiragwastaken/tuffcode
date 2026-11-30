@@ -35,6 +35,16 @@ const session: AdapterSession = {
   id: 'session-1',
   providerId: 'prov-claude',
   capabilities,
+  serverTools: {
+    subagent: true,
+    extra: true,
+    todo: true,
+    skill: true,
+    webFetch: true,
+    webSearch: true,
+    browser: true,
+    mcp: true,
+  },
   async *send(text, ctx) {
     expect(ctx.turnId).toBe('turn-1');
     yield { type: 'text.delta', turnId: ctx.turnId, text };
@@ -69,6 +79,27 @@ describe('adapter session contract', () => {
 
     // @ts-expect-error pending is a stored approval state, not a resolvable choice
     session.approve('ap1', 'pending');
+  });
+
+  it('reports whether a session can take a mid-turn message', () => {
+    const steerable: AdapterSession = {
+      ...session,
+      capabilities: { ...capabilities, steer: true },
+      steer(entry) {
+        return entry.text.length > 0;
+      },
+      cancelSteer(steerId) {
+        return steerId === 'str-1';
+      },
+    };
+
+    expect(steerable.capabilities.steer).toBe(true);
+    expect(steerable.steer?.({ steerId: 'str-1', text: 'focus on tests' })).toBe(true);
+    expect(steerable.steer?.({ steerId: 'str-2', text: '' })).toBe(false);
+    expect(steerable.cancelSteer?.('str-1')).toBe(true);
+    // A session without the method is a provider that cannot steer, not a type error.
+    expect(session.steer).toBeUndefined();
+    expect(session.capabilities.steer).toBeUndefined();
   });
 
   it('types the dependency bag adapters receive', async () => {

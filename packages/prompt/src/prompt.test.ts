@@ -11,6 +11,7 @@ import {
   CUSTOM_INSTRUCTIONS_HEADING,
   EXTRA_TOOL_NAMES,
   EXTRA_TOOL_SCHEMAS,
+  BROWSER_TOOL,
   MCP_TOOL,
   MEMORY_TOOL,
   PLAN_MODE_PROMPT,
@@ -19,6 +20,7 @@ import {
   SUBAGENT_REWORK_LIMIT,
   TOOL_NAMES,
   TOOL_SCHEMAS,
+  WEB_SEARCH_TOOL,
   assemblePrompt,
   buildCustomInstructions,
   buildSystemPrompt,
@@ -228,13 +230,26 @@ describe('tool schemas', () => {
 });
 
 describe('extra tool schemas', () => {
-  it('declares mcp, memory, config, todo, skill and web_fetch in order', () => {
-    expect(EXTRA_TOOL_SCHEMAS).toHaveLength(6);
+  it('declares mcp, memory, config, todo, skill, web_fetch, diagnostics, web_search and browser in order', () => {
+    expect(EXTRA_TOOL_SCHEMAS).toHaveLength(9);
     expect(EXTRA_TOOL_SCHEMAS.map((tool) => tool.name)).toEqual([...EXTRA_TOOL_NAMES]);
-    expect(EXTRA_TOOL_NAMES).toEqual(['mcp', 'memory', 'config', 'todo', 'skill', 'web_fetch']);
+    expect(EXTRA_TOOL_NAMES).toEqual([
+      'mcp',
+      'memory',
+      'config',
+      'todo',
+      'skill',
+      'web_fetch',
+      'diagnostics',
+      'web_search',
+      'browser',
+    ]);
     expect(EXTRA_TOOL_SCHEMAS[0]).toBe(MCP_TOOL);
     expect(EXTRA_TOOL_SCHEMAS[1]).toBe(MEMORY_TOOL);
     expect(EXTRA_TOOL_SCHEMAS[2]).toBe(CONFIG_TOOL);
+    expect(EXTRA_TOOL_SCHEMAS[6]?.name).toBe('diagnostics');
+    expect(EXTRA_TOOL_SCHEMAS[7]).toBe(WEB_SEARCH_TOOL);
+    expect(EXTRA_TOOL_SCHEMAS[8]).toBe(BROWSER_TOOL);
     for (const name of EXTRA_TOOL_NAMES) {
       expect(TOOL_NAMES as readonly string[]).not.toContain(name);
     }
@@ -244,9 +259,9 @@ describe('extra tool schemas', () => {
     const serialized = JSON.stringify(EXTRA_TOOL_SCHEMAS);
     const tokens = estimateTokens(serialized);
     console.log(`extra tool schemas: ${tokens} tokens (${serialized.length} chars)`);
-    // Six schemas since round 4 (todo, skill and web_fetch joined); the turn sends only
-    // the ones its capabilities enable.
-    expect(tokens).toBeLessThan(1500);
+    // Nine schemas since the diagnostics, web_search and browser tools joined; the turn
+    // sends only the ones its capabilities enable.
+    expect(tokens).toBeLessThan(2000);
   });
 
   it('keeps every extra schema valid', () => {
@@ -254,9 +269,14 @@ describe('extra tool schemas', () => {
       expect(tool.description.trim().length).toBeGreaterThan(20);
       expect(tool.parameters.type).toBe('object');
       expect(tool.parameters.additionalProperties).toBe(false);
+      // The diagnostics tool takes no required argument: its path is optional.
       const required =
-        { todo: 'op', skill: 'name', web_fetch: 'url' }[tool.name as string] ?? 'action';
-      expect(tool.parameters.required).toContain(required);
+        tool.name === 'diagnostics'
+          ? null
+          : ({ todo: 'op', skill: 'name', web_fetch: 'url', web_search: 'query' }[
+              tool.name as string
+            ] ?? 'action');
+      if (required !== null) expect(tool.parameters.required).toContain(required);
       for (const key of tool.parameters.required) {
         expect(tool.parameters.properties).toHaveProperty(key);
       }
@@ -270,6 +290,7 @@ describe('extra tool schemas', () => {
     const mcpAction = MCP_TOOL.parameters.properties.action?.description ?? '';
     expect(mcpAction).toContain('list');
     expect(mcpAction).toContain('call');
+    expect(MCP_TOOL.parameters.properties.action?.enum).toEqual(['list', 'call']);
     expect(MCP_TOOL.parameters.properties.arguments?.type).toBe('string');
 
     const memoryAction = MEMORY_TOOL.parameters.properties.action?.description ?? '';
@@ -281,7 +302,7 @@ describe('extra tool schemas', () => {
     }
 
     const configAction = CONFIG_TOOL.parameters.properties.action?.description ?? '';
-    for (const value of ['provider.add', 'provider.model.add', 'mcp.add', 'settings.set']) {
+    for (const value of ['list', 'provider.add', 'provider.model.add', 'mcp.add', 'settings.set']) {
       expect(configAction).toContain(value);
     }
     expect(Object.keys(CONFIG_TOOL.parameters.properties)).toEqual([
@@ -351,9 +372,7 @@ describe('council prompts', () => {
   });
 
   it('gives the planner one method and one JSON contract', () => {
-    expect(COUNCIL_PLANNER_PROMPT).toContain(
-      'ROLE: Turn one goal into the smallest set of tasks',
-    );
+    expect(COUNCIL_PLANNER_PROMPT).toContain('ROLE: Turn one goal into the smallest set of tasks');
     expect(COUNCIL_PLANNER_PROMPT).toContain('Confirm every path exists.');
     expect(COUNCIL_PLANNER_PROMPT).toContain('No two tasks own the same file.');
     expect(COUNCIL_PLANNER_PROMPT).toContain('"check":"<command>"');

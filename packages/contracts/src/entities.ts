@@ -36,6 +36,32 @@ export const ThreadStatusSchema = z.enum([
 ]);
 export type ThreadStatus = z.infer<typeof ThreadStatusSchema>;
 
+/**
+ * Statuses where no turn is in flight, so a command may rewrite or delete the
+ * transcript. A status that is not listed here counts as live.
+ */
+const SETTLED_THREAD_STATUSES: readonly ThreadStatus[] = [
+  'idle',
+  'ready-to-review',
+  'failed',
+  'merged',
+  'closed',
+];
+
+/**
+ * Statuses a thread reports while a turn still owns its adapter stream. Derived from
+ * the schema, so a status added later refuses a destructive command until it is
+ * classified as settled above.
+ */
+export const LIVE_THREAD_STATUSES: readonly ThreadStatus[] = ThreadStatusSchema.options.filter(
+  (status) => !SETTLED_THREAD_STATUSES.includes(status),
+);
+
+/** Whether a live turn owns the thread, whatever phase of the turn it is in. */
+export function isLiveThreadStatus(status: ThreadStatus): boolean {
+  return LIVE_THREAD_STATUSES.includes(status);
+}
+
 export const ProviderKindSchema = z.enum([
   'claude',
   'codex',
@@ -217,6 +243,8 @@ export type Attachment = z.infer<typeof AttachmentSchema>;
 export const MessageSchema = z.object({
   id: IdSchema,
   threadId: IdSchema,
+  /** The turn that wrote this row; null for rows written before turn linkage. */
+  turnId: IdSchema.nullable(),
   role: MessageRoleSchema,
   content: z.string(),
   /** What the user attached to this message; absent on assistant and tool rows. */
@@ -228,6 +256,8 @@ export type Message = z.infer<typeof MessageSchema>;
 export const CheckpointSchema = z.object({
   id: IdSchema,
   threadId: IdSchema,
+  /** The turn that was live when the checkpoint was taken; null between turns. */
+  turnId: IdSchema.nullable(),
   ref: z.string(),
   label: z.string(),
   commitSha: z.string(),
@@ -323,6 +353,17 @@ export const ProviderViewSchema = z.object({
 });
 export type ProviderView = z.infer<typeof ProviderViewSchema>;
 
+/** A model id the provider accepts: the shape every vendor list returns. */
+export const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/@+~-]*$/;
+export const MAX_MODEL_ID_LENGTH = 200;
+
+/** The one model-id contract the RPC boundary, the server, and the picker share. */
+export const ModelIdSchema = z
+  .string()
+  .min(1)
+  .max(MAX_MODEL_ID_LENGTH)
+  .regex(MODEL_ID_PATTERN, 'invalid model id');
+
 export const ModelSchema = z.object({
   providerId: IdSchema,
   modelId: z.string(),
@@ -332,6 +373,12 @@ export const ModelSchema = z.object({
   capabilities: ModelCapabilitiesSchema.nullable().optional(),
   reasoningEffort: ReasoningEffortSchema.nullable().optional(),
   isDefault: z.boolean(),
+  /**
+   * True when discovery no longer reports the model but the row is kept because a
+   * thread or the provider default still points at it. The picker marks it instead
+   * of offering it as a normal choice.
+   */
+  stale: z.boolean().optional(),
 });
 export type Model = z.infer<typeof ModelSchema>;
 

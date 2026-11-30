@@ -34,6 +34,7 @@ export function applyTheme(
   theme: ThemePreference,
   target: HTMLElement = document.documentElement,
 ): void {
+  ensureSystemTheme();
   const id =
     theme === 'system'
       ? window.matchMedia('(prefers-color-scheme: light)').matches
@@ -44,6 +45,33 @@ export function applyTheme(
   // The preload resolves the base scheme for the main process, which repaints the
   // native title bar overlay and window background.
   window.tuffcode.setTheme(palette.base);
+}
+
+/**
+ * Applies OS theme flips to the palette. The main process only sends the event while
+ * the stored preference is `system`, and it has already repainted the native chrome,
+ * so this re-resolves the palette to the base the event names. Returns the
+ * unsubscribe, for a caller that owns a lifecycle.
+ */
+export function subscribeSystemTheme(target?: HTMLElement): () => void {
+  const subscribe = window.tuffcode?.onSystemThemeChange;
+  if (typeof subscribe !== 'function') return () => undefined;
+  const element = target ?? document.documentElement;
+  return subscribe((theme) => {
+    applyTheme(theme, element);
+  });
+}
+
+let systemThemeInstalled = false;
+
+/**
+ * Installs the OS theme listener once per renderer. Every boot path calls
+ * `applyTheme`, so this is where the subscription belongs; a second call is a no-op.
+ */
+function ensureSystemTheme(): void {
+  if (systemThemeInstalled) return;
+  systemThemeInstalled = true;
+  subscribeSystemTheme();
 }
 
 export interface AppearanceValues {

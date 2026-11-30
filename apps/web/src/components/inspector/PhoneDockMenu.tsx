@@ -11,6 +11,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { useAppStore } from '../../store/app-store';
+import { selectThread } from '../../store/device-registry';
 import {
   INSPECTOR_TABS,
   INSPECTOR_TAB_LABEL,
@@ -41,7 +42,7 @@ export interface PhoneDockMenuProps {
  * one 44px button whose menu lists every panel this thread may open.
  */
 export function PhoneDockMenu({ threadId, activeTab, openTabs, onToggle }: PhoneDockMenuProps) {
-  const thread = useAppStore((state) => state.threads[threadId]);
+  const thread = useAppStore((state) => selectThread(state, threadId));
   const browserEnabled = useAppStore((state) => state.settings?.capabilities.browser ?? true);
   const remote = useAppStore((state) => state.bootstrap?.remote === true);
   // A paired device has no shell and no arbitrary file reads, so the panels that need

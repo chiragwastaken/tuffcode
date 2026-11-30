@@ -83,6 +83,21 @@ describe('recorded fixture replay', () => {
       turnId: CONTRACT_TURN,
       inputTokens: 100,
       outputTokens: 20,
+      cachedInputTokens: 20,
+      cacheWriteInputTokens: 0,
+      reasoningOutputTokens: 0,
+    });
+  });
+
+  it('maps usage without cache counts to the plain totals only', () => {
+    const { events } = replay('turn-usage-plain.jsonl');
+
+    expect(types(events)).toEqual(['usage', 'turn.finished']);
+    expect(events[0]).toEqual({
+      type: 'usage',
+      turnId: CONTRACT_TURN,
+      inputTokens: 50,
+      outputTokens: 10,
     });
   });
 
