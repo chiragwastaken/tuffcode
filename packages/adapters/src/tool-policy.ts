@@ -38,6 +38,7 @@ const NO_SERVER_TOOLS: TurnToolOptions = {
   skill: false,
   webFetch: false,
   mcp: false,
+  diagnostics: false,
 };
 
 /**
@@ -57,6 +58,7 @@ export function availableToolOptions(deps: AdapterDeps): TurnToolOptions {
     skill: extra,
     webFetch: extra,
     mcp: extra,
+    diagnostics: extra,
   };
 }
 
@@ -76,6 +78,7 @@ export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToo
     skill: available.skill && wanted.skill,
     webFetch: available.webFetch && wanted.webFetch,
     mcp: available.mcp && wanted.mcp,
+    diagnostics: available.diagnostics === true && wanted.diagnostics === true,
   };
 }
 
@@ -95,6 +98,8 @@ export function isServerToolOffered(name: string, options: TurnToolOptions): boo
       return options.skill;
     case 'web_fetch':
       return options.webFetch;
+    case 'diagnostics':
+      return options.diagnostics === true;
     default:
       return true;
   }

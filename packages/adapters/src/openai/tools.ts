@@ -203,12 +203,14 @@ const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
+  diagnostics: [],
 };
 
 /** Tools without an `action` argument; their key argument names what they do. */
 const ACTIONLESS_EXTRA_TOOLS: Partial<Record<ExtraToolName, true>> = {
   skill: true,
   web_fetch: true,
+  diagnostics: true,
 };
 
 /**
@@ -229,6 +231,8 @@ export function classifyExtraTool(
     return EXTRA_TOOL_ACTIONS.todo.includes(op) ? 'allow' : 'deny';
   }
   if (name === 'skill') return 'allow';
+  // Reading diagnostics touches nothing in the repository or the network.
+  if (name === 'diagnostics') return 'allow';
   if (name === 'web_fetch') {
     // A fetch reaches the network and leaves the repository, so ask until full-auto.
     if (mode === 'read-only') return 'deny';

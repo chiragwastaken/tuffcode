@@ -95,6 +95,8 @@ export interface ToolResultImage {
 
 /** Server tools a turn may offer, decided per turn from capabilities and the thread kind. */
 export interface TurnToolOptions {
+  /** The on-demand `diagnostics` tool; offered when the harness has a language server. */
+  diagnostics?: boolean;
   subagent: boolean;
   /** mcp, memory and config. */
   extra: boolean;
@@ -201,7 +203,14 @@ export type DiagnosticsPort = (input: {
 }) => Promise<string | null>;
 
 /** Server-owned harness tools: the adapter only shapes the schema and permission. */
-export type ExtraToolName = 'mcp' | 'memory' | 'config' | 'todo' | 'skill' | 'web_fetch';
+export type ExtraToolName =
+  | 'mcp'
+  | 'memory'
+  | 'config'
+  | 'todo'
+  | 'skill'
+  | 'web_fetch'
+  | 'diagnostics';
 
 export type ExtraToolRunner = (
   name: ExtraToolName,

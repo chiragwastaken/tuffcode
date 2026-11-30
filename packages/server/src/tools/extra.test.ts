@@ -6,9 +6,14 @@ import {
   type ServerEvent,
   type Settings,
 } from '@tuffcode/contracts';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { MemorySearchInput, MemorySearchResult } from '../brain/search.js';
 import type { UpsertBrainInput } from '../db/repos/index.js';
+import { createDiagnosticsTool } from '../lsp/diagnostics-tool.js';
 import type { McpService, UpsertMcpWithSecretInput } from '../mcp/service.js';
 import type { ProvidersService, ProvidersUpsertInput } from '../providers/service.js';
 import { createTestContext, type TestContext } from '../test-support.js';
@@ -23,6 +28,8 @@ interface HarnessOptions {
   callResult?: string;
   /** Makes both secret bridges fail the way a locked or missing keychain does. */
   secretStorageDown?: boolean;
+  /** The `diagnostics` tool implementation under test. */
+  diagnostics?: (input: { cwd: string; path?: string }) => Promise<string>;
 }
 
 interface Harness {
@@ -139,6 +146,7 @@ describe('extra tools', () => {
       providers,
       mcp,
       brain,
+      ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
       emit: (event) => events.push(event),
     });
     return {
@@ -151,6 +159,69 @@ describe('extra tools', () => {
       events,
     };
   }
+
+  it('runs the diagnostics tool through the extra runner and reports a missing server', async () => {
+    const LF = String.fromCharCode(10);
+    const root = await mkdtemp(join(tmpdir(), 'tuffcode-diag-tool-'));
+    try {
+      await writeFile(join(root, 'a.ts'), 'const a: string = 1;' + LF);
+      const withServer = harness({
+        diagnostics: createDiagnosticsTool({
+          manager: {
+            diagnosticsFor: async () => [
+              {
+                severity: 1,
+                line: 1,
+                column: 7,
+                message: "Type 'number' is not assignable to type 'string'.",
+                source: 'ts',
+                code: 'TS2322',
+              },
+              { severity: 2, line: 1, column: 1, message: 'unused', code: 'TS6133' },
+              { severity: 3, line: 1, column: 1, message: 'informational only' },
+            ],
+            cached: () => [],
+          },
+        }),
+      });
+
+      expect(await withServer.run('diagnostics', { path: 'a.ts' }, root)).toBe(
+        [
+          'diagnostics: a.ts: 1 error, 1 warning',
+          "a.ts:1:7 error Type 'number' is not assignable to type 'string'. [TS2322]",
+          'a.ts:1:1 warning unused [TS6133]',
+        ].join(LF),
+      );
+
+      const noServer = harness({
+        diagnostics: createDiagnosticsTool({
+          manager: { diagnosticsFor: async () => null, cached: () => [] },
+        }),
+      });
+      expect(await noServer.run('diagnostics', { path: 'a.ts' }, root)).toBe(
+        'diagnostics: no server for a.ts',
+      );
+
+      const summary = harness({
+        diagnostics: createDiagnosticsTool({
+          manager: {
+            diagnosticsFor: async () => null,
+            cached: () => [
+              {
+                uri: pathToFileURL(join(root, 'a.ts')).toString(),
+                diagnostics: [{ severity: 1, line: 1, column: 1, message: 'boom' }],
+              },
+            ],
+          },
+        }),
+      });
+      const project = await summary.run('diagnostics', {}, root);
+      expect(project).toContain('diagnostics: 1 file with problems');
+      expect(project).toContain('a.ts:1:1 error boom');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it('lists enabled servers with one-line tool descriptions and notes disabled ones', async () => {
     ctx.repos.mcp.upsert({ label: 'files', command: 'fake-mcp' });
