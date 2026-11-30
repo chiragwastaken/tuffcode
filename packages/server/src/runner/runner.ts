@@ -14,6 +14,7 @@ import {
   type TurnToolOptions,
 } from '@tuffcode/contracts';
 import { newId, resolveWithin, type Logger } from '@tuffcode/shared';
+import { RetryBudget } from '@tuffcode/adapters/retry';
 import { persistAttachments, readStoredAttachment } from '../attachments/store.js';
 import { captureStandingRules } from '../brain/rules.js';
 import { threadLimits, threadVision, type ModelLimits } from '../context/limits.js';
@@ -816,6 +817,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         attachments: turnAttachments,
         vision: threadVision(repos, thread),
         signal: controller.signal,
+        retryBudget: new RetryBudget(),
         ...(policy.toolAllowlist === undefined ? {} : { toolAllowlist: policy.toolAllowlist }),
         toolOptions,
         ...(policy.profile === undefined ? {} : { toolProfile: policy.profile }),

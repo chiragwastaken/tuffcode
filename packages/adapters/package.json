@@ -9,7 +9,8 @@
     "./anthropic": "./src/anthropic/index.ts",
     "./claude": "./src/claude/index.ts",
     "./codex": "./src/codex/index.ts",
-    "./openai": "./src/openai/index.ts"
+    "./openai": "./src/openai/index.ts",
+    "./retry": "./src/retry.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json"
