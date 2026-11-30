@@ -242,6 +242,52 @@ describe('threads service', () => {
     expect(await readStoredAttachment(shared)).not.toBeNull();
   });
 
+  it('refuses to clear or compact while a turn is live, naming the status', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    for (const status of ['running', 'needs-approval'] as const) {
+      ctx.repos.threads.update(thread.id, { status, updatedAt: new Date().toISOString() });
+      await expect(clearThread(ctx.repos, thread.id)).rejects.toMatchObject({
+        code: 'conflict',
+        message: `stop the ${status} turn before clearing`,
+      });
+      await expect(compactThread(ctx.repos, thread.id)).rejects.toMatchObject({
+        code: 'conflict',
+        message: `stop the ${status} turn before compacting`,
+      });
+    }
+  });
+
+  it('drops a cleared thread turn history and keeps another thread turns', async () => {
+    const thread = await createTestThread(undefined, 'folder');
+    const other = await createThread(ctx.repos, {
+      projectId: thread.projectId,
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      executionMode: 'work',
+      permissionMode: 'ask',
+      workspace: 'folder',
+    });
+    const createdAt = new Date().toISOString();
+    for (const [turnId, threadId] of [
+      ['turn_clear', thread.id],
+      ['turn_keep', other.id],
+    ] as const) {
+      ctx.repos.turns.create({
+        id: turnId,
+        threadId,
+        status: 'complete',
+        injectedIds: [],
+        createdAt,
+      });
+      ctx.repos.turns.finish(turnId, 'complete', createdAt);
+    }
+
+    await clearThread(ctx.repos, thread.id);
+
+    expect(ctx.repos.turns.get('turn_clear')).toBeUndefined();
+    expect(ctx.repos.turns.get('turn_keep')?.status).toBe('complete');
+  });
+
   it('compacts a thread and deletes attachment bytes from folded messages', async () => {
     const thread = await createTestThread(undefined, 'folder');
     const id = await storeAttachmentBytes('CCCC', 'image/png');

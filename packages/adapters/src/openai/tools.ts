@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { glob as fsGlob, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, matchesGlob, relative, resolve } from 'node:path';
@@ -7,7 +7,9 @@ import type {
   ExtraToolName,
   ExtraToolRunner,
   PermissionMode,
+  ToolResultImage,
   TurnContext,
+  TurnToolOptions,
 } from '@tuffcode/contracts';
 import {
   SUBAGENT_TOOL_NAME,
@@ -17,7 +19,15 @@ import {
   isSubagentType,
   type ToolName,
 } from '@tuffcode/prompt';
-import { applyEol, dominantEol, normalizeEol, resolveWithin, type Eol } from '@tuffcode/shared';
+import {
+  applyEol,
+  dominantEol,
+  killProcessTree,
+  normalizeEol,
+  processTreeSpawnOptions,
+  resolveWithin,
+  type Eol,
+} from '@tuffcode/shared';
 import { isExtraToolName } from '../extra-tools.js';
 import { scanShellCommand, shellFamiliesFor, type ShellFamily } from './readonly-shell.js';
 
@@ -47,6 +57,11 @@ export interface ToolSessionState {
 export interface ToolExecResult {
   output: string;
   isError: boolean;
+  /**
+   * Images the tool produced, in memory only. The harness adapters inline them when the
+   * turn has vision and otherwise name them in a text note. Never persisted or logged.
+   */
+  images?: ToolResultImage[];
 }
 
 export type ToolExecutor = (
@@ -68,6 +83,29 @@ function ok(output: string): ToolExecResult {
 
 function fail(output: string): ToolExecResult {
   return { output, isError: true };
+}
+
+/**
+ * Appends the harness diagnostics block to a successful write. A port that returns
+ * null or throws leaves the result untouched: diagnostics are a bonus, never a
+ * failure of the write that already succeeded.
+ */
+async function withDiagnostics(
+  output: string,
+  target: string,
+  text: string,
+  ctx: TurnContext,
+  deps: AdapterDeps,
+): Promise<string> {
+  const port = deps.diagnostics;
+  if (port === undefined) return output;
+  let block: string | null;
+  try {
+    block = await port({ cwd: ctx.cwd, path: target, text });
+  } catch {
+    return output;
+  }
+  return block === null ? output : output + LF + LF + block;
 }
 
 function errorMessage(error: unknown): string {
@@ -162,23 +200,28 @@ export function isDestructiveCommand(command: string): boolean {
 const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   mcp: ['list', 'call'],
   memory: ['search', 'add'],
-  config: ['provider.add', 'provider.model.add', 'mcp.add', 'settings.set'],
+  config: ['list', 'provider.add', 'provider.model.add', 'mcp.add', 'settings.set'],
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
+  diagnostics: [],
+  web_search: [],
 };
 
 /** Tools without an `action` argument; their key argument names what they do. */
 const ACTIONLESS_EXTRA_TOOLS: Partial<Record<ExtraToolName, true>> = {
   skill: true,
   web_fetch: true,
+  diagnostics: true,
+  web_search: true,
 };
 
 /**
  * Server tools are classified by what they do, not only by mode: a memory search changes
  * nothing, so it never needs approval, while the write actions follow the same ladder as
  * the file tools. `mcp list` spawns the configured binaries, so a read-only turn refuses
- * it. `config` writes settings and provider rows, so accept-edits still asks.
+ * it. `config list` only reads rows, so it never asks; `config` writes settings and
+ * provider rows, so accept-edits still asks.
  */
 export function classifyExtraTool(
   name: ExtraToolName,
@@ -191,15 +234,24 @@ export function classifyExtraTool(
     return EXTRA_TOOL_ACTIONS.todo.includes(op) ? 'allow' : 'deny';
   }
   if (name === 'skill') return 'allow';
-  if (name === 'web_fetch') {
-    // A fetch reaches the network and leaves the repository, so ask until full-auto.
+  // Reading diagnostics touches nothing in the repository or the network.
+  if (name === 'diagnostics') return 'allow';
+  if (name === 'web_fetch' || name === 'web_search') {
+    // A fetch or a search reaches the network and leaves the repository, so ask until
+    // full-auto. A search also sends the query to a third party.
     if (mode === 'read-only') return 'deny';
     return mode === 'ask' || mode === 'accept-edits' ? 'approve' : 'allow';
   }
-  const action = typeof args.action === 'string' ? args.action : '';
+  // Normalize before comparing: the runner trims, so a trailing space must not make a
+  // write look like an unknown action the classifier waves through. Unknown actions,
+  // including a case variant, deny for every extra tool; the runner's own error is a
+  // tool result, never a way around the permission ladder.
+  const action = typeof args.action === 'string' ? args.action.trim() : '';
   if (ACTIONLESS_EXTRA_TOOLS[name] !== true && !EXTRA_TOOL_ACTIONS[name].includes(action)) {
     return 'deny';
   }
+  // Reading the configured providers and servers changes nothing, so it never asks.
+  if (name === 'config' && action === 'list') return 'allow';
   if (name === 'memory' && action === 'search') return 'allow';
   if (name === 'mcp' && action === 'list') return mode === 'read-only' ? 'deny' : 'allow';
   if (mode === 'read-only') return 'deny';
@@ -211,6 +263,24 @@ export function classifyExtraTool(
   // `config` writes provider rows and settings, so even full-auto shows one approval.
   if (name === 'config') return 'approve';
   return 'allow';
+}
+
+/**
+ * The input an approval card shows. A search sends its query to a third party, so the
+ * card names the provider beside the exact query; every other tool shows its own input.
+ * The executor still receives the original arguments.
+ */
+export function approvalInputFor(
+  name: string,
+  args: Record<string, unknown> | null,
+  options: Pick<TurnToolOptions, 'webSearchProvider'>,
+): Record<string, unknown> | null {
+  if (args === null) return null;
+  if (name === 'web_search' && options.webSearchProvider !== undefined) {
+    // The server's provider wins: a model-supplied `provider` must not relabel the card.
+    return { ...args, provider: options.webSearchProvider };
+  }
+  return args;
 }
 
 /** Programs whose arguments cannot write, spawn, or reach the network. */
@@ -547,7 +617,7 @@ function countOccurrences(haystack: string, needle: string): number {
   }
 }
 
-const editTool: ToolExecutor = async (args, ctx, state) => {
+const editTool: ToolExecutor = async (args, ctx, state, deps) => {
   try {
     const target = resolvePath(ctx, args.path, 'path');
     const label = displayPath(ctx.cwd, target);
@@ -585,16 +655,25 @@ const editTool: ToolExecutor = async (args, ctx, state) => {
       const found = lfText.indexOf(oldLf);
       next = lfText.slice(0, found) + newLf + lfText.slice(found + oldLf.length);
     }
-    const outBytes = Buffer.from(applyEol(next, eol), 'utf8');
+    const outText = applyEol(next, eol);
+    const outBytes = Buffer.from(outText, 'utf8');
     await writeFile(target, outBytes);
     state.readSet.set(key, hashBytes(outBytes));
-    return ok(`edited ${label}: replaced ${replaced} occurrence(s)`);
+    return ok(
+      await withDiagnostics(
+        `edited ${label}: replaced ${replaced} occurrence(s)`,
+        target,
+        outText,
+        ctx,
+        deps,
+      ),
+    );
   } catch (error) {
     return fail(errorMessage(error));
   }
 };
 
-const writeTool: ToolExecutor = async (args, ctx, state) => {
+const writeTool: ToolExecutor = async (args, ctx, state, deps) => {
   try {
     const target = resolvePath(ctx, args.path, 'path');
     const label = displayPath(ctx.cwd, target);
@@ -608,10 +687,19 @@ const writeTool: ToolExecutor = async (args, ctx, state) => {
       if (existing !== null) eol = dominantEol(existing);
     }
     await mkdir(dirname(target), { recursive: true });
-    const bytes = Buffer.from(applyEol(content, eol), 'utf8');
+    const outText = applyEol(content, eol);
+    const bytes = Buffer.from(outText, 'utf8');
     await writeFile(target, bytes);
     state.readSet.set(readKey(target), hashBytes(bytes));
-    return ok(`wrote ${label} (${bytes.byteLength} bytes)`);
+    return ok(
+      await withDiagnostics(
+        `wrote ${label} (${bytes.byteLength} bytes)`,
+        target,
+        outText,
+        ctx,
+        deps,
+      ),
+    );
   } catch (error) {
     return fail(errorMessage(error));
   }
@@ -919,22 +1007,6 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   return { promise, resolve: settle };
 }
 
-function killTree(child: ChildProcess): void {
-  if (child.pid === undefined) return;
-  if (process.platform === 'win32') {
-    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-      windowsHide: true,
-      stdio: 'ignore',
-    });
-    return;
-  }
-  try {
-    child.kill('SIGKILL');
-  } catch {
-    // The process already exited.
-  }
-}
-
 interface ProcessOutcome {
   output: string;
   code: number | null;
@@ -958,7 +1030,12 @@ function runProcess(
   },
 ): Promise<ProcessOutcome> {
   const { promise, resolve } = deferred<ProcessOutcome>();
-  const child = spawn(command, args, { cwd: options.cwd, env: options.env, windowsHide: true });
+  const child = spawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    windowsHide: true,
+    ...processTreeSpawnOptions(),
+  });
   let output = '';
   let outputBytes = 0;
   let dropped = false;
@@ -1001,7 +1078,7 @@ function runProcess(
       idleTimer = null;
       if (settled || timedOut || aborted) return;
       failedToRun = 'no-output';
-      killTree(child);
+      killProcessTree(child);
       setTimeout(() => finish(null, null), 250);
     }, idleTimeoutMs);
   };
@@ -1022,14 +1099,14 @@ function runProcess(
   const onAbort = (): void => {
     if (settled || timedOut || failedToRun !== null) return;
     aborted = true;
-    killTree(child);
+    killProcessTree(child);
     setTimeout(() => finish(null, null), 250);
   };
 
   timer = setTimeout(() => {
     if (settled || failedToRun !== null || aborted) return;
     timedOut = true;
-    killTree(child);
+    killProcessTree(child);
     setTimeout(() => finish(null, null), 250);
   }, options.timeoutMs);
 

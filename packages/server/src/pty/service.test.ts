@@ -1,10 +1,10 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Thread } from '@tuffcode/contracts';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { RpcError } from '../errors.js';
 import { createTestContext, type TestContext } from '../test-support.js';
-import { commandExists } from './shell.js';
+import { commandExists, resolveShell } from './shell.js';
 import { TerminalService, terminalEnv, type TerminalDataEvent } from './service.js';
 
 const NOW = '2026-11-24T00:00:00.000Z';
@@ -63,12 +63,42 @@ function errorCode(run: () => unknown): string {
   return 'no-error';
 }
 
-const hasPwsh = process.platform === 'win32' && commandExists('pwsh.exe');
-const hasPowershell = process.platform === 'win32' && commandExists('powershell.exe');
-const hasCmd = process.platform === 'win32' && commandExists('cmd.exe');
+const isWindows = process.platform === 'win32';
+const hasPwsh = isWindows && commandExists('pwsh.exe');
+const hasPowershell = isWindows && commandExists('powershell.exe');
+const hasCmd = isWindows && commandExists('cmd.exe');
+/** Configured shell for the settings test: cmd.exe on Windows, /bin/sh on POSIX. */
+const configuredShell = isWindows ? 'cmd.exe' : '/bin/sh';
+const hasConfiguredShell = commandExists(configuredShell);
 
-if (process.platform === 'win32' && !hasPwsh && !hasCmd) {
+if (isWindows && !hasPwsh && !hasCmd) {
   throw new Error('no shell available for the terminal tests; install pwsh.exe or cmd.exe');
+}
+
+/** True while `pid` exists and is not a zombie; `/proc` is absent on macOS. */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    return readFileSync(`/proc/${pid}/stat`, 'utf8').split(' ')[2] !== 'Z';
+  } catch {
+    return true;
+  }
+}
+
+async function waitForProcessGone(pid: number): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  // The child is reaped by the OS, not by code on this clock, so fake timers cannot
+  // observe it; poll the kernel at a short real interval instead.
+  while (processAlive(pid)) {
+    if (Date.now() > deadline) throw new Error(`child process ${pid} survived terminal close`);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 50);
+    await promise;
+  }
 }
 
 describe('TerminalService', () => {
@@ -103,6 +133,20 @@ describe('TerminalService', () => {
         if (!found()) return;
         waiters.delete(waiter);
         resolve();
+      };
+      waiters.add(waiter);
+    });
+  }
+
+  function waitForOutput<T>(match: () => T | null): Promise<T> {
+    const initial = match();
+    if (initial !== null) return Promise.resolve(initial);
+    return new Promise<T>((resolve) => {
+      const waiter = (): void => {
+        const found = match();
+        if (found === null) return;
+        waiters.delete(waiter);
+        resolve(found);
       };
       waiters.add(waiter);
     });
@@ -175,14 +219,58 @@ describe('TerminalService', () => {
     expect(service.get('term_missing')).toBeUndefined();
   });
 
-  it.runIf(hasCmd)('honors settings.shell over the fallback order', async () => {
+  it('loads the pty backend on first open, after thread validation', () => {
+    let loads = 0;
+    const lazy = new TerminalService({
+      repos: ctx.repos,
+      onData: () => undefined,
+      loadPty: () => {
+        loads += 1;
+        throw new Error('cannot load node-pty');
+      },
+    });
+    expect(loads).toBe(0);
+    expect(errorCode(() => lazy.open('thr_missing', 80, 24))).toBe('not-found');
+    expect(loads).toBe(0);
+
+    const worktree = join(ctx.env.root, 'wt-lazy-pty');
+    mkdirSync(worktree, { recursive: true });
+    addThread(ctx, 'thr_lazy_pty', worktree);
+    expect(errorCode(() => lazy.open('thr_lazy_pty', 80, 24))).toBe('internal');
+    expect(loads).toBe(1);
+  });
+
+  it('degrades with one warning and a recoverable error when the pty backend cannot load', () => {
+    const warnings: string[] = [];
+    const broken = new TerminalService({
+      repos: ctx.repos,
+      onData: () => undefined,
+      loadPty: () => {
+        throw new Error('cannot load node-pty');
+      },
+      onWarning: (message) => warnings.push(message),
+    });
+    const worktree = join(ctx.env.root, 'wt-broken-pty');
+    mkdirSync(worktree, { recursive: true });
+    addThread(ctx, 'thr_broken_pty', worktree);
+
+    expect(errorCode(() => broken.open('thr_broken_pty', 80, 24))).toBe('internal');
+    expect(() => broken.open('thr_broken_pty', 80, 24)).toThrow(RpcError);
+    expect(() => broken.open('thr_broken_pty', 80, 24)).toThrow(
+      /pty backend unavailable: cannot load node-pty/,
+    );
+    expect(warnings).toEqual(['pty backend unavailable: cannot load node-pty']);
+    expect(broken.size).toBe(0);
+  });
+
+  it.runIf(hasConfiguredShell)('honors settings.shell over the fallback order', async () => {
     const worktree = join(ctx.env.root, 'wt-settings');
     mkdirSync(worktree, { recursive: true });
     addThread(ctx, 'thr_settings', worktree);
-    ctx.repos.settings.patch({ shell: 'cmd.exe' });
+    ctx.repos.settings.patch({ shell: configuredShell });
 
     const { terminalId } = service.open('thr_settings', 80, 24);
-    expect(service.get(terminalId)?.shell).toBe('cmd.exe');
+    expect(service.get(terminalId)?.shell).toBe(configuredShell);
     await service.close(terminalId);
     expect(service.get(terminalId)).toBeUndefined();
     expect(service.size).toBe(0);
@@ -227,10 +315,43 @@ describe('TerminalService', () => {
     expect(events.every((event) => event.terminalId === terminalId)).toBe(true);
     expect(events.every((event) => event.threadId === thread.id)).toBe(true);
 
+    // POSIX additionally proves the xterm contract and that a background child (the
+    // shape of a dev server) does not outlive the tab. The Windows round trip keeps its
+    // original assertions; taskkill covers the tree there.
+    let childPid: number | null = null;
+    if (!isWindows) {
+      const termToken = `tuffcode-term-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      service.input(terminalId, `echo ${termToken}-$TERM\r`);
+      await waitForToken(`${termToken}-xterm-256color`);
+
+      const childToken = `tuffcode-child-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      service.input(
+        terminalId,
+        `sh -c 'echo ${childToken}=$$; exec sleep 300' & echo ${childToken}-job-$!\r`,
+      );
+      const match = await waitForOutput(() => {
+        const joined = events.map((event) => event.data).join('');
+        return new RegExp(`${childToken}-job-(\\d+)`).exec(joined);
+      });
+      childPid = Number(match[1]);
+      expect(processAlive(childPid)).toBe(true);
+    }
+
     service.resize(terminalId, 120, 40);
     await service.close(terminalId);
     expect(service.get(terminalId)).toBeUndefined();
     expect(service.size).toBe(0);
+    if (childPid !== null) {
+      try {
+        await waitForProcessGone(childPid);
+      } finally {
+        try {
+          process.kill(childPid, 'SIGKILL');
+        } catch {
+          // Already gone, which is the expected outcome.
+        }
+      }
+    }
   }
 
   it.skipIf(!hasPwsh)(
@@ -245,6 +366,14 @@ describe('TerminalService', () => {
     'round-trips a token through the resolved fallback shell',
     async () => {
       await roundTrip('thr_fallback', 'powershell.exe');
+    },
+    ROUND_TRIP_TIMEOUT_MS,
+  );
+
+  it.runIf(!isWindows)(
+    'round-trips a token through the resolved POSIX shell',
+    async () => {
+      await roundTrip('thr_posix', resolveShell(null));
     },
     ROUND_TRIP_TIMEOUT_MS,
   );

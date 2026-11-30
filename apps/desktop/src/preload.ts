@@ -10,7 +10,13 @@ import {
   PICK_FILE_CHANNEL,
   PICK_FOLDER_CHANNEL,
   SET_THEME_CHANNEL,
+  TRAY_STATE_CHANNEL,
+  TRAY_STOP_ALL_CHANNEL,
+  WINDOW_CLOSE_CHANNEL,
+  WINDOW_MINIMIZE_CHANNEL,
+  WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
   type NotifyRequest,
+  type TrayReport,
   type NotifyTestResult,
   type PickFileRequest,
   type BootstrapInfo,
@@ -46,6 +52,22 @@ const bridge: TuffcodeBridge = {
   setTheme: (kind: 'dark' | 'light'): void => {
     // The renderer owns `dataset.theme`; the main process only needs the base scheme.
     ipcRenderer.send(SET_THEME_CHANNEL, kind);
+  },
+  minimizeWindow: (): Promise<void> => ipcRenderer.invoke(WINDOW_MINIMIZE_CHANNEL),
+  toggleMaximizeWindow: (): Promise<void> => ipcRenderer.invoke(WINDOW_TOGGLE_MAXIMIZE_CHANNEL),
+  closeWindow: (): Promise<void> => ipcRenderer.invoke(WINDOW_CLOSE_CHANNEL),
+  reportTrayState: (report: TrayReport): void => {
+    ipcRenderer.send(TRAY_STATE_CHANNEL, report);
+  },
+  onTrayStopAll: (callback: (threadIds: string[]) => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, raw: unknown): void => {
+      if (!Array.isArray(raw)) return;
+      callback(raw.filter((id): id is string => typeof id === 'string'));
+    };
+    ipcRenderer.on(TRAY_STOP_ALL_CHANNEL, listener);
+    return () => {
+      ipcRenderer.removeListener(TRAY_STOP_ALL_CHANNEL, listener);
+    };
   },
 };
 

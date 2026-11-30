@@ -216,6 +216,7 @@ describe('groupTurnBlocks', () => {
         {
           id: 'msg_turn-1_assistant',
           threadId: 'thread-1',
+          turnId: 'turn-1',
           role: 'assistant',
           content: 'Prose. Final.',
           createdAt: '2026-01-01T00:00:04.000Z',
@@ -312,6 +313,7 @@ describe('groupTurnBlocks', () => {
         {
           id: 'msg_turn-1_user',
           threadId: 'thread-1',
+          turnId: 'turn-1',
           role: 'user',
           content: 'Do it',
           createdAt: '2026-01-01T00:00:00.000Z',

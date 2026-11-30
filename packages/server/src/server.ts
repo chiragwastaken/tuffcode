@@ -19,9 +19,16 @@ import {
   type AdapterFactoryOverrides,
 } from './adapters/factory.js';
 import { createResolveCommand } from './adapters/resolveCommand.js';
-import { createSessionAuth, createPairingStore, ensureToken, hashSecret, verifyToken } from './auth.js';
+import {
+  createSessionAuth,
+  createPairingStore,
+  ensureToken,
+  hashSecret,
+  verifyToken,
+} from './auth.js';
 import { searchMemory } from './brain/search.js';
 import { createBrainStore } from './brain/store.js';
+import { createBrowserBridge, type Browser } from './browser/bridge.js';
 import { createRunningBudget } from './budget.js';
 import { createCommandHandlers } from './commands/handlers.js';
 import { recoverOrphanedGoals } from './council/recover.js';
@@ -31,7 +38,11 @@ import { createRepos, type Repos } from './db/repos/index.js';
 import { createWarningLog, type DiagnosticsInput } from './diagnostics.js';
 import { createEventBus, type EventBus } from './events.js';
 import { createHttpServer as createHttpSurface } from './http.js';
+import { createDiagnosticsTool } from './lsp/diagnostics-tool.js';
+import { createLspManager } from './lsp/manager.js';
+import { createPostEditDiagnostics } from './lsp/post-edit.js';
 import { createMcpService, type McpService } from './mcp/service.js';
+import { createPeersService } from './peers/service.js';
 import { createProvidersService, type ProvidersService } from './providers/service.js';
 import { createTerminalHandlers } from './pty/handlers.js';
 import { TerminalService } from './pty/service.js';
@@ -49,6 +60,8 @@ import { createPluginsService } from './plugins/service.js';
 import { createTodoHandlers } from './todos/rpc.js';
 import { createTodoService } from './todos/service.js';
 import { createWebFetch } from './tools/web-fetch.js';
+import { createSearchHolder } from './tools/search/holder.js';
+import { createWebSearchTool } from './tools/search/tool.js';
 import type { Subagents } from './subagents/types.js';
 import { createExtraTools } from './tools/extra.js';
 import { createRemoteSockets } from './remote-sockets.js';
@@ -59,6 +72,8 @@ export interface ServerJson {
   token: string;
   pid: number;
   startedAt: number;
+  /** The remote listener's port while remote access is on, otherwise null. */
+  remotePort: number | null;
 }
 
 export interface StartServerOptions {
@@ -66,7 +81,7 @@ export interface StartServerOptions {
   dbFile?: string;
   port?: number;
   writeServerJson?: boolean;
-  /** Electron's utilityProcess message port for the safeStorage bridge. */
+  /** Electron's utilityProcess message port for the safeStorage and browser bridges. */
   parentPort?: SecretPort;
   /** Handler maps owned by other slices, merged into the registry. */
   featureHandlers?: readonly RpcHandlers[];
@@ -91,6 +106,7 @@ export interface RunningServer {
   runner: Runner;
   providers: ProvidersService;
   secrets: Secrets;
+  browser: Browser;
   mcp: McpService;
   /** Effective remote access settings right now; replaced when the user saves. */
   readonly remote: RemoteSettings;
@@ -167,11 +183,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const logger = options.logger ?? createLogger({ dir: logsDir(), channel: 'server' });
   const adapterLogger = createLogger({ dir: logsDir(), channel: 'adapter' });
   const secrets = createSecretBridge(options.parentPort);
+  const searchHolder = createSearchHolder({ secrets });
+  // The bridge may answer slowly or never (a headless run has no port); the tool stays
+  // absent until the read settles, and the read never rejects.
+  void searchHolder.refresh().catch(() => undefined);
+  const browser = createBrowserBridge(options.parentPort);
   const resolveCommand = createResolveCommand();
+  // Servers stay lazy: nothing spawns until the diagnostics slice asks for a file.
+  const lsp = createLspManager({ resolveCommand, logger });
+  // Read the setting per edit so turning it off takes effect without a restart.
+  const postEditDiagnostics = createPostEditDiagnostics({
+    manager: lsp,
+    enabled: () => repos.settings.get().lsp.postEdit,
+  });
   const warnings = createWarningLog();
   bus.subscribe((event) => {
+    // A proxied frame never drives a local control path.
+    if (event.peerId !== undefined) return;
     if (event.type === 'server.warning') warnings.push(event.payload.message);
   });
+  const peers = createPeersService({ repos, bus, secrets, logger });
 
   const providers = createProvidersService({
     repos,
@@ -213,6 +244,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       },
     },
     webFetch: createWebFetch(),
+    diagnostics: createDiagnosticsTool({ manager: lsp }),
+    webSearch: async (input) => {
+      const service = searchHolder.service();
+      if (service === null) throw new Error('web_search is unavailable');
+      return createWebSearchTool(service)(input);
+    },
     emit: (event) => bus.emit(event),
   });
   // The runner needs adapter deps and the subagent service needs the runner, so the
@@ -225,6 +262,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     resolveCommand,
     extraTool: extraTools.run,
     mcpServers: () => mcp.launchMap(),
+    diagnostics: postEditDiagnostics,
     subagentControl: async (request) => {
       if (subagentsRef === undefined) throw new Error('subagent service is not ready');
       return subagentsRef.control(request);
@@ -240,6 +278,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     logger,
     secrets,
     settings: () => repos.settings.get(),
+    search: {
+      available: () => searchHolder.available(),
+      provider: () => searchHolder.provider(),
+    },
     createAdapter: (provider, secret) =>
       createAdapterForProvider(provider, adapterDeps, secret, options.adapterOverrides ?? {}),
   });
@@ -301,6 +343,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     onData: ({ threadId, terminalId, data }) => {
       bus.emit({ kind: 'event', type: 'terminal.data', threadId, payload: { terminalId, data } });
     },
+    onWarning: (message) => {
+      bus.emit({ kind: 'event', type: 'server.warning', payload: { message, code: 'pty' } });
+    },
   });
 
   const sockets = createRemoteSockets();
@@ -330,6 +375,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     council,
     subagents,
     mcp,
+    peers,
     featureHandlers: [
       createTerminalHandlers(terminals),
       createTodoHandlers({ todos }),
@@ -430,6 +476,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   };
 
   bus.subscribe((event) => {
+    // A peer's settings must never move this machine's remote listener.
+    if (event.peerId !== undefined) return;
     if (event.type !== 'settings.updated') return;
     const next = event.payload.remote;
     if (JSON.stringify(next) === JSON.stringify(remote)) return;
@@ -449,12 +497,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    peers.dispose();
     await council.dispose();
     await subagents.dispose();
     await runner.disposeAll();
     mcp.dispose();
     secrets.dispose();
+    browser.dispose();
     await terminals.disposeAll();
+    await lsp.dispose();
     await closeRemoteListener();
     await ws.close();
     httpServer.closeIdleConnections();
@@ -479,10 +530,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   }
   const port = (address as AddressInfo).port;
   await openRemoteListener();
+  // Persisted links open after both listeners are up, so a reconnect never races a
+  // half-started server. Each link is independent; a peer that is down is reported
+  // disconnected and retried without blocking startup or local RPC.
+  peers.start();
 
   if (options.writeServerJson !== false) {
     try {
-      writeServerJson({ port, token, pid: process.pid, startedAt });
+      writeServerJson({ port, token, pid: process.pid, startedAt, remotePort: remotePort ?? null });
     } catch (error) {
       await close();
       throw error;
@@ -502,6 +557,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     runner,
     providers,
     secrets,
+    browser,
     mcp,
     get remote() {
       return remote;

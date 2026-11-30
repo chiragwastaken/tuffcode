@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { app, dialog, type BrowserWindow } from 'electron';
 // electron-updater is CommonJS; Node's ESM loader cannot see its named exports,
@@ -10,8 +12,11 @@ const { autoUpdater } = electronUpdater;
 
 export const DISABLE_UPDATES_ENV = 'TUFFCODE_DISABLE_UPDATES';
 
+/** Generic feed override used to test an N to N+1 update against a local server. */
+export const UPDATE_URL_ENV = 'TUFFCODE_UPDATE_URL';
+
 /** The release channel a build follows; mirrors the stored `updateChannel` setting. */
-export type UpdateChannel = 'stable' | 'beta';
+export type UpdateChannel = 'stable' | 'beta' | 'nightly';
 
 /** electron-updater's name for the feed that carries published releases. */
 const STABLE_FEED = 'latest';
@@ -21,10 +26,20 @@ const LAUNCH_CHECK_DELAY_MS = 3000;
 
 const DISABLED_DETAIL = 'Updates are disabled in this build.';
 const BUSY_DETAIL = 'An update check is already in progress.';
+/**
+ * The Linux build that cannot replace itself is reported before the check by
+ * updaterDisabledDetail, so reaching the null result below means the updater is inactive
+ * for the one remaining reason: no app-update.yml in the packaged resources.
+ */
+const INACTIVE_CONFIG_DETAIL = 'This build cannot update itself: app-update.yml is missing.';
 
 export interface UpdaterOptions {
   env?: Record<string, string | undefined>;
   packaged?: boolean;
+  /** Platform to evaluate; defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
+  /** Electron resources directory that may hold `package-type`; defaults to `process.resourcesPath`. */
+  resourcesPath?: string;
   /** Release channel; when omitted the stored setting is read from `dbFile`. */
   channel?: UpdateChannel;
   /** Settings database to read the channel from; defaults to the app's user data path. */
@@ -36,11 +51,54 @@ export interface SetupUpdaterOptions extends UpdaterOptions {
   checkOnStart?: boolean;
 }
 
-/** Updates run in packaged builds unless TUFFCODE_DISABLE_UPDATES=1 opts out. */
-export function updaterEnabled(options: UpdaterOptions = {}): boolean {
+/**
+ * The package type electron-builder writes to `resources/package-type` for fpm targets.
+ * Returns null when the file is absent, which is the AppImage and Windows case.
+ */
+function installedPackageType(options: UpdaterOptions): string | null {
+  const resourcesPath = options.resourcesPath ?? process.resourcesPath;
+  if (!resourcesPath) return null;
+  try {
+    return readFileSync(join(resourcesPath, 'package-type'), 'utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The detail for a Linux build with no installer that can apply an update. It names the
+ * build and the two formats that can update themselves, without claiming those artifacts
+ * are published yet, so the row says what to do instead of reporting a feed failure.
+ */
+function unsupportedLinuxDetail(options: UpdaterOptions): string {
+  const packageType = installedPackageType(options);
+  const build = packageType === null ? 'This Linux build' : `This ${packageType} package`;
+  return `${build} cannot update itself. To update, install a newer AppImage or deb when one is available.`;
+}
+
+/**
+ * The reason a check cannot run, or null when it can. On Linux only an AppImage (APPIMAGE
+ * set at launch) and a deb package have an updater that can install a downloaded update;
+ * every other Linux package reports unavailable instead of surfacing a feed error.
+ */
+function updaterDisabledDetail(options: UpdaterOptions): string | null {
   const env = options.env ?? process.env;
   const packaged = options.packaged ?? app.isPackaged;
-  return packaged && env[DISABLE_UPDATES_ENV] !== '1';
+  if (!packaged || env[DISABLE_UPDATES_ENV] === '1') return DISABLED_DETAIL;
+  const platform = options.platform ?? process.platform;
+  if (platform !== 'linux') return null;
+  if (env['APPIMAGE']) return null;
+  if (installedPackageType(options) === 'deb') return null;
+  return unsupportedLinuxDetail(options);
+}
+
+/**
+ * Whether this build can check for and install updates. Packaged Windows builds do unless
+ * TUFFCODE_DISABLE_UPDATES=1 opts out; on Linux the build must be an AppImage or a deb,
+ * because those are the only formats with an installer that can apply an update.
+ */
+export function updaterEnabled(options: UpdaterOptions = {}): boolean {
+  return updaterDisabledDetail(options) === null;
 }
 
 /**
@@ -73,7 +131,7 @@ export function storedUpdateChannel(dbFile: string): UpdateChannel {
     const row = db.prepare('SELECT value FROM settings WHERE key = ?').get('updateChannel');
     if (row === undefined) return 'stable';
     const stored: unknown = JSON.parse(String(row['value']));
-    return stored === 'beta' ? 'beta' : 'stable';
+    return stored === 'beta' || stored === 'nightly' ? stored : 'stable';
   } catch {
     return 'stable';
   } finally {
@@ -86,14 +144,54 @@ export function resolveUpdateChannel(options: UpdaterOptions = {}): UpdateChanne
   return options.channel ?? storedUpdateChannel(options.dbFile ?? dbPath());
 }
 
+/** The electron-updater settings one channel maps to. */
+export interface UpdateChannelFeed {
+  /** Feed name; electron-updater appends the platform suffix (`-linux`, `-mac`). */
+  feed: string;
+  allowPrerelease: boolean;
+  allowDowngrade: boolean;
+}
+
+/**
+ * The channel-to-feed mapping. It takes only the channel: electron-updater's GitHub
+ * provider selects the release tag from the published releases, so no tag name can
+ * change the feed. Nightly releases are per-version semver prereleases such as
+ * `v0.3.3-nightly.20261129`, never a rolling tag named `nightly`.
+ */
+export function updateChannelFeed(channel: UpdateChannel): UpdateChannelFeed {
+  return {
+    feed: channel === 'stable' ? STABLE_FEED : channel,
+    allowPrerelease: channel !== 'stable',
+    allowDowngrade: channel !== 'stable',
+  };
+}
+
 /**
  * Points electron-updater at the channel before a check. Stable reads the published
- * `latest` feed and refuses prereleases; beta allows them, so prerelease builds are
- * offered alongside published ones.
+ * `latest` feed, refuses prereleases and refuses downgrades. Beta and nightly allow
+ * both, so prerelease builds are offered alongside published ones; the channel name
+ * becomes the feed file electron-updater fetches (`beta-linux.yml`, `nightly-linux.yml`
+ * on Linux and `beta.yml`, `nightly.yml` on Windows).
  */
 export function applyUpdateChannel(channel: UpdateChannel): void {
-  autoUpdater.allowPrerelease = channel === 'beta';
-  autoUpdater.channel = channel === 'beta' ? 'beta' : STABLE_FEED;
+  const mapping = updateChannelFeed(channel);
+  autoUpdater.allowPrerelease = mapping.allowPrerelease;
+  autoUpdater.channel = mapping.feed;
+  // The channel setter always turns allowDowngrade on, and electron-updater's own doc
+  // says to set it explicitly afterwards. Without this line a stable client accepts a
+  // lower version: "downgrade is allowed" in the packaged 0.3.3 log.
+  autoUpdater.allowDowngrade = mapping.allowDowngrade;
+}
+
+/**
+ * Points electron-updater at a generic feed before a check when TUFFCODE_UPDATE_URL is
+ * set. The packaged guard lives in updaterEnabled, so the variable cannot enable updates
+ * in a dev run; it only redirects a build that may already update.
+ */
+function applyFeedOverride(env: Record<string, string | undefined>): void {
+  const url = env[UPDATE_URL_ENV]?.trim();
+  if (url === undefined || url.length === 0) return;
+  autoUpdater.setFeedURL({ provider: 'generic', url });
 }
 
 async function promptRestart(version: string, window: BrowserWindow | null): Promise<void> {
@@ -116,23 +214,42 @@ async function promptRestart(version: string, window: BrowserWindow | null): Pro
 /** Runs one update check and reports what happened. Never throws. */
 export async function checkNow(options: UpdaterOptions = {}): Promise<UpdateCheckOutcome> {
   const checkedAt = new Date().toISOString();
-  if (!updaterEnabled(options)) {
-    return { status: 'unavailable', version: null, detail: DISABLED_DETAIL, checkedAt };
+  const disabledDetail = updaterDisabledDetail(options);
+  if (disabledDetail !== null) {
+    return { status: 'unavailable', version: null, detail: disabledDetail, checkedAt };
   }
 
   try {
-    applyUpdateChannel(resolveUpdateChannel(options));
+    applyFeedOverride(options.env ?? process.env);
+    const channel = resolveUpdateChannel(options);
+    applyUpdateChannel(channel);
     const result = await autoUpdater.checkForUpdates();
     if (result === null) {
-      return { status: 'unavailable', version: null, detail: BUSY_DETAIL, checkedAt };
+      // electron-updater resolves null both for an inactive updater and for a check
+      // that is already running; only the second case is genuinely busy.
+      const detail = autoUpdater.isUpdaterActive() ? BUSY_DETAIL : INACTIVE_CONFIG_DETAIL;
+      return { status: 'unavailable', version: null, detail, checkedAt };
     }
     const version = result.updateInfo.version;
     const current = app.getVersion();
-    if (version !== current) {
+    // electron-updater decides availability itself. On a channel that refuses downgrades,
+    // a lower feed version comes back with isUpdateAvailable false while updateInfo still
+    // names it; reporting that as available would promise a download that never starts.
+    if (result.isUpdateAvailable) {
       return {
         status: 'available',
         version,
         detail: `Tuffcode ${version} is available.`,
+        checkedAt,
+      };
+    }
+    if (version !== current) {
+      return {
+        status: 'current',
+        version: current,
+        detail:
+          `Tuffcode ${current} is newer than the latest ${channel} release, ` +
+          `${version}; no update is offered.`,
         checkedAt,
       };
     }
@@ -161,6 +278,7 @@ export function setupUpdater(logger: Logger, options: SetupUpdaterOptions = {}):
 
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
+  applyFeedOverride(options.env ?? process.env);
   // The channel must be set before the launch check reads the feed. A manual check
   // applies it again, so a settings change takes effect without a restart.
   applyUpdateChannel(resolveUpdateChannel(options));
