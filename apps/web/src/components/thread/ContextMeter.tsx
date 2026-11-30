@@ -13,6 +13,7 @@ import {
 import { useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import { useRpc } from '../../rpc/rpc-context';
+import { compactThread, type CompactRpc } from './compact';
 import {
   CONTEXT_BAR_MIN_WIDTH_PX,
   CONTEXT_BAR_TONE_CLASS,
@@ -38,6 +39,35 @@ export interface ContextMeterProps {
 }
 
 type ContextUpdate = Extract<ServerEvent, { type: 'context.updated' }>['payload'];
+
+/** State the popover lends the compact click; exported so a node test can drive it. */
+export interface CompactNowHooks {
+  start(): void;
+  finish(): void;
+  close(): void;
+  notify(text: string): void;
+  fail(message: string): void;
+}
+
+/**
+ * The "Compact now" click. It runs the command and reports the server's own result,
+ * closing the popover only when the compact was accepted.
+ */
+export async function compactNow(
+  rpc: CompactRpc,
+  threadId: string,
+  hooks: CompactNowHooks,
+): Promise<void> {
+  hooks.start();
+  try {
+    const result = await compactThread(rpc, threadId, hooks);
+    if (result.kind !== 'error') hooks.close();
+  } catch (error) {
+    hooks.fail(error instanceof Error ? error.message : 'Could not compact the conversation.');
+  } finally {
+    hooks.finish();
+  }
+}
 
 function usageFromUpdate(update: ContextUpdate, previous: ContextUsage | null): ContextUsage {
   const segments: ContextSegment[] = previous?.segments ?? [];
@@ -110,18 +140,15 @@ export function ContextMeter({ threadId, threshold }: ContextMeterProps) {
     minWidth: percent > 0 ? `${CONTEXT_BAR_MIN_WIDTH_PX}px` : undefined,
   };
 
-  async function compactNow(): Promise<void> {
+  async function handleCompact(): Promise<void> {
     if (compacting) return;
-    setCompacting(true);
-    try {
-      await rpc.request('threads.send', { id: threadId, text: '/compact' });
-      setOpen(false);
-      toast('Compacting the conversation.');
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : 'Could not compact the conversation.');
-    } finally {
-      setCompacting(false);
-    }
+    await compactNow(rpc, threadId, {
+      start: () => setCompacting(true),
+      finish: () => setCompacting(false),
+      close: () => setOpen(false),
+      notify: (text) => toast(text),
+      fail: (message) => toast.error(message),
+    });
   }
 
   return (
@@ -211,7 +238,7 @@ export function ContextMeter({ threadId, threshold }: ContextMeterProps) {
             variant="secondary"
             data-testid="context-compact-now"
             disabled={compacting}
-            onClick={() => void compactNow()}
+            onClick={() => void handleCompact()}
           >
             {compacting ? <Spinner size="sm" /> : null}
             Compact now

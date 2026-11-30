@@ -49,3 +49,16 @@ describe('subagent effort setting', () => {
     expect(patch.subagentModels?.reviewer).toEqual({ effort: 'low' });
   });
 });
+
+describe('update channel setting', () => {
+  it('keeps nightly through a settings round trip', () => {
+    const parsed = SettingsSchema.parse({ updateChannel: 'nightly' });
+    expect(parsed.updateChannel).toBe('nightly');
+    expect(SettingsPatchSchema.parse({ updateChannel: 'nightly' }).updateChannel).toBe('nightly');
+  });
+
+  it('still rejects an unknown channel', () => {
+    expect(SettingsSchema.safeParse({ updateChannel: 'canary' }).success).toBe(false);
+    expect(SettingsPatchSchema.safeParse({ updateChannel: 'canary' }).success).toBe(false);
+  });
+});

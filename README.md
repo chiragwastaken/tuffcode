@@ -83,7 +83,7 @@ The full shipped, next and deferred feature list is in [docs/features.md](./docs
 
 ## Requirements
 
-- Windows 10 1809 or newer (x64)
+- Windows 10 1809 or newer (x64), or Ubuntu 24.04 (x64)
 - Node.js 24 or newer
 - pnpm 11 (`corepack enable` then `pnpm install`)
 
@@ -96,6 +96,12 @@ Download `Tuffcode-Setup-<version>.exe` from the
 installer is per-user and does not require elevation. Unsigned builds can trigger SmartScreen;
 see [docs/install.md](./docs/install.md) for silent install, code signing, and troubleshooting.
 
+On Ubuntu, download `Tuffcode_<version>_amd64.deb` and install it with
+`sudo apt install ./Tuffcode_<version>_amd64.deb`, or run
+`Tuffcode-<version>-x86_64.AppImage` directly. The deb installs a desktop entry and an AppArmor
+profile so the sandbox works without setuid. See [docs/install.md](./docs/install.md) for the
+AppImage runtime, state paths, and uninstall.
+
 ## Build from source
 
 ```powershell
@@ -107,6 +113,10 @@ pnpm build:win      # Electron bundles and the NSIS installer
 `pnpm build:win` does not rebuild the server bundle, so run `pnpm build:server` first. The
 installer lands in `apps/desktop/dist/Tuffcode-Setup-<version>.exe`. For development,
 `pnpm dev` runs the Electron app with hot reload and uses the TypeScript sources directly.
+
+On Linux, `pnpm build:linux` produces `Tuffcode-<version>-x86_64.AppImage`,
+`Tuffcode_<version>_amd64.deb` and `latest-linux.yml` in the same directory. It also does not
+rebuild the server bundle.
 
 ## Test
 
