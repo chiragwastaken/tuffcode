@@ -27,6 +27,21 @@ describe('capabilities migration', () => {
   });
 });
 
+describe('spend warning settings', () => {
+  it('defaults both thresholds to off and rejects negatives', () => {
+    expect(DEFAULT_SETTINGS.spend).toEqual({ warnUsdPerThread: 0, warnUsdPerDay: 0 });
+    expect(SettingsSchema.safeParse({ spend: { warnUsdPerThread: -1 } }).success).toBe(false);
+    expect(SettingsSchema.safeParse({ spend: { warnUsdPerThread: 5 } }).success).toBe(true);
+  });
+
+  it('fills a missing threshold in a patch with 0', () => {
+    expect(SettingsPatchSchema.parse({ spend: { warnUsdPerThread: 5 } }).spend).toEqual({
+      warnUsdPerThread: 5,
+      warnUsdPerDay: 0,
+    });
+  });
+});
+
 describe('subagent effort setting', () => {
   it('keeps a configured effort through a settings round trip', () => {
     const parsed = SettingsSchema.parse({

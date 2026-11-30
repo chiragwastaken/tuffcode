@@ -125,6 +125,80 @@ describe('turn usage repo', () => {
     });
   });
 
+  it('totals the local day across threads and excludes yesterday', () => {
+    const now = new Date(2026, 0, 15, 12, 0, 0);
+    const today = new Date(2026, 0, 15, 10, 0, 0).toISOString();
+    const yesterday = new Date(2026, 0, 14, 23, 0, 0).toISOString();
+    ctx.repos.threads.create({
+      id: 'thr_usage_2',
+      projectId: 'prj_usage',
+      parentThreadId: null,
+      title: 'Usage 2',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      executionMode: 'work',
+      permissionMode: 'ask',
+      status: 'idle',
+      worktreePath: null,
+      branch: null,
+      baseBranch: null,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    ctx.repos.turns.create({
+      id: 'turn_usage_2',
+      threadId: 'thr_usage_2',
+      status: 'running',
+      injectedIds: [],
+      createdAt: NOW,
+    });
+    ctx.repos.turns.create({
+      id: 'turn_usage_old',
+      threadId: THREAD_ID,
+      status: 'running',
+      injectedIds: [],
+      createdAt: NOW,
+    });
+
+    ctx.repos.turnUsage.upsert(input({ createdAt: today }));
+    ctx.repos.turnUsage.upsert(
+      input({
+        turnId: 'turn_usage_2',
+        threadId: 'thr_usage_2',
+        inputTokens: 50,
+        outputTokens: 10,
+        reasoningOutputTokens: 4,
+        costUsd: 0.02,
+        createdAt: today,
+      }),
+    );
+    ctx.repos.turnUsage.upsert(
+      input({
+        turnId: 'turn_usage_old',
+        inputTokens: 999,
+        outputTokens: 999,
+        reasoningOutputTokens: 999,
+        costUsd: 9,
+        createdAt: yesterday,
+      }),
+    );
+
+    // 100+20+8 and 50+10+4 tokens; the yesterday row and its 9 USD are excluded.
+    expect(ctx.repos.turnUsage.todayTotals(now)).toEqual({
+      usd: 0.03,
+      tokens: 192,
+      turns: 2,
+    });
+  });
+
+  it('returns zero for a day with no usage', () => {
+    expect(ctx.repos.turnUsage.todayTotals(new Date(2026, 0, 15, 12, 0, 0))).toEqual({
+      usd: 0,
+      tokens: 0,
+      turns: 0,
+    });
+  });
+
   it('returns zero token totals and a null cost for a thread with no usage', () => {
     expect(ctx.repos.turnUsage.totalByThread(THREAD_ID)).toEqual({
       inputTokens: 0,
