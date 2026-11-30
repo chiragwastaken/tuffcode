@@ -376,6 +376,149 @@ async function handleChat(
     return;
   }
 
+  if (prompt.includes('browser-takeover-after')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 3) {
+      streamToolCall(response, 'call_takeover_click_after', 'browser', {
+        action: 'click',
+        ref: '@e1',
+        role: 'link',
+        name: 'More',
+      });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Clicked after release.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-takeover-click')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 2) {
+      streamToolCall(response, 'call_takeover_click', 'browser', {
+        action: 'click',
+        ref: '@e1',
+        role: 'link',
+        name: 'More',
+      });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Clicked.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-takeover-prepare')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 0) {
+      streamToolCall(response, 'call_takeover_nav', 'browser', {
+        action: 'navigate',
+        url: process.env['TUFFCODE_E2E_FORM_URL'] ?? 'http://127.0.0.1:1/',
+      });
+      response.end();
+      return;
+    }
+    if (toolResults === 1) {
+      streamToolCall(response, 'call_takeover_snap', 'browser', { action: 'snapshot' });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Prepared.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-form-prepare')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 0) {
+      streamToolCall(response, 'call_browser_nav', 'browser', {
+        action: 'navigate',
+        url: process.env['TUFFCODE_E2E_FORM_URL'] ?? 'http://127.0.0.1:1/',
+      });
+      response.end();
+      return;
+    }
+    if (toolResults === 1) {
+      streamToolCall(response, 'call_browser_snap', 'browser', { action: 'snapshot' });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Prepared.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-form-submit')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 2) {
+      streamToolCall(response, 'call_browser_click', 'browser', {
+        action: 'click',
+        ref: '@e2',
+        role: 'button',
+        name: 'Send',
+      });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Submitted.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-form-allow')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 3) {
+      streamToolCall(response, 'call_browser_click_allow', 'browser', {
+        action: 'click',
+        ref: '@e2',
+        role: 'button',
+        name: 'Send',
+      });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Submitted again.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-form-password')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 4) {
+      streamToolCall(response, 'call_browser_type', 'browser', {
+        action: 'type',
+        ref: '@e3',
+        role: 'input',
+        name: 'Password',
+        text: 'hunter2',
+      });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Typed.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-form-scroll')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 5) {
+      streamToolCall(response, 'call_browser_scroll', 'browser', {
+        action: 'scroll',
+        ref: '@e4',
+        role: 'link',
+        name: 'More',
+      });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Scrolled.');
+    response.end();
+    return;
+  }
+
   if (last?.role === 'tool') {
     const output = contentOf(last);
     const reply = output.includes('denied')

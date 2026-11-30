@@ -16,6 +16,7 @@ import {
   type Settings,
 } from '@tuffcode/contracts';
 import { BROWSER_ACTIONS, type BrowserAction } from '@tuffcode/prompt';
+import type { BrowserActAction } from '../browser/bridge.js';
 import { z } from 'zod';
 import type { MemorySearchInput, MemorySearchResult } from '../brain/search.js';
 import type { BrowserReadAction, BrowserReadData } from '../browser/bridge.js';
@@ -76,6 +77,17 @@ export interface ExtraToolDeps {
   webSearch?: (input: WebSearchInput) => Promise<string>;
   /** Reads the built-in browser for the read-only `browser` tool. */
   browserRead?: (action: BrowserReadAction) => Promise<BrowserReadData>;
+  /** Loads one http(s) URL in the browser page. */
+  browserNavigate?: (url: string) => Promise<{ url: string; title: string }>;
+  /** Acts on a `@eN` ref from the latest snapshot. */
+  browserAct?: (input: {
+    action: BrowserActAction;
+    ref: number;
+    role: string;
+    name: string;
+    text?: string;
+    key?: string;
+  }) => Promise<{ action: BrowserActAction; ref: number; role: string; name: string }>;
   /** Broadcasts a server event after a config write; absent keeps writes silent. */
   emit?: (event: ServerEvent) => void;
 }
@@ -87,6 +99,18 @@ const ConfigModelSchema = z.record(z.string(), z.unknown());
 
 /** MCP env values are stored in plain text, so secret-shaped names are refused, D48. */
 const SECRET_ENV_KEY = /(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i;
+
+/** The ref shapes a model can send: `@e1`, `e1`, `1`, or the number 1. */
+export function parseBrowserRef(value: unknown): number | null {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 1 ? value : null;
+  }
+  if (typeof value !== 'string') return null;
+  const match = /^@?e?(\d+)$/i.exec(value.trim());
+  if (match === null || match[1] === undefined) return null;
+  const ref = Number(match[1]);
+  return Number.isSafeInteger(ref) && ref >= 1 ? ref : null;
+}
 
 function failure(error: unknown): string {
   return error instanceof Error ? error.message : 'request failed';
@@ -688,8 +712,35 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
             );
           }
           case 'browser': {
-            if (deps.browserRead === undefined) throw new Error('the browser is unavailable');
             const action = requireString(args, 'action');
+            if (action === 'navigate') {
+              if (deps.browserNavigate === undefined) throw new Error('the browser is unavailable');
+              const url = requireString(args, 'url');
+              if (!/^https?:\/\//i.test(url)) throw new Error('url must be http or https');
+              const result = await deps.browserNavigate(url);
+              return ok(`browser navigate ${result.url} (${result.title})`);
+            }
+            if (action === 'click' || action === 'type' || action === 'scroll' || action === 'press') {
+              if (deps.browserAct === undefined) throw new Error('the browser is unavailable');
+              const ref = parseBrowserRef(args['ref']);
+              if (ref === null) {
+                throw new Error('ref must be @eN from the latest snapshot');
+              }
+              const role = requireString(args, 'role');
+              const name = typeof args['name'] === 'string' ? args['name'] : '';
+              const text = typeof args['text'] === 'string' ? args['text'] : undefined;
+              const key = typeof args['key'] === 'string' ? args['key'] : undefined;
+              const result = await deps.browserAct({
+                action,
+                ref,
+                role,
+                name,
+                ...(text === undefined ? {} : { text }),
+                ...(key === undefined ? {} : { key }),
+              });
+              return ok(`browser ${result.action} @e${result.ref} ${result.role}: ${result.name}`);
+            }
+            if (deps.browserRead === undefined) throw new Error('the browser is unavailable');
             if (!(BROWSER_ACTIONS as readonly string[]).includes(action)) {
               throw new Error(`unknown browser action: ${action}`);
             }

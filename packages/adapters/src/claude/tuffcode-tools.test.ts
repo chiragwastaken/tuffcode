@@ -1,5 +1,6 @@
 import type { AdapterDeps, AdapterLogger, TurnContext, TurnToolOptions } from '@tuffcode/contracts';
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import {
   TUFFCODE_SERVER_NAME,
   tuffcodeToolSpecs,
@@ -225,6 +226,24 @@ describe('tuffcodeToolSpecs', () => {
   });
 });
 
+describe('browser tool specs', () => {
+  it('offers the interaction arguments and the full action enum to Claude', () => {
+    const { deps } = recordingDeps();
+    const specs = tuffcodeToolSpecs(deps, context({ toolOptions: options({ browser: true }) }));
+    const browser = specs.find((spec) => spec.name === 'browser');
+    if (browser === undefined) throw new Error('the browser tool is missing');
+    for (const key of ['ref', 'role', 'name', 'text', 'key', 'url']) {
+      expect(browser.schema[key]).toBeDefined();
+    }
+    // The spec type widens the schema; the runtime value is the zod enum.
+    const action = browser.schema['action'] as z.ZodType | undefined;
+    if (action === undefined) throw new Error('the action argument is missing');
+    expect(action.safeParse('click').success).toBe(true);
+    expect(action.safeParse('navigate').success).toBe(true);
+    expect(action.safeParse('delete').success).toBe(false);
+  });
+});
+
 describe('classifyTuffcodeTool', () => {
   it('allows every read-only browser action in every mode', () => {
     for (const action of ['snapshot', 'console', 'requests', 'url']) {
@@ -232,7 +251,12 @@ describe('classifyTuffcodeTool', () => {
         expect(classifyTuffcodeTool('mcp__tuffcode__browser', { action }, mode)).toBe('allow');
       }
     }
-    expect(classifyTuffcodeTool('mcp__tuffcode__browser', { action: 'click' }, 'ask')).toBe('deny');
+    // Interactions follow the harness ladder; an unknown ref asks (fail closed).
+    const click = { action: 'click', ref: '@e1', role: 'button', name: 'Send' };
+    expect(classifyTuffcodeTool('mcp__tuffcode__browser', click, 'read-only')).toBe('deny');
+    expect(classifyTuffcodeTool('mcp__tuffcode__browser', click, 'ask')).toBe('approve');
+    expect(classifyTuffcodeTool('mcp__tuffcode__browser', click, 'accept-edits')).toBe('approve');
+    expect(classifyTuffcodeTool('mcp__tuffcode__browser', click, 'full-auto')).toBe('approve');
   });
 
   it('keeps the config ladder: ask and accept-edits approve, full-auto asks once', () => {

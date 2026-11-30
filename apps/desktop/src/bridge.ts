@@ -486,6 +486,10 @@ export type BrowserReadAction = 'snapshot' | 'console' | 'requests' | 'url';
 export interface BrowserSnapshotNode {
   role: string;
   name: string;
+  /** A submit control, a credential field or anything inside a form. */
+  submit?: boolean;
+  password?: boolean;
+  form?: boolean;
 }
 
 export interface BrowserConsoleEntry {
@@ -505,15 +509,27 @@ export type BrowserReadData =
   | { action: 'requests'; entries: BrowserRequestEntry[]; truncated: boolean }
   | { action: 'url'; url: string; title: string };
 
+export type BrowserActAction = 'click' | 'type' | 'scroll' | 'press';
+
 export type BrowserCall =
   | { method: 'navigate'; url: string }
   | { method: 'state' }
-  | { method: 'read'; action: BrowserReadAction };
+  | { method: 'read'; action: BrowserReadAction }
+  | {
+      method: 'act';
+      action: BrowserActAction;
+      ref: number;
+      role: string;
+      name: string;
+      text?: string;
+      key?: string;
+    };
 
 export type BrowserCallResult =
   | { method: 'navigate'; url: string; title: string }
   | { method: 'state'; state: BrowserState }
-  | { method: 'read'; action: BrowserReadAction; data: BrowserReadData };
+  | { method: 'read'; action: BrowserReadAction; data: BrowserReadData }
+  | { method: 'act'; action: BrowserActAction; ref: number; role: string; name: string };
 
 export type BrowserReply =
   | { id: string; type?: 'browser.reply'; ok: true; value: BrowserCallResult }
@@ -588,13 +604,88 @@ const SNAPSHOT_SCRIPT = `(() => {
     const role = roles[el.tagName];
     if (role !== undefined) {
       const name = nameOf(el);
-      if (name.length > 0) nodes.push({ role, name });
+      if (name.length > 0) {
+        nodes.push({
+          role,
+          name,
+          submit:
+            (el.tagName === 'BUTTON' && el.type === 'submit') ||
+            (el.tagName === 'INPUT' && (el.type === 'submit' || el.type === 'image')),
+          password: el.tagName === 'INPUT' && el.type === 'password',
+          form: el.form !== null && el.form !== undefined,
+        });
+      }
     }
     for (const child of el.children) walk(child, depth + 1);
   };
   if (document.body) walk(document.body, 0);
   return { url: location.href, title: document.title, nodes, truncated };
 })()`;
+
+/**
+ * Resolves a `@eN` ref against the same ordered node list the snapshot produced, then
+ * acts. A ref whose role or name changed since the snapshot fails instead of clicking
+ * whatever now sits at that index.
+ */
+function actScript(params: Record<string, unknown>): string {
+  return `(() => {
+  const p = ${JSON.stringify(params)};
+  const MAX_NODES = 120;
+  const MAX_NAME = 120;
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'CANVAS']);
+  const roles = {
+    H1: 'heading', H2: 'heading', H3: 'heading', H4: 'heading', H5: 'heading', H6: 'heading',
+    A: 'link', BUTTON: 'button', INPUT: 'input', TEXTAREA: 'textbox', SELECT: 'combobox',
+    IMG: 'image', P: 'text', LI: 'listitem', TABLE: 'table', FORM: 'form', NAV: 'navigation',
+    MAIN: 'main', HEADER: 'banner', FOOTER: 'contentinfo', LABEL: 'label'
+  };
+  const nodes = [];
+  const clean = (value) => String(value || '').replace(/\\s+/g, ' ').trim().slice(0, MAX_NAME);
+  const nameOf = (el) => clean(
+    el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('alt') || el.innerText || el.textContent
+  );
+  const walk = (el, depth) => {
+    if (nodes.length >= MAX_NODES || depth > 12) return;
+    if (SKIP.has(el.tagName)) return;
+    const role = roles[el.tagName];
+    if (role !== undefined) {
+      const name = nameOf(el);
+      if (name.length > 0) nodes.push({ role, name, el });
+    }
+    for (const child of el.children) walk(child, depth + 1);
+  };
+  if (document.body) walk(document.body, 0);
+  const node = nodes[p.ref - 1];
+  if (!node) return { ok: false, reason: 'ref @e' + p.ref + ' is not on the page; take a new snapshot' };
+  if (node.role !== p.role || node.name !== p.name) {
+    return { ok: false, reason: 'ref @e' + p.ref + ' is stale; take a new snapshot' };
+  }
+  const el = node.el;
+  try {
+    if (p.action === 'click') {
+      el.click();
+    } else if (p.action === 'scroll') {
+      el.scrollIntoView({ block: 'center' });
+    } else if (p.action === 'press') {
+      const key = p.key || 'Enter';
+      if (typeof el.focus === 'function') el.focus();
+      el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+      el.dispatchEvent(new KeyboardEvent('keyup', { key, bubbles: true, cancelable: true }));
+    } else if (p.action === 'type') {
+      if (typeof el.focus === 'function') el.focus();
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter === undefined) return { ok: false, reason: 'this element cannot be typed into' };
+      setter.call(el, p.text || '');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  } catch (error) {
+    return { ok: false, reason: String(error && error.message ? error.message : error) };
+  }
+  return { ok: true, role: node.role, name: node.name };
+})()`;
+}
 
 /**
  * Only an absolute http(s) URL may be loaded from the bridge. A file, javascript or
@@ -610,6 +701,28 @@ export function parseBrowserCall(value: unknown): BrowserCall | null {
       return { method: 'read', action };
     }
     return null;
+  }
+  if (record['method'] === 'act') {
+    const action = record['action'];
+    const ref = record['ref'];
+    const role = record['role'];
+    const name = record['name'];
+    if (action !== 'click' && action !== 'type' && action !== 'scroll' && action !== 'press') {
+      return null;
+    }
+    if (typeof ref !== 'number' || !Number.isInteger(ref) || ref < 1 || ref > 120) return null;
+    if (typeof role !== 'string' || typeof name !== 'string') return null;
+    const text = record['text'];
+    const key = record['key'];
+    return {
+      method: 'act',
+      action,
+      ref,
+      role: role.slice(0, 120),
+      name: name.slice(0, 120),
+      ...(typeof text === 'string' ? { text: text.slice(0, 4_000) } : {}),
+      ...(typeof key === 'string' ? { key: key.slice(0, 32) } : {}),
+    };
   }
   if (record['method'] !== 'navigate') return null;
   const url = record['url'];
@@ -705,7 +818,15 @@ export function attachBrowserBridge(
             if (typeof node !== 'object' || node === null) return [];
             const entry = node as Record<string, unknown>;
             if (typeof entry['role'] !== 'string' || typeof entry['name'] !== 'string') return [];
-            return [{ role: entry['role'], name: entry['name'] }];
+            return [
+              {
+                role: entry['role'],
+                name: entry['name'],
+                ...(entry['submit'] === true ? { submit: true } : {}),
+                ...(entry['password'] === true ? { password: true } : {}),
+                ...(entry['form'] === true ? { form: true } : {}),
+              },
+            ];
           })
         : [];
       return {
@@ -719,6 +840,25 @@ export function attachBrowserBridge(
           truncated: record['truncated'] === true || nodes.length > 120,
         },
       };
+    }
+    if (call.method === 'act') {
+      const raw = await current.evaluate(
+        actScript({
+          action: call.action,
+          ref: call.ref,
+          role: call.role,
+          name: call.name,
+          ...(call.text === undefined ? {} : { text: call.text }),
+          ...(call.key === undefined ? {} : { key: call.key }),
+        }),
+      );
+      const record = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
+      if (record['ok'] !== true) {
+        throw new Error(
+          typeof record['reason'] === 'string' ? record['reason'] : 'the browser action failed',
+        );
+      }
+      return { method: 'act', action: call.action, ref: call.ref, role: call.role, name: call.name };
     }
     await current.loadURL(call.url);
     return { method: 'navigate', url: current.getURL() || call.url, title: current.getTitle() };

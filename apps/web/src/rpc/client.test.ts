@@ -91,6 +91,7 @@ function sinkClient(appended: ThreadEventRow[]) {
         subagentAnswered: () => undefined,
         setTodos: () => undefined,
         setPlugins: () => undefined,
+        setBrowserTakeover: () => undefined,
       }),
     },
   });
@@ -541,6 +542,7 @@ function recordingSink(): { calls: RecordedCall[]; sink: EventSink } {
         subagentAnswered: () => undefined,
         setTodos: () => undefined,
         setPlugins: () => undefined,
+        setBrowserTakeover: () => undefined,
       }),
     },
   };

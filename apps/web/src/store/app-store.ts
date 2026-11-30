@@ -488,6 +488,8 @@ export interface AppState {
   todos: Record<string, TodoPhase[]>;
   /** Installed plugins, refreshed by `plugins.updated`. */
   plugins: InstalledPlugin[];
+  /** True while the user owns the browser; server state, mirrored by an event. */
+  browserTakeover: boolean;
 
   setBootstrap(bootstrap: BootstrapInfo): void;
   setConnection(connection: ConnectionStatus): void;
@@ -520,6 +522,7 @@ export interface AppState {
   mergeSubagentQuestions(questions: readonly SubagentQuestion[]): void;
   setTodos(threadId: string, phases: TodoPhase[]): void;
   setPlugins(plugins: InstalledPlugin[]): void;
+  setBrowserTakeover(active: boolean): void;
   mergeSubagentViews(threadId: string, views: readonly SubagentView[]): void;
   openSubagent(childId: string): void;
   closeSubagentPane(): void;
@@ -527,6 +530,7 @@ export interface AppState {
 }
 
 const initialState = {
+  browserTakeover: false,
   connection: 'connecting' as ConnectionStatus,
   bootstrap: null,
   projects: [] as Project[],
@@ -856,6 +860,7 @@ export function createAppStore() {
     setTodos: (threadId, phases) => set((state) => ({ todos: { ...state.todos, [threadId]: phases } })),
 
     setPlugins: (plugins) => set({ plugins }),
+    setBrowserTakeover: (active) => set({ browserTakeover: active }),
 
     mergeSubagentViews: (threadId, views) =>
       set((state) => {
