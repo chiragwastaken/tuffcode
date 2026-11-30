@@ -11,6 +11,7 @@
     "bench:memory": "node scripts/bench-memory.mjs",
     "mobile:adb": "node scripts/mobile-adb.mjs",
     "build:win": "pnpm --filter @tuffcode/desktop run build:win",
+    "build:linux": "pnpm --filter @tuffcode/desktop run build:linux",
     "typecheck": "pnpm -r --if-present run typecheck && tsc --noEmit -p e2e/tsconfig.json",
     "lint": "oxlint .",
     "fmt": "oxfmt .",
