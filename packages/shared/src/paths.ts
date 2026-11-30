@@ -52,6 +52,19 @@ export function tokenPath(): string {
   return join(tuffcodeHome(), 'token');
 }
 
+/**
+ * Paired peer session credentials, one entry per peer origin. The CLI writes this
+ * plaintext 0600 file only when OS encryption is not reachable from the process.
+ */
+export function remoteCredentialsPath(): string {
+  return join(tuffcodeHome(), 'remote-credentials.json');
+}
+
+/** The same map encrypted by Electron safeStorage when the desktop app runs the CLI. */
+export function encryptedRemoteCredentialsPath(): string {
+  return join(tuffcodeHome(), 'remote-credentials.bin');
+}
+
 export function worktreesRoot(): string {
   return join(localAppDataDir(), 'worktrees');
 }

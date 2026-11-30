@@ -1,3 +1,4 @@
+export * from './credentials';
 export * from './eol';
 export * from './ids';
 export * from './logger';

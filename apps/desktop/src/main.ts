@@ -37,6 +37,15 @@ import {
   type UpdateCheckOutcome,
 } from './bridge';
 import { createMainLogger } from './logger';
+import {
+  cliInvocation,
+  createSafeStorageCredentials,
+  requiresNodeReExec,
+  resolveCliEntry,
+  runCliInProcess,
+  shouldRunCliInProcess,
+  spawnCli,
+} from './cli';
 import { createApplicationMenu } from './menu';
 import { createSecretStore } from './secrets';
 import {
@@ -222,7 +231,9 @@ function registerIpcHandlers(): void {
   ipcMain.on(OPEN_EXTERNAL_CHANNEL, (_event, url: unknown) => {
     if (!isExternalUrl(url)) return;
     void shell.openExternal(url).catch((error: unknown) => {
-      logger.warn('open external failed', { reason: error instanceof Error ? error.message : String(error) });
+      logger.warn('open external failed', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
     });
   });
 
@@ -369,40 +380,158 @@ async function bootstrapApplication(): Promise<void> {
   logger.info('main process ready', { port: running.port });
 }
 
-const hasSingleInstanceLock = app.requestSingleInstanceLock();
+/**
+ * `tuffcode connect` and `tuffcode serve` answer before any window or server process
+ * exists. `connect` runs in this process so safeStorage can seal the session
+ * credential, except on a headless Linux host where Electron cannot start; `serve`
+ * always runs as plain Node so it works headless and outlives the desktop lifecycle.
+ * All of them use the same `packages/server/dist/cli.js` bundle.
+ */
+async function runCliMode(argv: readonly string[]): Promise<void> {
+  const entry = resolveCliEntry({
+    envEntry: process.env['TUFFCODE_CLI_ENTRY'],
+    packaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath(),
+  });
+  if (!existsSync(entry)) {
+    process.stderr.write(
+      `error: the CLI bundle is missing at ${entry}.\nBuild it first:\n  ${serverBuildCommand()}\n`,
+    );
+    await flushAndExit(1);
+    return;
+  }
+  // Electron's event loop cannot start without a display, so a displayless Linux host
+  // replaces this process with the same binary running as Node before the loop begins.
+  if (requiresNodeReExec(process.platform, process.env)) {
+    reExecAsNode(entry, argv);
+    return;
+  }
+  // Chromium's own logging would otherwise interleave with the JSON document a
+  // script consumes; the CLI reports its own errors.
+  app.commandLine.appendSwitch('log-level', '3');
+  const io = {
+    stdout: (text: string): void => {
+      process.stdout.write(text);
+    },
+    stderr: (text: string): void => {
+      process.stderr.write(text);
+    },
+  };
 
-if (!hasSingleInstanceLock) {
-  app.quit();
+  if (argv[0] === 'serve' || !shouldRunCliInProcess(argv[0], process.platform, process.env)) {
+    const child = spawnCli({ entry, argv, env: process.env });
+    let interruptions = 0;
+    const onInterrupt = (): void => {
+      interruptions += 1;
+      // The child is in the same console group, so the first Ctrl+C reaches it. A
+      // second one forces the exit if the signal did not land.
+      if (interruptions > 1) child.kill();
+    };
+    process.on('SIGINT', onInterrupt);
+    process.on('SIGTERM', onInterrupt);
+    try {
+      await flushAndExit(await child.exited);
+    } finally {
+      process.off('SIGINT', onInterrupt);
+      process.off('SIGTERM', onInterrupt);
+    }
+    return;
+  }
+
+  // safeStorage requires the app to be ready, and this mode never opens a window.
+  await app.whenReady();
+  const code = await runCliInProcess({
+    entry,
+    argv,
+    io,
+    credentials: createSafeStorageCredentials(),
+  });
+  await flushAndExit(code);
+}
+
+/** `app.exit` is immediate, so a piped JSON document must reach the OS first. */
+async function flushAndExit(code: number): Promise<void> {
+  await Promise.all([flushStream(process.stdout), flushStream(process.stderr)]);
+  app.exit(code);
+}
+
+function flushStream(stream: NodeJS.WriteStream): Promise<void> {
+  const { promise, resolve: settle } = Promise.withResolvers<void>();
+  try {
+    stream.write('', () => settle());
+  } catch {
+    settle();
+  }
+  return promise;
+}
+
+/**
+ * Replaces this Electron process with the same binary running the CLI bundle as Node.
+ * execve keeps the caller's streams and turns the CLI's exit code into the process exit
+ * code, and it happens before Electron's event loop, which cannot start without a
+ * display. It never returns on success.
+ */
+function reExecAsNode(entry: string, argv: readonly string[]): void {
+  try {
+    process.execve?.(process.execPath, [process.execPath, entry, ...argv], {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+    });
+  } catch (error) {
+    process.stderr.write(
+      `error: the CLI cannot start without a display: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    app.exit(1);
+    return;
+  }
+  process.stderr.write('error: the CLI cannot start without a display on this runtime.\n');
+  app.exit(1);
+}
+
+const cliArgv = cliInvocation(process.argv, app.isPackaged);
+
+if (cliArgv !== undefined) {
+  void runCliMode(cliArgv).catch(async (error: unknown) => {
+    process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+    await flushAndExit(1);
+  });
 } else {
-  app.on('second-instance', () => {
-    if (mainWindow === null) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  });
+  const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
-  app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
-  });
-
-  app.on('before-quit', (event) => {
-    if (isQuitting || server === null) return;
-    event.preventDefault();
-    isQuitting = true;
-    const running = server;
-    server = null;
-    void stopServer(running, logger).finally(() => {
-      app.quit();
+  if (!hasSingleInstanceLock) {
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      if (mainWindow === null) return;
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
     });
-  });
 
-  void app
-    .whenReady()
-    .then(bootstrapApplication)
-    .catch((error: unknown) => {
-      showStartupError(
-        'Tuffcode could not start',
-        error instanceof Error ? error.message : String(error),
-      );
-      app.quit();
+    app.on('window-all-closed', () => {
+      if (process.platform !== 'darwin') app.quit();
     });
+
+    app.on('before-quit', (event) => {
+      if (isQuitting || server === null) return;
+      event.preventDefault();
+      isQuitting = true;
+      const running = server;
+      server = null;
+      void stopServer(running, logger).finally(() => {
+        app.quit();
+      });
+    });
+
+    void app
+      .whenReady()
+      .then(bootstrapApplication)
+      .catch((error: unknown) => {
+        showStartupError(
+          'Tuffcode could not start',
+          error instanceof Error ? error.message : String(error),
+        );
+        app.quit();
+      });
+  }
 }
