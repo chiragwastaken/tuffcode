@@ -91,14 +91,17 @@ function fieldsOf(block: TimelineBlock, ancestors: readonly string[] = []): Fiel
     case 'notice':
       return [{ field: 'notice', text: block.item.text, expandKeys: uniqueKeys(ancestors) }];
     case 'subagent': {
-      const text = [block.item.type, block.item.task, block.item.summary ?? '']
+      // The row renders the type as a role label, the task and the status. The
+      // summary lives only in the child pane, so indexing it would count a hit
+      // the timeline cannot paint; open the child to read its summary.
+      const text = [block.item.type, block.item.task]
         .filter((part) => part.length > 0)
         .join('\n');
       return [{ field: 'subagent', text, expandKeys: uniqueKeys(ancestors) }];
     }
     case 'subagent-group':
       return block.children.flatMap((child) => {
-        const text = [child.type, child.task, child.summary ?? '']
+        const text = [child.type, child.task]
           .filter((part) => part.length > 0)
           .join('\n');
         return [
