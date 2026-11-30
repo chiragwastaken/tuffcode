@@ -7,7 +7,7 @@ import type {
   ToolProfile,
   TurnToolOptions,
 } from '@tuffcode/contracts';
-import { estimateTokens } from '@tuffcode/prompt';
+import { SUBAGENT_TOOL_PROFILES, estimateTokens } from '@tuffcode/prompt';
 import type { Repos, SubagentRecord } from '../db/repos/index.js';
 
 /** Ancestors walked when deciding whether a thread belongs to a council goal. */
@@ -77,6 +77,41 @@ export function turnToolPolicy(input: {
     },
     toolAllowlist: settings.enabledTools,
     ...(profile === undefined ? {} : { profile }),
+  };
+}
+
+/** The per-turn tool policy for a thread, including its subagent profile. */
+export function turnToolPolicyFor(
+  repos: Repos,
+  thread: Thread,
+  settings: Settings,
+): TurnToolPolicy {
+  const subagentChild = subagentChildFor(repos, thread.id);
+  return turnToolPolicy({
+    settings,
+    council: isCouncilThread(repos, thread),
+    ...(subagentChild === undefined
+      ? {}
+      : { profile: SUBAGENT_TOOL_PROFILES[subagentChild.type] }),
+  });
+}
+
+/**
+ * What a turn actually offers: the server's per-turn policy narrowed by what the
+ * adapter session can execute. Prompt planning and the adapter context both read this,
+ * so a turn is never told about a tool its adapter cannot call.
+ */
+export function offeredToolOptions(
+  policy: TurnToolOptions,
+  server: TurnToolOptions,
+): TurnToolOptions {
+  return {
+    subagent: policy.subagent && server.subagent,
+    extra: policy.extra && server.extra,
+    todo: policy.todo && server.todo,
+    skill: policy.skill && server.skill,
+    webFetch: policy.webFetch && server.webFetch,
+    mcp: policy.mcp && server.mcp,
   };
 }
 

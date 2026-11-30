@@ -2,18 +2,23 @@ import { randomBytes } from 'node:crypto';
 import {
   client,
   methods,
+  MCP_PROTOCOL_VERSION,
+  McpOverAcpProvider,
   PROTOCOL_VERSION,
   type AgentCapabilities,
   type ClientApp,
   type ClientConnection,
   type InitializeResponse,
+  type McpOutcome,
+  type McpRequestHandler,
+  type McpServerRegistration,
   type NewSessionRequest,
   type PromptResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionUpdate,
   type StopReason,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import type {
   AdapterCapabilities,
   AdapterEvent,
@@ -21,7 +26,13 @@ import type {
   AdapterSession,
   ApprovalChoice,
   TurnContext,
+  TurnToolOptions,
 } from '@tuffcode/contracts';
+import { z } from 'zod';
+import {
+  TUFFCODE_SERVER_NAME,
+  type TuffcodeToolSpec,
+} from '../tuffcode-tool-specs.js';
 import {
   buildPromptBlocks,
   choosePermissionOption,
@@ -100,7 +111,31 @@ export interface AcpSessionOptions {
    */
   readonly connect: (app: ClientApp) => ClientConnection;
   readonly terminate: () => Promise<void>;
+  /**
+   * The server-owned tools this adapter can execute for a turn, or undefined when the
+   * server gave it no extra tool runner. They are served over MCP once the agent
+   * advertises the ACP MCP transport.
+   */
+  readonly tools?: (ctx: TurnContext) => TuffcodeToolSpec[];
   readonly handshakeTimeoutMs?: number;
+}
+
+/**
+ * Whether the agent advertises the unstable ACP MCP transport. The capability is not
+ * in the stable `McpCapabilities` type, so it is read defensively rather than assumed.
+ */
+function supportsAcpMcp(capabilities: AgentCapabilities | undefined): boolean {
+  const mcp = capabilities?.mcpCapabilities as unknown as Record<string, unknown> | undefined;
+  return mcp?.['acp'] === true;
+}
+
+/** One spec as an MCP `tools/list` result shows it. */
+function toolDefinition(spec: TuffcodeToolSpec): Record<string, unknown> {
+  return {
+    name: spec.name,
+    description: spec.description,
+    inputSchema: z.toJSONSchema(z.object(spec.schema)),
+  };
 }
 
 function errorMessage(error: unknown): string {
@@ -137,6 +172,11 @@ class AcpSession implements AdapterSession {
     models: false,
   };
   private readonly localId = `acp_${randomBytes(8).toString('hex')}`;
+  /** Serves Tuffcode's server tools to the agent over the ACP connection. */
+  private readonly mcp: McpOverAcpProvider | null;
+  private mcpRegistration: McpServerRegistration | null = null;
+  /** The turn that created the session; tool calls outside a turn fall back to it. */
+  private mcpCtx: TurnContext | null = null;
   private connection: ClientConnection | null = null;
   private sessionId: string | null = null;
   private sessionCwd: string | null = null;
@@ -146,10 +186,11 @@ class AcpSession implements AdapterSession {
   private translation: TranslationState = emptyTranslationState;
   private disposed = false;
 
-  constructor(options: AcpSessionOptions) {
+  constructor(options: AcpSessionOptions, mcp: McpOverAcpProvider | null) {
     this.options = options;
     this.providerId = options.providerId;
     this.logger = options.logger;
+    this.mcp = mcp;
   }
 
   get id(): string {
@@ -158,6 +199,71 @@ class AcpSession implements AdapterSession {
 
   get capabilities(): AdapterCapabilities {
     return this.capabilitiesValue;
+  }
+
+  /**
+   * The server tools this session can execute. A vendor agent only reaches them when
+   * it advertises the ACP MCP transport, so the prompt never names one it cannot call.
+   */
+  get serverTools(): TurnToolOptions {
+    const extra = this.options.tools !== undefined && supportsAcpMcp(this.agentCapabilities);
+    return { subagent: false, extra, todo: extra, skill: extra, webFetch: extra, mcp: extra };
+  }
+
+  /** Serves `server/discover`, `tools/list` and `tools/call` from the shared specs. */
+  private readonly handleMcpRequest: McpRequestHandler = async (operation) => {
+    const ctx = this.active?.ctx ?? this.mcpCtx;
+    const specs = ctx === null ? [] : (this.options.tools?.(ctx) ?? []);
+    if (operation.method === 'server/discover') {
+      return {
+        result: {
+          resultType: 'complete',
+          supportedVersions: [MCP_PROTOCOL_VERSION],
+          capabilities: { tools: {} },
+          _meta: {
+            'io.modelcontextprotocol/serverInfo': {
+              name: TUFFCODE_SERVER_NAME,
+              version: '1.0.0',
+            },
+          },
+        },
+      };
+    }
+    if (operation.method === 'tools/list') {
+      return { result: { resultType: 'complete', tools: specs.map(toolDefinition) } };
+    }
+    if (operation.method === 'tools/call') {
+      return this.callMcpTool(specs, operation.params);
+    }
+    return { error: { code: -32601, message: `method not supported: ${operation.method}` } };
+  };
+
+  /** Runs one tool call in this process, through the same specs the harness uses. */
+  private async callMcpTool(
+    specs: readonly TuffcodeToolSpec[],
+    params: Record<string, unknown> | undefined,
+  ): Promise<McpOutcome> {
+    const name = params?.['name'];
+    if (typeof name !== 'string') {
+      return { error: { code: -32602, message: 'tools/call requires a tool name' } };
+    }
+    const spec = specs.find((entry) => entry.name === name);
+    if (spec === undefined) {
+      return { error: { code: -32602, message: `unknown tool: ${name}` } };
+    }
+    const raw = params?.['arguments'];
+    const args =
+      typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>)
+        : {};
+    const result = await spec.run(args);
+    return {
+      result: {
+        resultType: 'complete',
+        content: result.content,
+        ...(result.isError === true ? { isError: true } : {}),
+      },
+    };
   }
 
   attach(connection: ClientConnection): void {
@@ -262,6 +368,11 @@ class AcpSession implements AdapterSession {
       return;
     }
     this.disposed = true;
+    const registration = this.mcpRegistration;
+    this.mcpRegistration = null;
+    if (registration !== null) {
+      await registration.dispose().catch(() => undefined);
+    }
     const turn = this.active;
     this.active = null;
     if (turn) {
@@ -289,7 +400,23 @@ class AcpSession implements AdapterSession {
     if (!connection) {
       throw new Error('ACP connection is not open');
     }
-    const request: NewSessionRequest = { cwd: ctx.cwd, mcpServers: [] };
+    // Register before session/new: the agent may list tools as soon as it connects,
+    // and the declaration must already be live when the session names it.
+    if (this.mcp !== null && this.mcpRegistration === null && this.serverTools.extra) {
+      this.mcpCtx = ctx;
+      this.mcpRegistration = this.mcp.registerServer(connection.agent, {
+        name: TUFFCODE_SERVER_NAME,
+        handler: this.handleMcpRequest,
+      });
+    }
+    const mcpServers: NewSessionRequest['mcpServers'] = [];
+    if (this.mcpRegistration !== null) {
+      // The acp transport is unstable and absent from the stable `McpServer` union.
+      mcpServers.push(
+        this.mcpRegistration.declaration as unknown as NewSessionRequest['mcpServers'][number],
+      );
+    }
+    const request: NewSessionRequest = { cwd: ctx.cwd, mcpServers };
     if (ctx.systemPrompt !== '' && this.agentCapabilities?.sessionCapabilities?.systemPrompt) {
       request.systemPrompt = {
         mode: 'append',
@@ -451,7 +578,8 @@ class AcpSession implements AdapterSession {
  * `send`, because the contract supplies `cwd` per turn.
  */
 export async function openAcpSession(options: AcpSessionOptions): Promise<AdapterSession> {
-  const state = new AcpSession(options);
+  const mcp = options.tools === undefined ? null : new McpOverAcpProvider();
+  const state = new AcpSession(options, mcp);
   const app = client({ name: 'Tuffcode' });
   app.onNotification(methods.client.session.update, ({ params }) => {
     state.onUpdate(params.sessionId, params.update);
@@ -459,6 +587,9 @@ export async function openAcpSession(options: AcpSessionOptions): Promise<Adapte
   app.onRequest(methods.client.session.requestPermission, ({ params }) =>
     state.onPermissionRequest(params),
   );
+  if (mcp !== null) {
+    app.onRequest(methods.client.mcp.message, mcp.handleRequest);
+  }
 
   const connection = options.connect(app);
   state.attach(connection);

@@ -6,6 +6,7 @@ import type {
   ServerEvent,
   ThreadStatus,
   TurnContext,
+  TurnToolOptions,
 } from '@tuffcode/contracts';
 import { BASE_SYSTEM_PROMPT } from '@tuffcode/prompt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -40,6 +41,8 @@ interface FakeAdapterOptions {
   interrupt?: 'boundary' | 'failure' | 'silent';
   /** Park dispose until the test releases it, to model a slow teardown. */
   holdDispose?: boolean;
+  /** Server tools this session can execute; defaults to every tool. */
+  serverTools?: TurnToolOptions;
 }
 
 /**
@@ -52,6 +55,7 @@ class FakeAdapter implements AdapterSession {
   readonly id = 'sess_fake';
   readonly providerId = 'prv_test';
   readonly capabilities = { tools: true, approvals: true, resume: false, models: false };
+  readonly serverTools: TurnToolOptions;
   readonly sends: SendCall[] = [];
   readonly approvals: { approvalId: string; decision: ApprovalChoice }[] = [];
   interrupts = 0;
@@ -66,6 +70,14 @@ class FakeAdapter implements AdapterSession {
 
   constructor(options: FakeAdapterOptions = {}) {
     this.interruptMode = options.interrupt ?? 'boundary';
+    this.serverTools = options.serverTools ?? {
+      subagent: true,
+      extra: true,
+      todo: true,
+      skill: true,
+      webFetch: true,
+      mcp: true,
+    };
     this.disposeGate = options.holdDispose === true ? Promise.withResolvers<void>() : null;
     this.disposeStarted = options.holdDispose === true ? Promise.withResolvers<void>() : null;
   }
@@ -1519,6 +1531,34 @@ describe('thread runner', () => {
 
     expect(f.ctx.repos.brain.get(rule.id)?.useCount).toBe(1);
     expect(f.ctx.repos.brain.get(memory.id)?.useCount).toBe(1);
+    f.adapter.end();
+  });
+
+  it('withholds the config-tool skill when the session cannot run the tool', async () => {
+    const adapter = new FakeAdapter({
+      serverTools: {
+        subagent: false,
+        extra: false,
+        todo: false,
+        skill: false,
+        webFetch: false,
+        mcp: false,
+      },
+    });
+    const f = setup({ adapter });
+    await f.runner.send('thr_a', 'add this MCP server with this token');
+
+    const system = f.adapter.sends[0]?.ctx.systemPrompt ?? '';
+    expect(system).not.toContain('### Skill: edit-tuffcode');
+    expect(system).not.toContain('`config` tool');
+    expect(f.adapter.sends[0]?.ctx.toolOptions).toEqual({
+      subagent: false,
+      extra: false,
+      todo: false,
+      skill: false,
+      webFetch: false,
+      mcp: false,
+    });
     f.adapter.end();
   });
 

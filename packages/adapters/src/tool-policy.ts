@@ -40,16 +40,16 @@ const NO_SERVER_TOOLS: TurnToolOptions = {
 };
 
 /**
- * The server tools this turn offers: what the harness can run (deps) narrowed by what
- * the server enabled for this turn (capabilities, thread kind). A context built without
- * `toolOptions` keeps the construction-time behaviour: every injected tool is offered.
+ * The server tools an adapter with these dependencies can run at all, before the
+ * per-turn policy narrows them. A session reports this as `serverTools` so the runner
+ * can plan a prompt that never names a tool the adapter cannot execute.
  */
-export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToolOptions {
+export function availableToolOptions(deps: AdapterDeps): TurnToolOptions {
   const extra = deps.extraTool !== undefined;
   // Read-only turns still see the tool: status, wait, inbox and report are safe there,
   // and classifySubagentTool denies spawn, message and stop.
   const subagent = deps.spawnSubagent !== undefined;
-  const available: TurnToolOptions = {
+  return {
     subagent,
     extra,
     todo: extra,
@@ -57,6 +57,15 @@ export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToo
     webFetch: extra,
     mcp: extra,
   };
+}
+
+/**
+ * The server tools this turn offers: what the harness can run (deps) narrowed by what
+ * the server enabled for this turn (capabilities, thread kind). A context built without
+ * `toolOptions` keeps the construction-time behaviour: every injected tool is offered.
+ */
+export function resolveToolOptions(ctx: TurnContext, deps: AdapterDeps): TurnToolOptions {
+  const available = availableToolOptions(deps);
   const wanted = ctx.toolOptions;
   if (wanted === undefined) return available;
   return {

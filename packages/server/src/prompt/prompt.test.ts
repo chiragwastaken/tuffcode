@@ -202,6 +202,49 @@ describe('prompt planning', () => {
     expect(available?.text).toContain('- edit-tuffcode:');
   });
 
+  it('gates the edit-tuffcode body on the turn offering the config tool', () => {
+    const ctx = setup();
+    const thread = ctx.repos.threads.get('thr_p');
+    const project = ctx.repos.projects.get('prj_p');
+    if (thread === undefined || project === undefined) throw new Error('fixture is incomplete');
+    const message = 'add this MCP server with this token';
+    const settings = ctx.repos.settings.get();
+    const without = planPrompt(ctx.repos, {
+      thread,
+      project,
+      message,
+      settings,
+      toolOptions: {
+        subagent: true,
+        extra: false,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        mcp: true,
+      },
+    });
+    expect(without.assembly.systemPrompt).not.toContain('### Skill: edit-tuffcode');
+    expect(without.assembly.systemPrompt).not.toContain('`config` tool');
+    expect(without.assembly.systemPrompt).not.toContain('- edit-tuffcode:');
+
+    const withTool = planPrompt(ctx.repos, {
+      thread,
+      project,
+      message,
+      settings,
+      toolOptions: {
+        subagent: true,
+        extra: true,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        mcp: true,
+      },
+    });
+    expect(withTool.assembly.systemPrompt).toContain('### Skill: edit-tuffcode');
+    expect(withTool.assembly.systemPrompt).toContain('`config` tool');
+  });
+
   it('reports the injected brain ids and their reasons', () => {
     const ctx = setup();
     const rule = ctx.repos.brain.upsert({

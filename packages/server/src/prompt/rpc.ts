@@ -2,6 +2,7 @@ import type { RpcParams } from '@tuffcode/contracts';
 import type { Repos } from '../db/repos/index.js';
 import { notFound } from '../errors.js';
 import type { RpcHandler, RpcHandlers } from '../rpc.js';
+import { turnToolPolicyFor } from '../runner/turn-options.js';
 import { getThread } from '../threads.js';
 import { planPrompt } from './service.js';
 
@@ -20,11 +21,13 @@ export function createPromptHandlers(deps: PromptHandlerDeps): RpcHandlers {
     const thread = getThread(deps.repos, threadId);
     const project = deps.repos.projects.get(thread.projectId);
     if (project === undefined) throw notFound('project not found');
+    const settings = deps.repos.settings.get();
     const { assembly, brain } = planPrompt(deps.repos, {
       thread,
       project,
       message,
-      settings: deps.repos.settings.get(),
+      settings,
+      toolOptions: turnToolPolicyFor(deps.repos, thread, settings).toolOptions,
     });
     return {
       sections: assembly.sections,

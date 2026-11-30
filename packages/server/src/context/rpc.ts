@@ -3,6 +3,7 @@ import type { Repos } from '../db/repos/index.js';
 import { notFound } from '../errors.js';
 import { planPrompt } from '../prompt/service.js';
 import type { RpcHandler, RpcHandlers } from '../rpc.js';
+import { turnToolPolicyFor } from '../runner/turn-options.js';
 import { getThread } from '../threads.js';
 import { measureContext } from './service.js';
 
@@ -25,11 +26,13 @@ export function createContextHandlers(deps: ContextHandlerDeps): RpcHandlers {
     if (project === undefined) throw notFound('project not found');
     const messages = deps.repos.messages.list(thread.id);
     const lastUser = messages.findLast((message) => message.role === 'user');
+    const settings = deps.repos.settings.get();
     const { assembly } = planPrompt(deps.repos, {
       thread,
       project,
       message: lastUser?.content ?? '',
-      settings: deps.repos.settings.get(),
+      settings,
+      toolOptions: turnToolPolicyFor(deps.repos, thread, settings).toolOptions,
     });
     const usage = measureContext(
       deps.repos,

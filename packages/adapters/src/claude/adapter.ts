@@ -11,10 +11,11 @@ import {
   type ProviderConfig,
   type ToolProfile,
   type TurnContext,
+  type TurnToolOptions,
 } from '@tuffcode/contracts';
 import { newId } from '@tuffcode/shared';
 import { redactToolInput } from '../redact.js';
-import { profileAllows, profileOffers } from '../tool-policy.js';
+import { availableToolOptions, profileAllows, profileOffers } from '../tool-policy.js';
 import { mapSdkMessage, type ClaudeMappingState } from './map.js';
 import { classifyTuffcodeTool, claudeHarnessToolName, tuffcodeServer } from './tuffcode-tools.js';
 
@@ -154,6 +155,7 @@ class ClaudeAdapter implements AdapterSession {
   readonly id: string;
   readonly providerId: string;
   readonly capabilities = { tools: true, approvals: true, resume: true, models: true };
+  readonly serverTools: TurnToolOptions;
 
   private readonly approvals = new Map<string, PendingApproval>();
   private readonly active = new Set<ActiveTurn>();
@@ -168,6 +170,7 @@ class ClaudeAdapter implements AdapterSession {
   ) {
     this.id = newId('sess');
     this.providerId = provider.id;
+    this.serverTools = availableToolOptions(deps);
   }
 
   async *send(text: string, ctx: TurnContext): AsyncIterable<AdapterEvent> {

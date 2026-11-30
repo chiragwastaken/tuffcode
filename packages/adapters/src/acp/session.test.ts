@@ -9,9 +9,15 @@ import {
   type RequestPermissionResponse,
   type SessionUpdate,
   type ToolCallUpdate,
-} from '@agentclientprotocol/sdk';
-import type { AdapterEvent, AdapterLogger, TurnContext } from '@tuffcode/contracts';
-import { openAcpSession } from './session.js';
+} from '@agentclientprotocol/sdk/unstable';
+import type { AdapterDeps, AdapterEvent, AdapterLogger, TurnContext } from '@tuffcode/contracts';
+import { tuffcodeToolSpecs } from '../tuffcode-tool-specs.js';
+import { openAcpSession, type AcpSessionOptions } from './session.js';
+
+interface McpCall {
+  readonly method: string;
+  readonly params?: Record<string, unknown>;
+}
 
 interface FakeScript {
   readonly updates?: readonly SessionUpdate[];
@@ -23,6 +29,8 @@ interface FakeScript {
   readonly hold?: boolean;
   readonly failPrompt?: boolean;
   readonly advertiseSystemPrompt?: boolean;
+  readonly advertiseAcpMcp?: boolean;
+  readonly mcp?: readonly McpCall[];
 }
 
 interface Observed {
@@ -30,6 +38,7 @@ interface Observed {
   promptBlocks: ContentBlock[] | null;
   permissionOutcome: RequestPermissionResponse['outcome'] | null;
   cancelled: boolean;
+  readonly mcpOutcomes: unknown[];
   readonly promptStarted: Promise<void>;
   readonly markPromptStarted: () => void;
   release: () => void;
@@ -45,6 +54,7 @@ function createObserved(): Observed {
     promptBlocks: null,
     permissionOutcome: null,
     cancelled: false,
+    mcpOutcomes: [],
     promptStarted,
     markPromptStarted: () => {
       resolveStarted();
@@ -65,6 +75,7 @@ function createFakeAgent(script: FakeScript, observed: Observed) {
       agentCapabilities: {
         loadSession: false,
         ...(script.advertiseSystemPrompt ? { sessionCapabilities: { systemPrompt: {} } } : {}),
+        ...(script.advertiseAcpMcp ? { mcpCapabilities: { acp: true } } : {}),
       },
       agentInfo: { name: 'fake-acp', version: '0.0.0' },
     }))
@@ -94,6 +105,27 @@ function createFakeAgent(script: FakeScript, observed: Observed) {
           options: script.permission.options,
         });
         observed.permissionOutcome = response.outcome;
+      }
+      if (script.mcp !== undefined) {
+        const declaration = observed.newSession?.mcpServers?.[0] as
+          | { serverId?: string }
+          | undefined;
+        if (declaration?.serverId === undefined) throw new Error('no acp mcp declaration');
+        for (const [index, call] of script.mcp.entries()) {
+          const outcome = await ctx.client.request(methods.client.mcp.message, {
+            serverId: declaration.serverId,
+            requestId: `mcp-${index}`,
+            method: call.method,
+            params: {
+              ...call.params,
+              _meta: {
+                'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+                'io.modelcontextprotocol/clientCapabilities': {},
+              },
+            },
+          });
+          observed.mcpOutcomes.push(outcome);
+        }
       }
       if (script.failPrompt) {
         throw new Error('agent exploded');
@@ -135,7 +167,10 @@ function turnContext(overrides: Partial<TurnContext> = {}): TurnContext {
   };
 }
 
-async function openFakeSession(script: FakeScript) {
+async function openFakeSession(
+  script: FakeScript,
+  tools?: AcpSessionOptions['tools'],
+) {
   const observed = createObserved();
   const fake = createFakeAgent(script, observed);
   let terminateCalls = 0;
@@ -147,6 +182,7 @@ async function openFakeSession(script: FakeScript) {
       terminateCalls += 1;
     },
     handshakeTimeoutMs: 2000,
+    ...(tools === undefined ? {} : { tools }),
   });
   return { session, observed, terminateCalls: () => terminateCalls };
 }
@@ -206,6 +242,73 @@ describe('ACP adapter session over an in-process fake agent', () => {
       { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' },
     ]);
     expect(session.id).toBe('sess-1');
+  });
+
+  it('serves the config tool over ACP MCP and routes provider.add to the service', async () => {
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
+    const deps: AdapterDeps = {
+      logger: createLogger(),
+      resolveCommand: async () => null,
+      env: {},
+      extraTool: async (name, args) => {
+        calls.push({ name, args });
+        return `configured ${String(args.action)}`;
+      },
+    };
+    const { session, observed } = await openFakeSession(
+      {
+        advertiseAcpMcp: true,
+        mcp: [
+          { method: 'tools/list' },
+          {
+            method: 'tools/call',
+            params: {
+              name: 'config',
+              arguments: {
+                action: 'provider.add',
+                kind: 'openai',
+                label: 'Local',
+                baseUrl: 'http://127.0.0.1:1234/v1',
+                model: 'local-model',
+                secret: 'sk-test',
+              },
+            },
+          },
+        ],
+      },
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    await collect(session.send('hello', turnContext({ threadId: 'thr_1' })));
+
+    expect(observed.newSession?.mcpServers).toHaveLength(1);
+    expect(session.serverTools.extra).toBe(true);
+    const listed = observed.mcpOutcomes[0] as {
+      result: { tools: { name: string; inputSchema: { type?: string } }[] };
+    };
+    const names = listed.result.tools.map((tool) => tool.name);
+    expect(names).toContain('config');
+    expect(listed.result.tools.find((tool) => tool.name === 'config')?.inputSchema.type).toBe(
+      'object',
+    );
+
+    const called = observed.mcpOutcomes[1] as {
+      result: { content: { type: string; text: string }[] };
+    };
+    expect(called.result.content).toEqual([{ type: 'text', text: 'configured provider.add' }]);
+    expect(calls).toEqual([
+      {
+        name: 'config',
+        args: expect.objectContaining({
+          action: 'provider.add',
+          kind: 'openai',
+          label: 'Local',
+          baseUrl: 'http://127.0.0.1:1234/v1',
+          model: 'local-model',
+          secret: 'sk-test',
+        }),
+      },
+    ]);
   });
 
   it('sends the system prompt only when the agent advertises support', async () => {
