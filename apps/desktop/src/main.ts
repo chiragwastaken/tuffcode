@@ -26,6 +26,7 @@ import {
   PICK_FOLDER_CHANNEL,
   SET_THEME_CHANNEL,
   attachSecretBridge,
+  createRetainer,
   deliverNotification,
   isExternalUrl,
   isTheme,
@@ -33,6 +34,7 @@ import {
   parsePickFileRequest,
   type BootstrapInfo,
   type NotificationDelivery,
+  type NotificationShowOutcome,
   type NotifyTestResult,
   type UpdateCheckOutcome,
 } from './bridge';
@@ -141,21 +143,55 @@ function setKeepAwake(on: boolean): void {
 function focusForNotification(route: string | undefined): void {
   const window = mainWindow;
   if (window === null || window.isDestroyed()) return;
-  if (window.isMinimized()) window.restore();
+  // `restore()` is harmless when the window is not minimized, and it de-iconifies a
+  // window the WM minimized outside Electron's own state.
+  window.restore();
+  window.show();
   window.focus();
   if (route !== undefined) {
     window.webContents.send(MENU_ACTION_CHANNEL, `${NAVIGATE_ACTION_PREFIX}${route}`);
   }
 }
 
+/** Electron drops a notification's click handler when the JS object is collected. */
+const MAX_LIVE_NOTIFICATIONS = 20;
+const NOTIFICATION_SHOW_TIMEOUT_MS = 5_000;
+const liveNotifications = createRetainer<Notification>(MAX_LIVE_NOTIFICATIONS);
+
 const notificationDelivery: NotificationDelivery = {
   isSupported: () => Notification.isSupported(),
   show: (options, route) => {
     const notification = new Notification(options);
+    const id = liveNotifications.retain(notification);
+    const { promise, resolve } = Promise.withResolvers<NotificationShowOutcome>();
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const settle = (outcome: NotificationShowOutcome): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+    timer = setTimeout(() => {
+      settle({ shown: false, error: 'the notification daemon did not answer' });
+    }, NOTIFICATION_SHOW_TIMEOUT_MS);
+
+    notification.on('show', () => settle({ shown: true }));
+    notification.on('failed', (_event, error) => {
+      liveNotifications.release(id);
+      // Electron logs the libnotify detail itself and passes an empty string here.
+      settle({
+        shown: false,
+        error: error.length > 0 ? error : 'the notification daemon did not show it',
+      });
+    });
     notification.on('click', () => {
+      liveNotifications.release(id);
       focusForNotification(route);
     });
+    notification.on('close', () => liveNotifications.release(id));
     notification.show();
+    return promise;
   },
 };
 
@@ -201,14 +237,15 @@ function registerIpcHandlers(): void {
   ipcMain.on(NOTIFY_CHANNEL, (_event, raw: unknown) => {
     const request = parseNotifyRequest(raw);
     if (request === null) return;
-    const result = deliverNotification(request, notificationDelivery);
-    if (result.error !== undefined) {
-      logger.warn('notification failed', { reason: result.error });
-    }
+    void deliverNotification(request, notificationDelivery).then((result) => {
+      if (result.error !== undefined) {
+        logger.warn('notification failed', { reason: result.error });
+      }
+    });
   });
 
   // Invoked by the Settings test button so the renderer can report what happened.
-  ipcMain.handle(NOTIFY_TEST_CHANNEL, (_event, raw: unknown): NotifyTestResult => {
+  ipcMain.handle(NOTIFY_TEST_CHANNEL, async (_event, raw: unknown): Promise<NotifyTestResult> => {
     const request = parseNotifyRequest(raw);
     if (request === null) {
       return {
@@ -217,7 +254,7 @@ function registerIpcHandlers(): void {
         error: 'The notification request was rejected.',
       };
     }
-    const result = deliverNotification(request, notificationDelivery);
+    const result = await deliverNotification(request, notificationDelivery);
     if (result.error !== undefined) {
       logger.warn('test notification failed', { reason: result.error });
     }
