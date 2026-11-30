@@ -499,6 +499,25 @@ export function runAction(id: ActionId, ctx: ActionContext): void | Promise<void
   return ACTIONS[id].run(ctx);
 }
 
+export type TerminalShortcut = 'copy' | 'paste' | 'clear';
+
+/**
+ * Maps a keydown to the terminal chord the menu advertises: Ctrl+Shift+C copies,
+ * Ctrl+Shift+V pastes and Ctrl+L clears the viewport. Anything else returns null,
+ * including unmodified Ctrl+C and Ctrl+V, so xterm keeps sending them to the pty
+ * (SIGINT and quoted insert).
+ */
+export function terminalShortcut(
+  event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey'>,
+): TerminalShortcut | null {
+  if (!event.ctrlKey || event.altKey || event.metaKey) return null;
+  const key = event.key.toLowerCase();
+  if (event.shiftKey && key === 'c') return 'copy';
+  if (event.shiftKey && key === 'v') return 'paste';
+  if (!event.shiftKey && key === 'l') return 'clear';
+  return null;
+}
+
 /** The thread row menu, in display order. */
 export const THREAD_MENU: readonly ActionId[] = [
   'thread.open',
