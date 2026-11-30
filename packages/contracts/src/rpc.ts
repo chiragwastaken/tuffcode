@@ -12,6 +12,7 @@ import {
   ConnectorEntrySchema,
   DashboardThreadSchema,
   DiffFileSchema,
+  DiffFileStatusSchema,
   EscalationSchema,
   ExecutionModeSchema,
   GoalAutonomySchema,
@@ -150,6 +151,28 @@ type RpcMethodDefinition = {
 const idParam = z.object({ id: IdSchema });
 const threadIdParam = z.object({ threadId: IdSchema });
 const projectIdParam = z.object({ projectId: IdSchema });
+
+/** One parsed hunk as the Changes panel shows it; the raw lines stay on the server. */
+export const HunkViewSchema = z.object({
+  id: z.string().min(1),
+  oldStart: z.number().int().nonnegative(),
+  oldLines: z.number().int().nonnegative(),
+  newStart: z.number().int().nonnegative(),
+  newLines: z.number().int().nonnegative(),
+  section: z.string(),
+});
+export type HunkView = z.infer<typeof HunkViewSchema>;
+
+export const DiffHunkFileSchema = z.object({
+  path: z.string().min(1),
+  oldPath: z.string().nullable(),
+  status: DiffFileStatusSchema,
+  binary: z.boolean(),
+  /** Blob hash the patch was built against; null for a file HEAD does not have. */
+  preImage: z.string().nullable(),
+  hunks: HunkViewSchema.array(),
+});
+export type DiffHunkFile = z.infer<typeof DiffHunkFileSchema>;
 
 /**
  * One task of the plan the council currently holds in memory. Task rows store the
@@ -343,6 +366,22 @@ export const methods = {
     }),
     result: z.object({ files: DiffFileSchema.array() }),
   },
+  'diff.hunks': {
+    params: threadIdParam,
+    result: z.object({ files: DiffHunkFileSchema.array() }),
+  },
+  'diff.applyHunks': {
+    // A stale pre-image or an unknown id is a conflict; the server applies nothing then.
+    params: z.object({
+      threadId: IdSchema,
+      path: z.string().min(1),
+      hunkIds: z.string().min(1).array().min(1),
+      action: z.enum(['stage', 'discard']),
+      preImage: z.string().nullable(),
+      confirm: z.boolean().optional(),
+    }),
+    result: z.object({ checkpointId: IdSchema.nullable() }),
+  },
   'comments.list': {
     params: threadIdParam,
     result: ReviewCommentSchema.array(),
@@ -387,7 +426,11 @@ export const methods = {
       cols: z.number().int().positive(),
       rows: z.number().int().positive(),
     }),
-    result: z.object({ terminalId: IdSchema }),
+    result: z.object({
+      terminalId: IdSchema,
+      /** The resolved shell's quoting family, so the renderer can build `cd` for it. */
+      shellFamily: z.enum(['posix', 'powershell', 'cmd']),
+    }),
   },
   'terminal.input': {
     params: z.object({ terminalId: IdSchema, data: z.string() }),

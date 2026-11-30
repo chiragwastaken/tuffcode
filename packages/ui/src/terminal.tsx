@@ -21,6 +21,11 @@ export interface TerminalHandle {
 export interface TerminalProps {
   /** Fired with user keystrokes; forward to `terminal.input`. */
   onData?: (data: string) => void;
+  /**
+   * Fired for every keydown before xterm handles it. Return false to consume the key
+   * (the caller prevents the default), true to let xterm send it to the pty.
+   */
+  onKeyEvent?: (event: KeyboardEvent) => boolean;
   /** Fired after a fit or a browser resize; forward to `terminal.resize`. */
   onResize?: (size: { cols: number; rows: number }) => void;
   autoFocus?: boolean;
@@ -57,6 +62,7 @@ function readTheme(): ITheme {
 
 export function Terminal({
   onData,
+  onKeyEvent,
   onResize,
   autoFocus = true,
   fontSize,
@@ -70,8 +76,10 @@ export function Terminal({
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const onDataRef = useRef(onData);
+  const onKeyEventRef = useRef(onKeyEvent);
   const onResizeRef = useRef(onResize);
   onDataRef.current = onData;
+  onKeyEventRef.current = onKeyEvent;
   onResizeRef.current = onResize;
 
   const appearance = terminalOptions({ scrollback, fontSize, cursorStyle });
@@ -112,6 +120,10 @@ export function Terminal({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(element);
+    term.attachCustomKeyEventHandler((event) => {
+      const handler = onKeyEventRef.current;
+      return handler === undefined ? true : handler(event);
+    });
     try {
       fit.fit();
     } catch {

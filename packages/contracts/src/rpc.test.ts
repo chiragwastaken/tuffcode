@@ -85,6 +85,7 @@ const thread: Thread = {
 const checkpoint: Checkpoint = {
   id: 'c1',
   threadId: 't1',
+  turnId: 'turn-1',
   ref: 'refs/tuffcode/checkpoints/c1',
   label: 'before review fixes',
   commitSha: 'abc123',
@@ -335,6 +336,7 @@ const threadEventRow: ThreadEventRow = {
 const message: Message = {
   id: 'm1',
   threadId: 't1',
+  turnId: 'turn-1',
   role: 'user',
   content: 'hello',
   createdAt: at,
@@ -498,6 +500,33 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     result: {},
   },
   'diff.get': { params: { threadId: 't1', checkpointId: 'c1' }, result: { files: [diffFile] } },
+  'diff.hunks': {
+    params: { threadId: 't1' },
+    result: {
+      files: [
+        {
+          path: 'src/a.ts',
+          oldPath: null,
+          status: 'modified',
+          binary: false,
+          preImage: '0'.repeat(40),
+          hunks: [
+            { id: 'h1', oldStart: 1, oldLines: 2, newStart: 1, newLines: 3, section: 'function a()' },
+          ],
+        },
+      ],
+    },
+  },
+  'diff.applyHunks': {
+    params: {
+      threadId: 't1',
+      path: 'src/a.ts',
+      hunkIds: ['h1'],
+      action: 'stage',
+      preImage: '0'.repeat(40),
+    },
+    result: { checkpointId: null },
+  },
   'comments.list': { params: { threadId: 't1' }, result: [reviewComment] },
   'comments.add': {
     params: {
@@ -524,7 +553,7 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   },
   'terminal.open': {
     params: { threadId: 't1', cols: 120, rows: 30 },
-    result: { terminalId: 'term1' },
+    result: { terminalId: 'term1', shellFamily: 'posix' },
   },
   'terminal.input': { params: { terminalId: 'term1', data: 'ls\r' }, result: {} },
   'terminal.resize': { params: { terminalId: 'term1', cols: 100, rows: 40 }, result: {} },
@@ -809,7 +838,9 @@ const expectedMethods: RpcMethod[] = [
   'council.start',
   'council.status',
   'diagnostics.export',
+  'diff.applyHunks',
   'diff.get',
+  'diff.hunks',
   'files.read',
   'files.tree',
   'git.commit',
@@ -955,8 +986,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 94 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(94);
+  it('exposes exactly 96 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(96);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);

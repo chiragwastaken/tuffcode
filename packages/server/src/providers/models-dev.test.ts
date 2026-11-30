@@ -41,6 +41,41 @@ describe('model metadata enrichment', () => {
     expect(buildMetaIndex('nope')).toEqual({});
   });
 
+  it('parses an optional cost block and tolerates a missing or malformed one', () => {
+    const payload = {
+      openai: {
+        models: {
+          'gpt-5': {
+            id: 'gpt-5',
+            limit: { context: 400000, output: 128000 },
+            cost: { input: 1.25, output: 10, cache_read: 0.125, cache_write: 1.25 },
+          },
+          'price-only': { id: 'price-only', cost: { input: 2, output: 4 } },
+          'partial-cost': {
+            id: 'partial-cost',
+            limit: { context: 1000, output: 100 },
+            cost: { input: 1 },
+          },
+          'no-cost': { id: 'no-cost', limit: { context: 1000, output: 100 } },
+          'bad-cost': { id: 'bad-cost', limit: { context: 1000, output: 100 }, cost: 'nope' },
+        },
+      },
+    };
+    const index = buildMetaIndex(payload);
+    expect(index['gpt-5']?.p).toEqual({
+      input: 1.25,
+      output: 10,
+      cacheRead: 0.125,
+      cacheWrite: 1.25,
+    });
+    expect(index['price-only']?.p).toEqual({ input: 2, output: 4, cacheRead: 0, cacheWrite: 0 });
+    expect(index['partial-cost']?.p).toBeUndefined();
+    expect(index['no-cost']?.p).toBeUndefined();
+    expect(index['bad-cost']?.p).toBeUndefined();
+    // A malformed cost block must not drop the capability row.
+    expect(index['bad-cost']?.c).toBe(1000);
+  });
+
   it('reads Ollama and LM Studio metadata', () => {
     expect(
       parseOllamaShow({ model_info: { 'llama.context_length': 131072 }, capabilities: ['completion', 'tools', 'thinking'] }),

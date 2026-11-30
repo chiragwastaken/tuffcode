@@ -281,7 +281,7 @@ describe('extra tool schemas', () => {
     }
 
     const configAction = CONFIG_TOOL.parameters.properties.action?.description ?? '';
-    for (const value of ['provider.add', 'provider.model.add', 'mcp.add', 'settings.set']) {
+    for (const value of ['list', 'provider.add', 'provider.model.add', 'mcp.add', 'settings.set']) {
       expect(configAction).toContain(value);
     }
     expect(Object.keys(CONFIG_TOOL.parameters.properties)).toEqual([

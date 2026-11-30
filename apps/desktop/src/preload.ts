@@ -10,6 +10,9 @@ import {
   PICK_FILE_CHANNEL,
   PICK_FOLDER_CHANNEL,
   SET_THEME_CHANNEL,
+  WINDOW_CLOSE_CHANNEL,
+  WINDOW_MINIMIZE_CHANNEL,
+  WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
   type NotifyRequest,
   type NotifyTestResult,
   type PickFileRequest,
@@ -47,6 +50,9 @@ const bridge: TuffcodeBridge = {
     // The renderer owns `dataset.theme`; the main process only needs the base scheme.
     ipcRenderer.send(SET_THEME_CHANNEL, kind);
   },
+  minimizeWindow: (): Promise<void> => ipcRenderer.invoke(WINDOW_MINIMIZE_CHANNEL),
+  toggleMaximizeWindow: (): Promise<void> => ipcRenderer.invoke(WINDOW_TOGGLE_MAXIMIZE_CHANNEL),
+  closeWindow: (): Promise<void> => ipcRenderer.invoke(WINDOW_CLOSE_CHANNEL),
 };
 
 contextBridge.exposeInMainWorld('tuffcode', bridge);

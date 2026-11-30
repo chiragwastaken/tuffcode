@@ -187,6 +187,7 @@ async function createHarness(ctx: TestContext): Promise<CommandHarness> {
     disposeThread: async (threadId: string) => {
       disposed.push(threadId);
     },
+    serverToolsFor: () => undefined,
   } as unknown as Runner;
   const deps = { repos: ctx.repos, council, subagents, runner };
   return {
