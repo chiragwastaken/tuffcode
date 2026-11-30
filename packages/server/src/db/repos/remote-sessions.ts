@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { newId } from '@tuffcode/shared';
 import { transaction } from '../index.js';
 import { asRow, nullableText, text, type SqlRow } from '../rows.js';
 
@@ -37,10 +38,17 @@ export interface RemoteSessionsRepo {
    */
   syncTokenFingerprint(fingerprint: string, now: string): boolean;
   tokenFingerprint(): string | undefined;
+  /**
+   * Stable id of this server, generated once and kept in `remote_state`. It survives
+   * re-pairing, revoking every session, and a restart, so a client can key cached
+   * state on the machine rather than on a credential.
+   */
+  ensureDeviceId(): string;
 }
 
 const SESSION_COLUMNS = 'id, token_hash, device_name, created_at, last_seen_at, expires_at, revoked_at';
 const FINGERPRINT_KEY = 'token_fingerprint';
+const DEVICE_ID_KEY = 'device_id';
 
 function mapSession(row: SqlRow): RemoteSessionRecord {
   return {
@@ -76,9 +84,12 @@ export function createRemoteSessionsRepo(db: DatabaseSync): RemoteSessionsRepo {
     'UPDATE remote_sessions SET revoked_at = ? WHERE revoked_at IS NULL',
   );
   const deleteExpiredRows = db.prepare('DELETE FROM remote_sessions WHERE expires_at <= ?');
-  const selectFingerprint = db.prepare('SELECT value FROM remote_state WHERE key = ?');
-  const upsertFingerprint = db.prepare(
+  const selectState = db.prepare('SELECT value FROM remote_state WHERE key = ?');
+  const upsertState = db.prepare(
     'INSERT INTO remote_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+  );
+  const insertStateIfAbsent = db.prepare(
+    'INSERT INTO remote_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING',
   );
 
   return {
@@ -117,17 +128,29 @@ export function createRemoteSessionsRepo(db: DatabaseSync): RemoteSessionsRepo {
     },
     syncTokenFingerprint: (fingerprint, now) => {
       return transaction(db, () => {
-        const raw = selectFingerprint.get(FINGERPRINT_KEY);
+        const raw = selectState.get(FINGERPRINT_KEY);
         const previous = raw === undefined ? undefined : text(asRow(raw), 'value');
         if (previous === fingerprint) return false;
         if (previous !== undefined) revokeAllRows.run(now);
-        upsertFingerprint.run(FINGERPRINT_KEY, fingerprint);
+        upsertState.run(FINGERPRINT_KEY, fingerprint);
         return previous !== undefined;
       });
     },
     tokenFingerprint: () => {
-      const raw = selectFingerprint.get(FINGERPRINT_KEY);
+      const raw = selectState.get(FINGERPRINT_KEY);
       return raw === undefined ? undefined : text(asRow(raw), 'value');
+    },
+    ensureDeviceId: () => {
+      return transaction(db, () => {
+        const existing = selectState.get(DEVICE_ID_KEY);
+        if (existing !== undefined) return text(asRow(existing), 'value');
+        // Insert-if-absent then read back, so a racing writer can never leave two
+        // ids behind or hand out one that did not persist.
+        insertStateIfAbsent.run(DEVICE_ID_KEY, newId('dev'));
+        const stored = selectState.get(DEVICE_ID_KEY);
+        if (stored === undefined) throw new Error('remote device id insert did not persist');
+        return text(asRow(stored), 'value');
+      });
     },
   };
 }

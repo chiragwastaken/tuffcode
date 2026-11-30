@@ -8,9 +8,11 @@ function envValue(name: string): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/** User home directory, preferring the same variables Electron and shells use. */
+/** User home directory: USERPROFILE on win32, HOME elsewhere, matching shell behavior. */
 function homeDir(): string {
-  return envValue('USERPROFILE') ?? envValue('HOME') ?? homedir();
+  return process.platform === 'win32'
+    ? envValue('USERPROFILE') ?? envValue('HOME') ?? homedir()
+    : envValue('HOME') ?? envValue('USERPROFILE') ?? homedir();
 }
 
 /**
@@ -50,6 +52,19 @@ export function serverJsonPath(): string {
 
 export function tokenPath(): string {
   return join(tuffcodeHome(), 'token');
+}
+
+/**
+ * Paired peer session credentials, one entry per peer origin. The CLI writes this
+ * plaintext 0600 file only when OS encryption is not reachable from the process.
+ */
+export function remoteCredentialsPath(): string {
+  return join(tuffcodeHome(), 'remote-credentials.json');
+}
+
+/** The same map encrypted by Electron safeStorage when the desktop app runs the CLI. */
+export function encryptedRemoteCredentialsPath(): string {
+  return join(tuffcodeHome(), 'remote-credentials.bin');
 }
 
 export function worktreesRoot(): string {
