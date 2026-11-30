@@ -36,6 +36,11 @@ merge last. The build command it refers to arrives with the Linux packaging pull
 - The Playwright harness runs on Linux with an isolated XDG data directory, and `bench-memory`
   samples the real process tree there.
 
+### Fixes
+- SIGTERM, SIGINT, SIGHUP and a logind shutdown stop the server utility process and quit the
+  same way closing the window does. A server that ignores its shutdown request is killed after
+  `SHUTDOWN_TIMEOUT_MS`, and a second signal no longer starts a second teardown.
+
 ## [0.3.2] - 2026-11-26
 
 ### Fixes
