@@ -63,12 +63,12 @@ import { DEFAULT_CONTEXT_WARNING_THRESHOLD } from './context-meter';
 import { ContextMeter } from './ContextMeter';
 import {
   addLocalUserMessage,
-  clearLocalUserMessages,
   failLocalUserMessage,
   nextLocalUserMessageId,
   resolveLocalUserMessage,
 } from './local-messages';
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
+import { reloadThreadTranscript } from './transcript-reload';
 import { sendFeedback } from './send-feedback';
 import {
   filterPalette,
@@ -139,14 +139,13 @@ export function Composer({ thread }: ComposerProps) {
   const settings = useAppStore((state) => state.settings);
   const providers = useAppStore((state) => state.providers);
   const upsertThread = useAppStore((state) => state.upsertThread);
-  const setMessages = useAppStore((state) => state.setMessages);
-  const setEvents = useAppStore((state) => state.setEvents);
 
   const [input, setInput] = useState(() => takePendingDraft(thread?.id) ?? '');
   const [hint, setHint] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [queuedNotice, setQueuedNotice] = useState<{ text: string; since: string } | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const remote = useAppStore((state) => state.bootstrap?.remote === true);
   const [goalInput, setGoalInput] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [encoding, setEncoding] = useState(0);
@@ -358,13 +357,7 @@ export function Composer({ thread }: ComposerProps) {
 
   /** Re-reads the transcript after the server rewrote it (clear or compact). */
   async function refreshTranscript(threadId: string): Promise<void> {
-    const [messages, page] = await Promise.all([
-      rpc.request('messages.list', { threadId }),
-      rpc.request('threads.events', { id: threadId, sinceSeq: 0, limit: 1000 }),
-    ]);
-    setMessages(threadId, messages);
-    setEvents(threadId, page.events);
-    clearLocalUserMessages(threadId);
+    await reloadThreadTranscript(rpc, threadId);
   }
 
   /** Runs one slash input through the server and carries out what it decided. */
@@ -410,7 +403,9 @@ export function Composer({ thread }: ComposerProps) {
     if (text.length === 0 && attachments.length === 0) return;
     // Any leading slash token goes through the server; an unknown name comes back
     // as a turn, so ordinary text that happens to start with a slash is not lost.
-    if (text.length > 0 && slashCommandName(text) !== null) {
+    // Slash commands run through commands.run, which a paired device may not call, so
+    // a phone sends the text as an ordinary turn instead of earning a permission error.
+    if (!remote && text.length > 0 && slashCommandName(text) !== null) {
       await runSlash(text);
       return;
     }
@@ -818,15 +813,17 @@ export function Composer({ thread }: ComposerProps) {
                   }}
                 />
 
-                <div data-testid="model-picker-trigger" className="max-w-60 min-w-20">
-                  <ModelMenu
-                    thread={thread}
-                    open={modelPickerOpen}
-                    onOpenChange={setModelPickerOpen}
-                    disabled={!thread || updating}
-                    onApply={(patch) => void applyUpdate(patch)}
-                  />
-                </div>
+                {remote ? null : (
+                  <div data-testid="model-picker-trigger" className="max-w-60 min-w-20">
+                    <ModelMenu
+                      thread={thread}
+                      open={modelPickerOpen}
+                      onOpenChange={setModelPickerOpen}
+                      disabled={!thread || updating}
+                      onApply={(patch) => void applyUpdate(patch)}
+                    />
+                  </div>
+                )}
 
                 {thread && (settings?.showContextMeter ?? true) ? (
                   <ContextMeter

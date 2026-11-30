@@ -16,7 +16,7 @@ import {
 import { allowedToolSchemas, profileOffers } from './tool-policy.js';
 import { toOpenAITools } from './openai/client.js';
 import { toAnthropicTools } from './anthropic/client.js';
-import { tuffcodeToolSpecs } from './claude/tuffcode-tools.js';
+import { tuffcodeToolSpecs } from './tuffcode-tool-specs.js';
 
 /**
  * One role, three promises: the schemas the model is shown, the tools the policy will

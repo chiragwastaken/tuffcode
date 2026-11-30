@@ -38,6 +38,8 @@ import {
   pushThread,
   revertCheckpoint,
 } from './git/index.js';
+import { applyHunks, readThreadHunks } from './git/hunks.js';
+import { discoverInterfaces } from './interfaces.js';
 import { registerMcpRpc } from './mcp/rpc.js';
 import type { McpService } from './mcp/service.js';
 import { addProject, listProjects, refreshProject, removeProject } from './projects.js';
@@ -192,10 +194,15 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     deps.bus.emit({ kind: 'event', type: 'settings.updated', payload: settings });
     return settings;
   });
+  // Read only: the settings UI offers these addresses instead of free text. A paired
+  // device never calls it, so it stays out of REMOTE_ALLOWED_METHODS.
+  define('remote.interfaces', () => ({ candidates: discoverInterfaces() }));
 
-  define('checkpoints.create', ({ threadId, label }) =>
-    createCheckpoint(deps.repos, threadId, label),
-  );
+  define('checkpoints.create', ({ threadId, label }) => {
+    // The live turn is the one the checkpoint belongs to; between turns it stays null.
+    const turnId = deps.runner.listActive().find((run) => run.threadId === threadId)?.turnId;
+    return createCheckpoint(deps.repos, threadId, label, turnId);
+  });
   define('checkpoints.list', ({ threadId }) => listCheckpoints(deps.repos, threadId));
   define('checkpoints.revert', async ({ threadId, checkpointId, confirm }) => {
     // The contract already pins confirm to true; passing it through keeps the
@@ -207,6 +214,10 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   define('diff.get', async ({ threadId, checkpointId }) => ({
     files: await getDiff(deps.repos, threadId, checkpointId),
   }));
+  define('diff.hunks', async ({ threadId }) => ({
+    files: await readThreadHunks(deps.repos, threadId),
+  }));
+  define('diff.applyHunks', (params) => applyHunks(deps.repos, params));
 
   define('git.commit', ({ threadId, message }) => commitThread(deps.repos, threadId, message));
   define('git.push', ({ threadId }) => pushThread(deps.repos, threadId));
@@ -222,8 +233,8 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   });
 
   register(createRunnerHandlers({ runner: deps.runner }));
-  register(createPromptHandlers({ repos: deps.repos }));
-  register(createContextHandlers({ repos: deps.repos }));
+  register(createPromptHandlers({ repos: deps.repos, runner: deps.runner }));
+  register(createContextHandlers({ repos: deps.repos, runner: deps.runner }));
   register(createProviderHandlers({ providers: deps.providers }));
   register(createCommentHandlers({ repos: deps.repos }));
   register(createBrainRpcHandlers(deps.brain));

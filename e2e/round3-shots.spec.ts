@@ -24,8 +24,6 @@ const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const SHOTS_DIR =
   process.env['TUFFCODE_E2E_SHOTS'] ?? join(repoRoot, '.tuffcode-ops', 'shots', 'round3');
 
-/** The native caption buttons own the top-right corner of the window (D38). */
-const CAPTION_INSET_PX = 140;
 const ROOT_ROW_HEIGHT_PX = 48;
 const ROOT_ROW_TOLERANCE_PX = 1;
 const MODE_SWITCH_CENTER_TOLERANCE_PX = 40;
@@ -351,9 +349,22 @@ test('round 3 surfaces render at their measured sizes', async ({ session, worksp
   });
   await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(1440);
 
-  // The topbar keeps every control clear of the caption-button corner.
+  // The topbar keeps every control clear of the caption-button corner. That corner
+  // exists only when the OS draws window controls over the page, and the overlay
+  // reports the strip it owns, so the limit is measured instead of assumed (D38).
+  // Without a visible overlay the topbar may use the full width, so the corner
+  // assertion is skipped rather than run against an invented inset.
   const windowWidth = await page.evaluate(() => window.innerWidth);
-  const captionLimit = windowWidth - CAPTION_INSET_PX;
+  const captionInset = await page.evaluate(() => {
+    const overlay: unknown = Reflect.get(navigator, 'windowControlsOverlay');
+    if (typeof overlay !== 'object' || overlay === null) return null;
+    if (Reflect.get(overlay, 'visible') !== true) return null;
+    const measure: unknown = Reflect.get(overlay, 'getTitlebarAreaRect');
+    if (typeof measure !== 'function') return null;
+    const area = (measure as () => { x: number; width: number }).call(overlay);
+    return Math.max(0, Math.round(window.innerWidth - (area.x + area.width)));
+  });
+  const captionLimit = captionInset === null ? null : windowWidth - captionInset;
   const topbarControls = topbar.locator('a, button');
   const controlCount = await topbarControls.count();
   let widestControlRight = 0;
@@ -363,9 +374,11 @@ test('round 3 surfaces render at their measured sizes', async ({ session, worksp
     const controlBox = await boxOf(control);
     widestControlRight = Math.max(widestControlRight, controlBox.x + controlBox.width);
   }
-  expect(widestControlRight).toBeLessThanOrEqual(captionLimit + 1);
-  const activityBox = await boxOf(page.getByTestId('activity-button'));
-  expect(activityBox.x + activityBox.width).toBeLessThanOrEqual(captionLimit + 1);
+  if (captionLimit !== null) {
+    expect(widestControlRight).toBeLessThanOrEqual(captionLimit + 1);
+    const activityBox = await boxOf(page.getByTestId('activity-button'));
+    expect(activityBox.x + activityBox.width).toBeLessThanOrEqual(captionLimit + 1);
+  }
 
   // A 1366px laptop at 125% scaling is about 1092 CSS px. The inspector docks there
   // as a static column: no dimming backdrop, and the main panel keeps its width.
