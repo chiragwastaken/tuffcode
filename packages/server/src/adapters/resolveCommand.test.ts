@@ -89,12 +89,15 @@ describe('createResolveCommand on posix', () => {
     expect(probe).toHaveBeenCalledWith('which', ['codex']);
   });
 
-  it('caches a miss so the probe runs once', async () => {
+  it('caches a miss so the probe runs once per name', async () => {
     const probe = vi.fn(async () => '');
-    const resolve = createResolveCommand({ platform: 'linux', probe });
+    const resolve = createResolveCommand({ platform: 'linux', probe, pathEnv: '' });
 
     await expect(resolve('missing')).resolves.toBeNull();
     await expect(resolve('missing')).resolves.toBeNull();
-    expect(probe).toHaveBeenCalledTimes(1);
+    // A posix miss costs `which` then `sh`; the cached null stops a second round.
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(probe).toHaveBeenCalledWith('which', ['missing']);
+    expect(probe).toHaveBeenCalledWith('sh', ['-c', 'command -v "$1"', 'sh', 'missing']);
   });
 });
