@@ -3,9 +3,9 @@ import { join, resolve } from 'node:path';
 import { utilityProcess, type UtilityProcess } from 'electron';
 import type { Logger } from '@tuffcode/shared';
 import { benchInspectOptions } from './bench-inspect';
+import { SHUTDOWN_TIMEOUT_MS } from './shutdown';
 
 export const READY_TIMEOUT_MS = 10_000;
-export const SHUTDOWN_TIMEOUT_MS = 5_000;
 
 const MIN_PORT = 1;
 const MAX_PORT = 65_535;
