@@ -66,7 +66,12 @@ export function InspectorPanel({
   promptRequest,
 }: InspectorPanelProps) {
   const thread = useAppStore((state) => state.threads[threadId]);
-  const tabs = visibleDockTabs(dock, thread);
+  const remote = useAppStore((state) => state.bootstrap?.remote === true);
+  // A paired device has no shell and no arbitrary file reads, so a persisted dock that
+  // names those tabs is filtered here as well as in the phone menu.
+  const tabs = visibleDockTabs(dock, thread).filter(
+    (tab) => !remote || (tab !== 'terminal' && tab !== 'files' && tab !== 'brain'),
+  );
   const active = activeDockTab(dock, thread);
   const [mounted, setMounted] = useState<readonly InspectorTab[]>(() => (active === null ? [] : [active]));
 
@@ -136,6 +141,7 @@ export function InspectorPanel({
               projectId={thread?.projectId ?? null}
               promptRequest={promptRequest}
               onOpenInTerminal={(path) => {
+                if (remote) return;
                 onOpenTab('terminal');
                 requestTerminalAt(path);
               }}

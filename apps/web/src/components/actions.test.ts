@@ -13,8 +13,10 @@ import {
   actionUnavailableReason,
   messageMarkdown,
   runAction,
+  terminalShortcut,
   type ActionContext,
   type ActionId,
+  type TerminalShortcut,
 } from './actions';
 import type { AssistantItem, UserItem } from './thread/grouping';
 
@@ -381,4 +383,37 @@ describe('availability', () => {
     });
     expect(actionUnavailableReason('message.retry', withPrompt.context)).toBeNull();
   });
+});
+
+function keyEvent(overrides: Partial<KeyboardEvent>): KeyboardEvent {
+  return {
+    key: '',
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    metaKey: false,
+    ...overrides,
+  } as KeyboardEvent;
+}
+
+describe('terminalShortcut', () => {
+  it.each([
+    [{ key: 'c', ctrlKey: true, shiftKey: true }, 'copy'],
+    [{ key: 'C', ctrlKey: true, shiftKey: true }, 'copy'],
+    [{ key: 'v', ctrlKey: true, shiftKey: true }, 'paste'],
+    [{ key: 'V', ctrlKey: true, shiftKey: true }, 'paste'],
+    [{ key: 'l', ctrlKey: true }, 'clear'],
+    [{ key: 'c', ctrlKey: true }, null],
+    [{ key: 'v', ctrlKey: true }, null],
+    [{ key: 'l', ctrlKey: true, shiftKey: true }, null],
+    [{ key: 'c', ctrlKey: true, shiftKey: true, altKey: true }, null],
+    [{ key: 'c', ctrlKey: true, shiftKey: true, metaKey: true }, null],
+    [{ key: 'c', shiftKey: true }, null],
+    [{ key: 'l' }, null],
+  ] as [Partial<KeyboardEvent>, TerminalShortcut | null][])(
+    'maps %j',
+    (event, expected) => {
+      expect(terminalShortcut(keyEvent(event))).toBe(expected);
+    },
+  );
 });

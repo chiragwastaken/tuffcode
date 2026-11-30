@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import type { ProviderKind } from '@tuffcode/contracts';
-import { newId } from '@tuffcode/shared';
+import { newId, killProcessTree } from '@tuffcode/shared';
 import { spawn } from 'node-pty';
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import type { Repos } from '../db/repos/index.js';
@@ -72,7 +72,8 @@ function defaultSpawnPty(
     rows: 30,
     cwd: process.cwd(),
     env,
-    useConptyDll: true,
+    // ConPTY is Windows only; posix ptys use forkpty.
+    ...(process.platform === 'win32' ? { useConptyDll: true } : {}),
   });
   return {
     // ConPTY assigns the real pid asynchronously, so read it when cancel asks for it.
@@ -98,7 +99,12 @@ function defaultSpawnPty(
 }
 
 function defaultKillTree(pid: number): Promise<void> {
-  if (process.platform !== 'win32' || pid <= 0) return Promise.resolve();
+  if (pid <= 0) return Promise.resolve();
+  if (process.platform !== 'win32') {
+    // node-pty makes the pty child a session leader, so -pid is its process group.
+    killProcessTree(pid);
+    return Promise.resolve();
+  }
   const { promise, resolve } = Promise.withResolvers<void>();
   execFile(
     'taskkill',

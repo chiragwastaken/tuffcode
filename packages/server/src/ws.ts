@@ -11,7 +11,7 @@ import {
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { readCookie, type SessionAuth } from './auth.js';
 import type { EventBus } from './events.js';
-import { isAllowedHost, isAllowedOrigin } from './http.js';
+import { isAllowedHost, isAllowedOrigin, requestScheme } from './http.js';
 import { isRemoteEventAllowed, type RemotePrincipal } from './remote-policy.js';
 import type { RemoteSockets } from './remote-sockets.js';
 import { dispatch, type RpcHandlers } from './rpc.js';
@@ -213,7 +213,7 @@ export function attachWebSocket(server: Server, deps: WebSocketDeps): AttachedWe
       origin === undefined || origin === 'null' || origin.startsWith('file://');
     if (
       !(fileToken && desktopOrigin) &&
-      !isAllowedOrigin(origin, request.headers.host, remote)
+      !isAllowedOrigin(origin, request.headers.host, remote, requestScheme(request, remote))
     ) {
       rejectUpgrade(socket, 403, 'Forbidden');
       return;

@@ -24,6 +24,16 @@ function tempDir(): string {
   return dir;
 }
 
+function withPlatform<T>(platform: NodeJS.Platform, run: () => T): T {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  try {
+    return run();
+  } finally {
+    if (descriptor !== undefined) Object.defineProperty(process, 'platform', descriptor);
+  }
+}
+
 beforeEach(() => {
   for (const key of ENV_KEYS) saved.set(key, process.env[key]);
 });
@@ -50,13 +60,24 @@ describe('tuffcodeHome', () => {
     expect(secretsPath()).toBe(join(home, 'secrets.bin'));
   });
 
-  it('falls back to USERPROFILE/.tuffcode when TUFFCODE_HOME is unset', () => {
+  it('falls back to the home directory when TUFFCODE_HOME is unset', () => {
     const home = tempDir();
     delete process.env.TUFFCODE_HOME;
     process.env.USERPROFILE = home;
     process.env.HOME = home;
 
     expect(tuffcodeHome()).toBe(join(home, '.tuffcode'));
+  });
+
+  it('prefers HOME on posix and USERPROFILE on win32', () => {
+    const home = tempDir();
+    const profile = tempDir();
+    delete process.env.TUFFCODE_HOME;
+    process.env.HOME = home;
+    process.env.USERPROFILE = profile;
+
+    expect(withPlatform('linux', () => tuffcodeHome())).toBe(join(home, '.tuffcode'));
+    expect(withPlatform('win32', () => tuffcodeHome())).toBe(join(profile, '.tuffcode'));
   });
 
   it('does not create directories', () => {
@@ -95,6 +116,23 @@ describe('localAppDataDir', () => {
         ? join(home, 'AppData', 'Local', 'Tuffcode')
         : join(home, '.local', 'share', 'Tuffcode');
     expect(localAppDataDir()).toBe(expected);
+  });
+
+  it('keeps the Tuffcode data directory name when HOME and USERPROFILE differ', () => {
+    const home = tempDir();
+    const profile = tempDir();
+    delete process.env.TUFFCODE_HOME;
+    delete process.env.XDG_DATA_HOME;
+    delete process.env.LOCALAPPDATA;
+    process.env.HOME = home;
+    process.env.USERPROFILE = profile;
+
+    expect(withPlatform('linux', () => localAppDataDir())).toBe(
+      join(home, '.local', 'share', 'Tuffcode'),
+    );
+    expect(withPlatform('win32', () => localAppDataDir())).toBe(
+      join(profile, 'AppData', 'Local', 'Tuffcode'),
+    );
   });
 
   it('keeps logs, db, and worktrees independent of TUFFCODE_HOME', () => {

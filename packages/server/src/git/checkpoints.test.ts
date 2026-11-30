@@ -64,6 +64,21 @@ describe('git checkpoints', () => {
     expect(git(worktree, ['ls-files', '--cached']).split('\n')).toEqual(['README.md']);
   });
 
+  it('records the turn that was live when the checkpoint was taken', async () => {
+    writeFileSync(readme, '# demo\nturn linked\n');
+
+    const linked = await createCheckpoint(ctx.repos, setup.thread.id, 'with turn', 'turn_abc');
+    const between = await createCheckpoint(ctx.repos, setup.thread.id, 'between turns');
+
+    expect(linked.turnId).toBe('turn_abc');
+    // A checkpoint taken between turns records null instead of guessing a turn.
+    expect(between.turnId).toBeNull();
+    expect(listCheckpoints(ctx.repos, setup.thread.id).map((entry) => entry.turnId)).toEqual([
+      null,
+      'turn_abc',
+    ]);
+  });
+
   it('reverts to the snapshot, keeps captured files, and removes files created later', async () => {
     const head = git(worktree, ['rev-parse', 'HEAD']);
     const branch = git(worktree, ['rev-parse', '--abbrev-ref', 'HEAD']);
