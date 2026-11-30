@@ -83,7 +83,7 @@ export function heapProbePlan(row, platform = process.platform) {
       action: 'skip',
       port: null,
       node: true,
-      note: 'no inspector; start the app with --inspect=<port>',
+      note: 'no inspector on win32; start the app with --inspect=<port>',
     };
   }
   if (flags.signalPort === null) {
