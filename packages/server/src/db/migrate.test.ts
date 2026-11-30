@@ -23,7 +23,7 @@ describe('db migrations', () => {
       const versions = db.prepare('SELECT version FROM schema_migrations').all();
       expect(versions).toHaveLength(expected.length);
       expect(versions.map((row) => row['version'])).toEqual(expected);
-      expect(expected.at(-1)).toBe(21);
+      expect(expected.at(-1)).toBe(22);
 
       expect(db.prepare('PRAGMA journal_mode').get()?.['journal_mode']).toBe('wal');
       expect(db.prepare('PRAGMA foreign_keys').get()?.['foreign_keys']).toBe(1);
@@ -72,6 +72,8 @@ describe('db migrations', () => {
         'capabilities',
         'reasoning_effort',
         'source',
+        'stale',
+        'manual',
       ]) {
         expect(modelColumns).toContain(column);
       }
@@ -275,7 +277,10 @@ describe('db migrations', () => {
         now,
       );
 
-      expect(migrate(db)).toEqual([12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
+      const pending = MIGRATIONS.map((migration) => migration.version).filter(
+        (version) => version > 11,
+      );
+      expect(migrate(db)).toEqual(pending);
       // A second start must be a no-op, not a re-run that fails on an existing column.
       expect(migrate(db)).toEqual([]);
 
@@ -339,14 +344,6 @@ describe('db migrations', () => {
     const db = openDb(join(env.root, 'upgrade-remote.db'));
     try {
       const now = new Date().toISOString();
-      const remoteMigration = MIGRATIONS.find((entry) => entry.name === 'remote-access');
-      if (remoteMigration === undefined) throw new Error('the remote migration is missing');
-      const turnLinkage = MIGRATIONS.find((entry) => entry.name === 'turn-linkage');
-      if (turnLinkage === undefined) throw new Error('the turn linkage migration is missing');
-      const turnUsage = MIGRATIONS.find((entry) => entry.name === 'turn-usage');
-      if (turnUsage === undefined) throw new Error('the turn usage migration is missing');
-      const peers = MIGRATIONS.find((entry) => entry.name === 'peers');
-      if (peers === undefined) throw new Error('the peers migration is missing');
       // The database a previous release shipped holds everything through version 17.
       for (const migration of MIGRATIONS.filter((entry) => entry.version <= 17)) {
         db.exec(migration.sql);
@@ -368,12 +365,10 @@ describe('db migrations', () => {
         now,
       );
 
-      expect(migrate(db)).toEqual([
-        remoteMigration.version,
-        turnLinkage.version,
-        turnUsage.version,
-        peers.version,
-      ]);
+      const pending = MIGRATIONS.filter((entry) => entry.version > 17).map(
+        (entry) => entry.version,
+      );
+      expect(migrate(db)).toEqual(pending);
       expect(db.prepare('SELECT name FROM projects WHERE id = ?').get('prj_keep')?.['name']).toBe(
         'Keep me',
       );

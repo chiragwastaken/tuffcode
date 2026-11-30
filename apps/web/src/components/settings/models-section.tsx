@@ -57,6 +57,7 @@ function ProviderModelsCard({
   } = useProviderModels(provider.id);
   const [manualDraft, setManualDraft] = useState('');
   const [manualError, setManualError] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
 
   const allModels = withCurrentModel(
     models,
@@ -65,22 +66,29 @@ function ProviderModelsCard({
   );
   const selectedModelId = isDefaultProvider ? defaultModelId : null;
 
-  function addManual(): void {
+  async function addManual(): Promise<void> {
     const check = validateManualModelId(manualDraft, allModels);
     if (!check.ok) {
       setManualError(check.error);
       return;
     }
-    addManualModel(check.modelId);
-    setManualDraft('');
-    setManualError(null);
-    void onSaveDefault(provider.id, check.modelId);
+    setAdding(true);
+    try {
+      await addManualModel(check.modelId);
+      setManualDraft((current) => (current.trim() === check.modelId ? '' : current));
+      setManualError(null);
+      await onSaveDefault(provider.id, check.modelId);
+    } catch (cause) {
+      setManualError(cause instanceof Error ? cause.message : 'Could not add the model.');
+    } finally {
+      setAdding(false);
+    }
   }
 
   function handleManualKeyDown(event: KeyboardEvent<HTMLInputElement>): void {
     if (event.key !== 'Enter') return;
     event.preventDefault();
-    addManual();
+    void addManual();
   }
 
   return (
@@ -117,7 +125,7 @@ function ProviderModelsCard({
               size="sm"
               variant="ghost"
               onClick={() => void onSaveDefault(provider.id, null)}
-              disabled={pending}
+              disabled={pending || adding}
             >
               Clear default
             </Button>
@@ -161,7 +169,7 @@ function ProviderModelsCard({
                   role="radio"
                   aria-checked={selected}
                   onClick={() => void onSaveDefault(provider.id, model.modelId)}
-                  disabled={pending}
+                  disabled={pending || adding}
                   className={cn(
                     'flex h-8 w-full cursor-pointer items-center gap-2 rounded-sm px-2 text-left text-xs text-foreground',
                     'hover:bg-accent disabled:cursor-not-allowed disabled:opacity-64',
@@ -180,6 +188,11 @@ function ProviderModelsCard({
                     </span>
                   ) : null}
                   <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                    {model.stale ? (
+                      <Badge size="sm" variant="warning">
+                        not reported
+                      </Badge>
+                    ) : null}
                     {model.isDefault ? (
                       <Badge size="sm" variant="neutral">
                         provider default
@@ -232,7 +245,12 @@ function ProviderModelsCard({
             aria-invalid={manualError !== null}
             className="h-8 text-xs"
           />
-          <Button size="sm" variant="secondary" onClick={addManual} disabled={pending}>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => void addManual()}
+            disabled={pending || adding}
+          >
             Add
           </Button>
         </div>

@@ -27,6 +27,7 @@ import {
   McpTransportSchema,
   McpToolSchema,
   MessageSchema,
+  ModelIdSchema,
   ModelSchema,
   PermissionModeSchema,
   ProjectSchema,
@@ -625,6 +626,14 @@ export const methods = {
       source: z.enum(['sdk', 'api', 'manual', 'cache']),
       error: z.string().optional(),
     }),
+  },
+  'providers.modelAdd': {
+    params: z.object({
+      providerId: IdSchema,
+      modelId: ModelIdSchema,
+      label: z.string().min(1).max(200).optional(),
+    }),
+    result: ModelSchema.array(),
   },
   'mcp.list': {
     params: EmptyObjectSchema,

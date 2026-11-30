@@ -32,6 +32,8 @@ export interface FetchOutcome {
   response: Response | null;
   /** Why the call failed; null on success. */
   error: string | null;
+  /** The last HTTP status seen, or null when no response ever arrived. */
+  status: number | null;
 }
 
 /**
@@ -55,10 +57,15 @@ export async function fetchWithRetry(options: FetchWithRetryOptions): Promise<Fe
   const started = now();
   let attempts = 0;
   let error = 'request failed';
+  let status: number | null = null;
   for (;;) {
     const remaining = PROBE_WALL_CLOCK_MS - (now() - started);
     if (remaining <= 0) {
-      return { response: null, error: `request failed: timed out after ${PROBE_WALL_CLOCK_MS}ms` };
+      return {
+        response: null,
+        error: `request failed: timed out after ${PROBE_WALL_CLOCK_MS}ms`,
+        status,
+      };
     }
     attempts += 1;
     let retryable = false;
@@ -67,7 +74,8 @@ export async function fetchWithRetry(options: FetchWithRetryOptions): Promise<Fe
         headers: options.headers,
         signal: AbortSignal.timeout(Math.min(attemptMs, remaining)),
       });
-      if (response.ok) return { response, error: null };
+      status = response.status;
+      if (response.ok) return { response, error: null, status };
       error = `endpoint returned HTTP ${response.status}`;
       await response.body?.cancel().catch(() => undefined);
       retryable = isRetryableStatus(response.status);
@@ -76,9 +84,9 @@ export async function fetchWithRetry(options: FetchWithRetryOptions): Promise<Fe
       retryable = classifyError(thrown) !== null;
     }
     // Same floor and pool as runWithRetry: three attempts per request, then spend.
-    if (!retryable || attempts >= budget.maxAttempts) return { response: null, error };
+    if (!retryable || attempts >= budget.maxAttempts) return { response: null, error, status };
     if (attempts >= budget.minAttempts && !budget.spendExtra()) {
-      return { response: null, error };
+      return { response: null, error, status };
     }
     const left = Math.max(0, PROBE_WALL_CLOCK_MS - (now() - started));
     const delay = Math.min(jitterDelay(attempts, random), left);

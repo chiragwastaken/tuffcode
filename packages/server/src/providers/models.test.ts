@@ -280,6 +280,114 @@ describe('provider model discovery', () => {
     expect(seenHeaders['authorization']).toBeUndefined();
   });
 
+  it('falls back to /v1/models when a bare base URL answers 404', async () => {
+    const provider = seedProvider(ctx, 'openai-compatible', { baseUrl: 'https://gateway.test/' });
+    const seen: string[] = [];
+    const result = await discoverModels(provider, {
+      secret: 'sk-live',
+      fetchFn: fakeFetch(async (url) => {
+        seen.push(url);
+        if (url === 'https://gateway.test/models') return new Response('no', { status: 404 });
+        return new Response(JSON.stringify({ data: [{ id: 'a' }] }), { status: 200 });
+      }),
+    });
+
+    expect(seen).toEqual(['https://gateway.test/models', 'https://gateway.test/v1/models']);
+    expect(result.models.map((model) => model.id)).toEqual(['a']);
+    expect(result.error).toBeUndefined();
+  });
+
+  it('does not treat a v1 host label as a versioned path', async () => {
+    const provider = seedProvider(ctx, 'openai-compatible', {
+      baseUrl: 'https://v1.gateway.example',
+    });
+    const seen: string[] = [];
+    const result = await discoverModels(provider, {
+      secret: null,
+      fetchFn: fakeFetch(async (url) => {
+        seen.push(url);
+        if (url === 'https://v1.gateway.example/v1/models') {
+          return new Response(JSON.stringify({ data: [{ id: 'a' }] }), { status: 200 });
+        }
+        return new Response('no', { status: 404 });
+      }),
+    });
+
+    expect(seen).toEqual([
+      'https://v1.gateway.example/models',
+      'https://v1.gateway.example/v1/models',
+    ]);
+    expect(result.models.map((model) => model.id)).toEqual(['a']);
+    expect(result.error).toBeUndefined();
+  });
+
+  it('does not retry a versioned base URL or a non-404 failure', async () => {
+    const versioned = seedProvider(ctx, 'openai-compatible', {
+      baseUrl: 'https://gateway.test/v1',
+    });
+    const versionedSeen: string[] = [];
+    const versionedResult = await discoverModels(versioned, {
+      secret: null,
+      fetchFn: fakeFetch(async (url) => {
+        versionedSeen.push(url);
+        return new Response('no', { status: 404 });
+      }),
+    });
+    expect(versionedSeen).toEqual(['https://gateway.test/v1/models']);
+    expect(versionedResult.error).toContain('404');
+
+    const denied = seedProvider(ctx, 'openai-compatible', { baseUrl: 'https://denied.test' });
+    const deniedSeen: string[] = [];
+    const deniedResult = await discoverModels(denied, {
+      secret: 'sk-bad',
+      fetchFn: fakeFetch(async (url) => {
+        deniedSeen.push(url);
+        return new Response('no', { status: 401 });
+      }),
+    });
+    expect(deniedSeen).toEqual(['https://denied.test/models']);
+    expect(deniedResult.error).toContain('401');
+  });
+
+  it('keeps a hand-typed model across a refresh that lists nothing', async () => {
+    const provider = seedProvider(ctx, 'openai-compatible', { baseUrl: 'https://gateway.test/v1' });
+    ctx.repos.providers.addManualModel(provider.id, 'hand-1', 'Hand 1');
+
+    const result = await providerModels(
+      ctx.repos,
+      provider,
+      {
+        secret: null,
+        fetchFn: fakeFetch(async () => new Response(JSON.stringify({ data: [] }), { status: 200 })),
+      },
+      true,
+    );
+
+    expect(result.models.map((model) => model.modelId)).toEqual(['hand-1']);
+    expect(result.source).toBe('manual');
+  });
+
+  it('keeps a hand-typed model when discovery returns a fresh set', async () => {
+    const provider = seedProvider(ctx, 'openai-compatible', { baseUrl: 'https://gateway.test/v1' });
+    ctx.repos.providers.addManualModel(provider.id, 'hand-1', 'Hand 1');
+
+    const result = await providerModels(
+      ctx.repos,
+      provider,
+      {
+        secret: null,
+        fetchFn: fakeFetch(
+          async () =>
+            new Response(JSON.stringify({ data: [{ id: 'fresh' }] }), { status: 200 }),
+        ),
+      },
+      true,
+    );
+
+    expect(result.models.map((model) => model.modelId).toSorted()).toEqual(['fresh', 'hand-1']);
+    expect(result.models.find((model) => model.modelId === 'hand-1')?.stale).toBeUndefined();
+  });
+
   it('returns configured models for acp and opencode', async () => {
     const acp = seedProvider(ctx, 'acp', { models: [{ id: 'agent', label: 'Agent' }] });
     await expect(discoverModels(acp, { secret: null })).resolves.toEqual({
@@ -433,7 +541,13 @@ describe('provider model discovery', () => {
 
     expect(result.models.map((model) => model.modelId)).toEqual(['opus', 'sonnet']);
     const kept = result.models.find((model) => model.modelId === 'opus');
-    expect(kept).toMatchObject({ isDefault: true, contextWindow: 200_000, label: 'Opus' });
+    expect(kept).toMatchObject({
+      isDefault: true,
+      contextWindow: 200_000,
+      label: 'Opus',
+      stale: true,
+    });
+    expect(result.models.find((model) => model.modelId === 'sonnet')?.stale).toBeUndefined();
   });
 
   it('merges thread-referenced models back into the discovered set', () => {
@@ -549,6 +663,7 @@ describe('provider model discovery', () => {
         capabilities: keptCapabilities,
         reasoningEffort: 'medium',
         isDefault: true,
+        stale: true,
       },
     ]);
   });

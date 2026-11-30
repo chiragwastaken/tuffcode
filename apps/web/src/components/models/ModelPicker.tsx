@@ -139,13 +139,18 @@ export function ModelPicker({
     setOpen(false);
   }
 
-  function submitManual(raw: string): void {
+  async function submitManual(raw: string): Promise<void> {
     const check = validateManualModelId(raw, allModels);
     if (!check.ok) {
       setManualError(check.error);
       return;
     }
-    addManualModel(check.modelId);
+    try {
+      await addManualModel(check.modelId);
+    } catch (cause) {
+      setManualError(cause instanceof Error ? cause.message : 'Could not add the model.');
+      return;
+    }
     choose(check.modelId);
   }
 
@@ -177,7 +182,7 @@ export function ModelPicker({
         break;
       }
       case 'manual':
-        submitManual(action.modelId);
+        void submitManual(action.modelId);
         break;
       case 'close':
         setOpen(false);
@@ -286,6 +291,11 @@ export function ModelPicker({
                         className={cn('size-3.5 shrink-0', selected ? 'text-primary' : 'opacity-0')}
                       />
                       <span className="min-w-0 flex-1 truncate">{modelDisplayLabel(model)}</span>
+                      {model.stale ? (
+                        <span className="shrink-0 text-2xs text-muted-foreground">
+                          not reported
+                        </span>
+                      ) : null}
                       {model.isDefault ? (
                         <Badge size="sm" variant="neutral">
                           default
@@ -327,14 +337,18 @@ export function ModelPicker({
                   onKeyDown={(event) => {
                     if (event.key !== 'Enter') return;
                     event.preventDefault();
-                    submitManual(manualDraft);
+                    void submitManual(manualDraft);
                   }}
                   placeholder="Enter a model id"
                   aria-label="Manual model id"
                   aria-invalid={manualError !== null}
                   className="h-8 text-xs"
                 />
-                <Button size="sm" variant="secondary" onClick={() => submitManual(manualDraft)}>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void submitManual(manualDraft)}
+                >
                   Use
                 </Button>
               </div>

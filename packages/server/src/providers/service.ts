@@ -1,4 +1,9 @@
-import type { Model, ProviderKind, ProviderView } from '@tuffcode/contracts';
+import {
+  ModelIdSchema,
+  type Model,
+  type ProviderKind,
+  type ProviderView,
+} from '@tuffcode/contracts';
 import type { ClaudeModelQueryFn } from '@tuffcode/adapters';
 import { newId } from '@tuffcode/shared';
 import type { Repos } from '../db/repos/index.js';
@@ -13,6 +18,7 @@ import { HINTS } from './hints.js';
 import { createProviderLogins, type KillLoginTree, type SpawnLoginPty } from './login.js';
 import {
   configuredModelInputs,
+  openAiModelsUrls,
   providerModels,
   type CodexModelListFn,
   type ModelDiscoveryDeps,
@@ -47,6 +53,8 @@ export interface ProvidersService {
   listModels(providerId: string): Model[];
   /** Discovers the provider's models, using the 24h cache unless `refresh` is set. */
   models(providerId: string, refresh?: boolean): Promise<ProviderModelsResult>;
+  /** Persists one hand-typed model so discovery never drops it. Returns the full list. */
+  addModel(providerId: string, modelId: string, label?: string): Model[];
   login(providerId: string): Promise<{ loginId: string }>;
   cancelLogin(loginId: string): Promise<void>;
 }
@@ -198,28 +206,44 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
   async function probeModels(
     url: string,
     headers: Record<string, string>,
-  ): Promise<ProviderTestResult> {
+  ): Promise<{ result: ProviderTestResult; status: number | null }> {
     const outcome = await fetchWithRetry({
       url,
       headers,
       fetchFn,
       ...(deps.retry === undefined ? {} : { retry: deps.retry }),
     });
-    if (outcome.response === null) return { ok: false, detail: outcome.error ?? 'request failed' };
+    if (outcome.response === null) {
+      return {
+        result: { ok: false, detail: outcome.error ?? 'request failed' },
+        status: outcome.status,
+      };
+    }
     const models = modelIds(await outcome.response.json().catch(() => null));
-    return { ok: true, detail: `${models.length} models available`, models };
+    return {
+      result: { ok: true, detail: `${models.length} models available`, models },
+      status: outcome.status,
+    };
   }
 
   async function testOpenAI(
     config: Record<string, unknown>,
     secretRef: string | null,
   ): Promise<ProviderTestResult> {
-    const baseUrl = String(config['baseUrl']).replace(/\/+$/, '');
+    const baseUrl = String(config['baseUrl']);
     const headers: Record<string, string> = { accept: 'application/json' };
     const secret = await secretFor(secretRef);
     if (secret !== null) headers['authorization'] = `Bearer ${secret}`;
     Object.assign(headers, stringHeaders(config['headers']));
-    return probeModels(`${baseUrl}/models`, headers);
+    let detail = 'no models endpoint to try';
+    for (const url of openAiModelsUrls(baseUrl)) {
+      const attempt = await probeModels(url, headers);
+      if (attempt.result.ok) return attempt.result;
+      detail = attempt.result.detail;
+      if (attempt.status === 404) continue;
+      return attempt.result;
+    }
+    return { ok: false, detail };
   }
 
   async function testAnthropic(
@@ -237,7 +261,7 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
       'x-api-key': secret,
     };
     Object.assign(headers, stringHeaders(config['headers']));
-    return probeModels(url, headers);
+    return (await probeModels(url, headers)).result;
   }
 
   async function testCommand(
@@ -320,7 +344,32 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
         ...(secretRef === undefined ? {} : { secretRef }),
       });
       const seeds = configuredModelInputs(config);
-      if (seeds !== null) deps.repos.providers.replaceModels(view.id, seeds);
+      if (seeds !== null) {
+        const manual = deps.repos.providers.listManualModels(view.id);
+        const manualById = new Map(manual.map((model) => [model.modelId, model]));
+        const seeded = new Set(seeds.map((model) => model.modelId));
+        const kept = seeds.map((seed) =>
+          manualById.has(seed.modelId) ? { ...seed, manual: true } : seed,
+        );
+        const seedHasDefault = kept.some((seed) => seed.isDefault);
+        const extra = manual
+          .filter((model) => !seeded.has(model.modelId))
+          .map((model) => ({
+            modelId: model.modelId,
+            label: model.label,
+            contextWindow: model.contextWindow ?? null,
+            maxOutputTokens: model.maxOutputTokens ?? null,
+            capabilities: model.capabilities ?? null,
+            reasoningEffort: model.reasoningEffort ?? null,
+            source: 'manual',
+            // The seed list owns the default. A manual row that used to be the default
+            // must not survive beside the new one, or council can review on it.
+            isDefault: seedHasDefault ? false : model.isDefault,
+            stale: false,
+            manual: true,
+          }));
+        deps.repos.providers.replaceModels(view.id, [...kept, ...extra]);
+      }
       emitUpdated();
       refreshModelsAfterSave(view.id);
       return view;
@@ -373,6 +422,20 @@ export function createProvidersService(deps: ProvidersServiceDeps): ProvidersSer
     },
 
     models: (providerId, refresh = false) => discoverFor(providerId, refresh),
+
+    addModel: (providerId, modelId, label) => {
+      if (deps.repos.providers.get(providerId) === undefined) {
+        throw notFound('provider not found');
+      }
+      const parsed = ModelIdSchema.safeParse(modelId.trim());
+      if (!parsed.success) throw badRequest('model id is invalid');
+      const cleaned = label?.trim();
+      return deps.repos.providers.addManualModel(
+        providerId,
+        parsed.data,
+        cleaned !== undefined && cleaned.length > 0 ? cleaned : parsed.data,
+      );
+    },
 
     login: (providerId) => logins.start(providerId),
     cancelLogin: (loginId) => logins.cancel(loginId),
