@@ -1,6 +1,12 @@
 name: Nightly
 
 on:
+  # Every merge to main produces a nightly, so the nightly channel always carries
+  # the newest merged commit rather than whatever main looked like at 03:00. The
+  # schedule stays as a safety net for a day with no merges, and for a repo whose
+  # merges are quieter than its changes.
+  push:
+    branches: [main]
   schedule:
     # 03:00 UTC daily.
     - cron: '0 3 * * *'
