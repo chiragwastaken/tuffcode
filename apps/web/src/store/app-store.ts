@@ -1,5 +1,6 @@
 import type {
   AdapterEvent,
+  DiagnosticsFileSummary,
   InstalledPlugin,
   Message,
   Project,
@@ -486,6 +487,8 @@ export interface AppState {
   subagentPane: SubagentPaneState;
   /** The live todo list per thread, from `todo.updated` and `todos.get`. */
   todos: Record<string, TodoPhase[]>;
+  /** Per-file diagnostic counts per thread, from `diagnostics.updated` and `diagnostics.get`. */
+  diagnostics: Record<string, DiagnosticsFileSummary[]>;
   /** Installed plugins, refreshed by `plugins.updated`. */
   plugins: InstalledPlugin[];
 
@@ -519,6 +522,8 @@ export interface AppState {
    */
   mergeSubagentQuestions(questions: readonly SubagentQuestion[]): void;
   setTodos(threadId: string, phases: TodoPhase[]): void;
+  /** Replaces the per-file counts for a thread; the server sends the whole summary. */
+  setDiagnostics(threadId: string, files: DiagnosticsFileSummary[]): void;
   setPlugins(plugins: InstalledPlugin[]): void;
   mergeSubagentViews(threadId: string, views: readonly SubagentView[]): void;
   openSubagent(childId: string): void;
@@ -527,6 +532,7 @@ export interface AppState {
 }
 
 const initialState = {
+  diagnostics: {} as Record<string, DiagnosticsFileSummary[]>,
   connection: 'connecting' as ConnectionStatus,
   bootstrap: null,
   projects: [] as Project[],
@@ -856,6 +862,8 @@ export function createAppStore() {
     setTodos: (threadId, phases) => set((state) => ({ todos: { ...state.todos, [threadId]: phases } })),
 
     setPlugins: (plugins) => set({ plugins }),
+    setDiagnostics: (threadId, files) =>
+      set((state) => ({ diagnostics: { ...state.diagnostics, [threadId]: files } })),
 
     mergeSubagentViews: (threadId, views) =>
       set((state) => {

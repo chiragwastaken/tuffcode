@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { basename, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { scrubbedEnv } from '../git/runGit.js';
@@ -34,6 +35,8 @@ export const MAX_RESTARTS = 5;
 export const RESTART_WINDOW_MS = 10 * 60_000;
 export const TSC_TIMEOUT_MS = 20_000;
 export const TSC_CACHE_MS = 5_000;
+/** A burst of publishes becomes one UI update. */
+export const SUMMARY_COALESCE_MS = 250;
 
 const EXIT_GRACE_MS = 500;
 const CAP_RETRY_MS = 100;
@@ -54,6 +57,18 @@ export type LspCommandRunner = (
   options: { cwd: string; timeoutMs: number },
 ) => Promise<{ stdout: string }>;
 
+export interface DiagnosticsSummaryEntry {
+  path: string;
+  errors: number;
+  warnings: number;
+  sources: string[];
+}
+
+export interface DiagnosticsSummaryPayload {
+  worktree: string;
+  files: DiagnosticsSummaryEntry[];
+}
+
 export interface LspManagerOptions {
   resolveCommand: ResolveCommand;
   logger?: LspLogger;
@@ -70,6 +85,8 @@ export interface LspManagerOptions {
   /** Grace between the `exit` notification and the kill. Tests set it to 0. */
   exitGraceMs?: number;
   now?: () => number;
+  /** Coalesced per-file counts for the UI, at most once per SUMMARY_COALESCE_MS. */
+  onSummary?: (summary: DiagnosticsSummaryPayload) => void;
 }
 
 export interface LspDiagnosticsInput {
@@ -91,6 +108,8 @@ export interface LspManager {
   stats(): LspManagerStats;
   /** Every file the servers have published diagnostics for. Read only. */
   cached(): { uri: string; diagnostics: readonly LspDiagnostic[] }[];
+  /** The last coalesced per-file counts for one worktree. */
+  summaryFor(worktree: string): { files: DiagnosticsSummaryEntry[] };
 }
 
 interface ResolvedServer {
@@ -228,6 +247,79 @@ export function createLspManager(options: LspManagerOptions): LspManager {
       : { runCommand: options.eslintRunCommand }),
   });
   let disposed = false;
+  const summaries = new Map<
+    string,
+    Map<string, { errors: number; warnings: number; sources: Set<string> }>
+  >();
+  const lastSummaries = new Map<string, DiagnosticsSummaryEntry[]>();
+  let summaryTimer: NodeJS.Timeout | null = null;
+
+  function flushSummaries(): void {
+    summaryTimer = null;
+    for (const [worktree, files] of summaries) {
+      const entries: DiagnosticsSummaryEntry[] = [...files.entries()]
+        .map(([path, value]) => ({
+          path,
+          errors: value.errors,
+          warnings: value.warnings,
+          sources: [...value.sources].sort(),
+        }))
+        // A fixed file leaves the Problems list and the badge instead of showing 0/0.
+        .filter((entry) => entry.errors + entry.warnings > 0)
+        .sort((left, right) => right.errors - left.errors || left.path.localeCompare(right.path));
+      lastSummaries.set(worktree, entries);
+      options.onSummary?.({ worktree, files: entries });
+    }
+  }
+
+  /** Replaces the counts for one file; the publish is the whole truth for that file. */
+  function recordSummaryPath(
+    root: string,
+    filePath: string,
+    diagnostics: readonly LspDiagnostic[],
+    sources: readonly string[],
+  ): void {
+    let path: string;
+    try {
+      path = relative(root, filePath).split('\\').join('/');
+    } catch {
+      return;
+    }
+    if (path.length === 0 || path.startsWith('..')) return;
+    let files = summaries.get(root);
+    if (files === undefined) {
+      files = new Map();
+      summaries.set(root, files);
+    }
+    const errors = diagnostics.filter((diagnostic) => diagnostic.severity === 1).length;
+    const entry = files.get(path) ?? { errors: 0, warnings: 0, sources: new Set<string>() };
+    entry.errors = errors;
+    // Only severity 2 is a warning; info and hint must not inflate the count.
+    entry.warnings = diagnostics.filter((diagnostic) => diagnostic.severity === 2).length;
+    for (const source of sources) entry.sources.add(source);
+    files.set(path, entry);
+    if (summaryTimer === null) {
+      // The Activity panel must not re-render per diagnostic: one flush per burst.
+      summaryTimer = setTimeout(flushSummaries, SUMMARY_COALESCE_MS);
+      summaryTimer.unref?.();
+    }
+  }
+
+  function recordSummary(
+    server: ManagedServer,
+    uri: string,
+    diagnostics: readonly LspDiagnostic[],
+  ): void {
+    let filePath: string;
+    try {
+      filePath = fileURLToPath(uri);
+    } catch {
+      return;
+    }
+    recordSummaryPath(server.root, filePath, diagnostics, [
+      server.resolved.definition.id === 'typescript-language-server' ? 'typescript' : 'tsc',
+    ]);
+  }
 
   async function realRoot(worktree: string): Promise<string> {
     const cached = roots.get(worktree);
@@ -415,6 +507,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     const { uri, version } = parsed.data;
     const diagnostics = normalizeDiagnostics(parsed.data.diagnostics);
     if (!store.set(uri, version ?? null, diagnostics)) return;
+    recordSummary(server, uri, diagnostics);
     // Deleting the current entry during iteration is safe for a Set.
     for (const waiter of server.waiters) {
       if (waiter.uri !== uri) continue;
@@ -593,7 +686,8 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     input: LspDiagnosticsInput,
   ): Promise<LspDiagnostic[]> {
     if (isAborted(input.signal)) throw abortError();
-    const cached = tscCache.get(root);
+    const cacheKey = `${root}\u0000${createHash('sha256').update(input.text).digest('hex')}`;
+    const cached = tscCache.get(cacheKey);
     let stdout: string;
     if (cached !== undefined && now() - cached.at < TSC_CACHE_MS) {
       // A burst of edits shares one whole-project run.
@@ -604,7 +698,7 @@ export function createLspManager(options: LspManagerOptions): LspManager {
         timeoutMs: TSC_TIMEOUT_MS,
       });
       stdout = result.stdout;
-      tscCache.set(root, { at: now(), stdout });
+      tscCache.set(cacheKey, { at: now(), stdout });
     }
     if (isAborted(input.signal)) throw abortError();
     const wanted = new Set<string>([resolve(input.filePath)]);
@@ -646,7 +740,13 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     return diagnostics.slice(0, MAX_DIAGNOSTICS_PER_FILE);
   }
 
-  async function languageDiagnostics(input: LspDiagnosticsInput): Promise<LspDiagnostic[] | null> {
+  interface ProviderResult {
+    diagnostics: LspDiagnostic[];
+    /** The manager's own provider identity, never the page-supplied `source` field. */
+    provider: string;
+  }
+
+  async function languageDiagnostics(input: LspDiagnosticsInput): Promise<ProviderResult | null> {
     if (disposed) return null;
     if (isAborted(input.signal)) throw abortError();
     const language = languageForPath(input.filePath);
@@ -655,14 +755,17 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     const resolved = await resolveServer(root, language);
     if (resolved === null) return null;
     if (resolved.definition.kind === 'command') {
-      return commandDiagnostics(resolved, root, input);
+      return {
+        diagnostics: await commandDiagnostics(resolved, root, input),
+        provider: resolved.definition.id,
+      };
     }
     const server = serverFor(root, language, resolved);
     server.busy += 1;
     touch(server);
     try {
       await enforceCap(server);
-      return await lspDiagnostics(server, input);
+      return { diagnostics: await lspDiagnostics(server, input), provider: 'typescript' };
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
         // An abandoned cold start has already been killed; do not keep a dead entry.
@@ -675,7 +778,12 @@ export function createLspManager(options: LspManagerOptions): LspManager {
         // request for another root can hit the cap while this server is live.
         if (server.client === null && server.starting === null) servers.delete(server.key);
         const fallback = await resolveFallback(root, language);
-        return fallback === null ? null : commandDiagnostics(fallback, root, input);
+        return fallback === null
+          ? null
+          : {
+              diagnostics: await commandDiagnostics(fallback, root, input),
+              provider: fallback.definition.id,
+            };
       }
       const reason = error instanceof Error ? error.message : String(error);
       if (server.client === null && server.starting === null && !server.failed) {
@@ -693,29 +801,59 @@ export function createLspManager(options: LspManagerOptions): LspManager {
       }
       const fallback = await resolveFallback(root, language);
       if (fallback === null) return null;
-      return commandDiagnostics(fallback, root, input);
+      return {
+        diagnostics: await commandDiagnostics(fallback, root, input),
+        provider: fallback.definition.id,
+      };
     } finally {
       server.busy -= 1;
       if (servers.has(server.key)) touch(server);
     }
   }
 
-  /** Language server or `tsc` results, then ESLint as a sibling provider. */
+  /**
+   * The language server or tsc result, then every other provider. The summary records
+   * this merged value, so a provider added here later (ESLint) is counted instead of
+   * the file showing as clean.
+   */
   async function diagnosticsFor(input: LspDiagnosticsInput): Promise<LspDiagnostic[] | null> {
     const primary = await languageDiagnostics(input);
     // A plain JavaScript project has no TypeScript tooling but may still have ESLint;
     // the lint provider must run even when the language server has nothing to say.
     const lint = await eslint.diagnosticsFor(input);
+    const root = await realRoot(input.worktree);
     if (primary === null) {
-      return lint === null ? null : lint.slice(0, MAX_DIAGNOSTICS_PER_FILE);
+      if (lint === null) return null;
+      const capped = lint.slice(0, MAX_DIAGNOSTICS_PER_FILE);
+      recordSummaryPath(root, input.filePath, capped, ['eslint']);
+      return capped;
     }
-    if (lint === null || lint.length === 0) return primary;
-    return [...primary, ...lint].slice(0, MAX_DIAGNOSTICS_PER_FILE);
+    // The label is the manager's provider identity, so a language server cannot spoof
+    // it by publishing `source: 'tsc'`. A merged provider (ESLint) records its own
+    // label over the same merged array.
+    const merged =
+      lint === null || lint.length === 0
+        ? primary.diagnostics
+        : [...primary.diagnostics, ...lint].slice(0, MAX_DIAGNOSTICS_PER_FILE);
+    recordSummaryPath(root, input.filePath, merged, [
+      primary.provider,
+      ...(lint === null || lint.length === 0 ? [] : ['eslint']),
+    ]);
+    return merged;
+  }
+
+  function summaryFor(worktree: string): { files: DiagnosticsSummaryEntry[] } {
+    const root = roots.get(worktree) ?? resolve(worktree);
+    return { files: lastSummaries.get(root) ?? [] };
   }
 
   async function dispose(): Promise<void> {
     if (disposed) return;
     disposed = true;
+    if (summaryTimer !== null) {
+      clearTimeout(summaryTimer);
+      summaryTimer = null;
+    }
     const remaining = [...servers.values()];
     servers.clear();
     for (const server of remaining) {
@@ -743,5 +881,6 @@ export function createLspManager(options: LspManagerOptions): LspManager {
     dispose,
     stats: () => ({ servers: servers.size, keys: [...servers.keys()] }),
     cached: () => store.entries(),
+    summaryFor,
   };
 }

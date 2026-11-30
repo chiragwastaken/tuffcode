@@ -151,6 +151,17 @@ const serverEvent = <T extends string, P extends z.ZodType>(type: T, payload: P)
     payload,
   });
 
+/** Per-file counts for the Problems section; paths are worktree relative. */
+export const DiagnosticsFileSchema = z.object({
+  path: z.string(),
+  errors: z.number().int().nonnegative(),
+  warnings: z.number().int().nonnegative(),
+  sources: z.string().array(),
+});
+export type DiagnosticsFileSummary = z.infer<typeof DiagnosticsFileSchema>;
+export const DiagnosticsSummarySchema = z.object({ files: DiagnosticsFileSchema.array() });
+export type DiagnosticsSummary = z.infer<typeof DiagnosticsSummarySchema>;
+
 export const ServerEventSchema = z.discriminatedUnion('type', [
   serverEvent('thread.updated', ThreadSchema),
   z.object({
@@ -256,6 +267,10 @@ export const ServerEventSchema = z.discriminatedUnion('type', [
     }),
   ),
   serverEvent('plugins.updated', InstalledPluginSchema.array()),
+  serverEvent(
+    'diagnostics.updated',
+    z.object({ threadId: IdSchema, files: DiagnosticsFileSchema.array() }),
+  ),
   /** Discovered commands changed; the palette drops its cache and refetches. */
   serverEvent('commands.updated', z.object({})),
   /** Discovered skills changed; the palette drops its cache and refetches. */

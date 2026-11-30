@@ -13,6 +13,7 @@ import {
   type ServerEvent,
   type ThreadEventRow,
   type TodoPhase,
+  type DiagnosticsFileSummary,
 } from '@tuffcode/contracts';
 import {
   useAppStore,
@@ -82,6 +83,7 @@ export interface EventSink {
     subagentAnswered(input: SubagentAnsweredInput): void;
     setTodos(threadId: string, phases: TodoPhase[]): void;
     setPlugins(plugins: InstalledPlugin[]): void;
+    setDiagnostics(threadId: string, files: DiagnosticsFileSummary[]): void;
   };
 }
 
@@ -335,6 +337,9 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
         break;
       case 'plugins.updated':
         state.setPlugins(event.payload);
+        break;
+      case 'diagnostics.updated':
+        state.setDiagnostics(event.payload.threadId, event.payload.files);
         break;
       default:
         break;
