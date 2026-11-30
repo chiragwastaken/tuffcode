@@ -10,12 +10,11 @@ import {
 function fakeClient() {
   const listeners = new Set<(event: ServerEvent) => void>();
   const calls: string[] = [];
+  let commands = [{ name: 'plan' }];
   const client = {
     request: (method: string) => {
       calls.push(method);
-      return Promise.resolve(
-        method === 'commands.list' ? [{ name: 'plan' }] : [{ name: 'release' }],
-      );
+      return Promise.resolve(method === 'commands.list' ? commands : [{ name: 'release' }]);
     },
     onEvent: (callback: (event: ServerEvent) => void) => {
       listeners.add(callback);
@@ -26,6 +25,9 @@ function fakeClient() {
     client,
     calls,
     listenerCount: () => listeners.size,
+    setCommands(next: Array<{ name: string }>): void {
+      commands = next;
+    },
     emit(event: ServerEvent): void {
       for (const listener of listeners) listener(event);
     },
@@ -72,6 +74,20 @@ describe('palette cache', () => {
       await loadPalette(fake.client, 'prj_1');
     }
     expect(fake.calls).toHaveLength(8);
+  });
+
+  it('shows a command discovered while the app is running after a reload frame', async () => {
+    const fake = fakeClient();
+    bindPaletteInvalidation(fake.client);
+
+    const before = await loadPalette(fake.client, 'prj_1');
+    expect(before.commands.map((command) => command.name)).toEqual(['plan']);
+
+    fake.setCommands([{ name: 'plan' }, { name: 'release-notes' }]);
+    fake.emit(commandFrame);
+
+    const after = await loadPalette(fake.client, 'prj_1');
+    expect(after.commands.map((command) => command.name)).toContain('release-notes');
   });
 
   it('keeps the cache for unrelated frames', async () => {

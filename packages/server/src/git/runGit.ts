@@ -97,15 +97,16 @@ export function runExecutable(
 }
 
 /**
- * Runs `git -c core.longpaths=true <args>` in `cwd`. The long-path setting applies to
- * every git call (spec section 14); timeouts and buffer caps are fixed.
+ * Runs `git <args>` in `cwd`, with `-c core.longpaths=true` added on Windows only.
+ * Timeouts and buffer caps are fixed.
  */
 export async function runGit(
   args: readonly string[],
   cwd: string,
   options: RunOptions = {},
 ): Promise<string> {
-  const result = await runExecutable('git', ['-c', 'core.longpaths=true', ...args], cwd, options);
+  const longPaths = process.platform === 'win32' ? ['-c', 'core.longpaths=true'] : [];
+  const result = await runExecutable('git', [...longPaths, ...args], cwd, options);
   return result.stdout;
 }
 

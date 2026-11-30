@@ -95,6 +95,11 @@ export interface RpcClientOptions {
   jitter?: () => number;
   store?: EventSink;
   logger?: Pick<Console, 'warn'>;
+  /**
+   * Asked after a socket closes. False means the server rejected this device's
+   * credentials, so the client stops for good instead of retrying an outage.
+   */
+  probeAuth?: () => Promise<boolean>;
 }
 
 export interface RpcClient {
@@ -103,6 +108,9 @@ export interface RpcClient {
   onStatus(callback: (status: ConnectionStatus) => void): () => void;
   replay(threadId: string, sinceSeq?: number): Promise<{ hasMore: boolean }>;
   getStatus(): ConnectionStatus;
+  /** True once the session probe reported an unauthorized device. Terminal. */
+  isSignedOut(): boolean;
+  onSignedOut(callback: () => void): () => void;
   close(): void;
 }
 
@@ -134,6 +142,7 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
     jitter = Math.random,
     store = useAppStore,
     logger = console,
+    probeAuth,
   } = options;
 
   const protocols =
@@ -150,6 +159,9 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
   let closedByUser = false;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
   let heartbeatInFlight = false;
+  let signedOut = false;
+  let probing = false;
+  const signedOutListeners = new Set<() => void>();
 
   function emitStatus(next: ConnectionStatus): void {
     status = next;
@@ -186,8 +198,50 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
     }
   }
 
+  /**
+   * A revoked session answers the upgrade with 401, which the browser only surfaces as
+   * a close. The probe asks /bootstrap with the same cookie: a 401 is terminal, while a
+   * network failure keeps the ordinary reconnect path.
+   */
+  async function probeThenReconnect(): Promise<void> {
+    if (closedByUser || signedOut) return;
+    if (probeAuth === undefined) {
+      scheduleReconnect();
+      return;
+    }
+    if (probing) return;
+    probing = true;
+    let authenticated = true;
+    try {
+      authenticated = await probeAuth();
+    } catch {
+      authenticated = true;
+    } finally {
+      probing = false;
+    }
+    if (closedByUser || signedOut) return;
+    if (!authenticated) {
+      markSignedOut();
+      return;
+    }
+    scheduleReconnect();
+  }
+
+  function markSignedOut(): void {
+    if (signedOut) return;
+    signedOut = true;
+    stopHeartbeat();
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    settlePending(true);
+    emitStatus('closed');
+    for (const listener of signedOutListeners) listener();
+  }
+
   function scheduleReconnect(): void {
-    if (closedByUser || reconnectTimer) return;
+    if (closedByUser || signedOut || reconnectTimer) return;
     const delay = reconnectDelay(attempt, jitter());
     attempt += 1;
     reconnectTimer = setTimeout(() => {
@@ -304,7 +358,7 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
   }
 
   function connect(): void {
-    if (closedByUser) return;
+    if (closedByUser || signedOut) return;
     emitStatus('connecting');
 
     let next: RpcSocket;
@@ -343,7 +397,7 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
       }
       settlePending(true);
       emitStatus('closed');
-      scheduleReconnect();
+      void probeThenReconnect();
     };
   }
 
@@ -370,7 +424,7 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
     }
     settlePending(true);
     emitStatus('closed');
-    scheduleReconnect();
+    void probeThenReconnect();
   }
 
   function stopHeartbeat(): void {
@@ -489,6 +543,11 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
     },
     replay,
     getStatus: () => status,
+    isSignedOut: () => signedOut,
+    onSignedOut: (callback) => {
+      signedOutListeners.add(callback);
+      return () => signedOutListeners.delete(callback);
+    },
     close,
   };
 }

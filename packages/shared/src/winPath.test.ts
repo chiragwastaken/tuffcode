@@ -1,5 +1,7 @@
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { isInside, normalizePath, resolveWithin, toLongPath } from '@tuffcode/shared';
 
 const isWindows = process.platform === 'win32';
@@ -76,8 +78,75 @@ describe('resolveWithin', () => {
   });
 
   it('throws on escape attempts', () => {
-    expect(() => resolveWithin(root, '..\\escape.txt')).toThrow(/escapes root/);
+    if (isWindows) {
+      expect(() => resolveWithin(root, '..\\escape.txt')).toThrow(/escapes root/);
+    } else {
+      expect(resolveWithin(root, '..\\escape.txt')).toBe(resolve(root, '..\\escape.txt'));
+    }
     expect(() => resolveWithin(root, '../escape.txt')).toThrow(/escapes root/);
     expect(() => resolveWithin(root, '..')).toThrow(/escapes root/);
+  });
+});
+
+describe('symlink containment', () => {
+  let base: string;
+  let root: string;
+  let outside: string;
+
+  beforeEach(() => {
+    base = realpathSync(mkdtempSync(join(tmpdir(), 'tuffcode-winpath-')));
+    root = join(base, 'root');
+    outside = join(base, 'outside');
+    mkdirSync(join(root, 'src'), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(outside, 'secret.txt'), 'secret');
+    writeFileSync(join(root, 'src', 'ok.txt'), 'ok');
+    // Junctions work on Windows without the symlink privilege; POSIX uses a directory link.
+    const kind = isWindows ? 'junction' : 'dir';
+    symlinkSync(outside, join(root, 'link-out'), kind);
+    symlinkSync(join(root, 'src'), join(root, 'link-in'), kind);
+  });
+
+  afterEach(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('rejects a directory link that points outside the root', () => {
+    expect(isInside(root, join(root, 'link-out'))).toBe(false);
+    expect(isInside(root, join(root, 'link-out', 'secret.txt'))).toBe(false);
+  });
+
+  it('rejects a path through a directory link that points outside the root', () => {
+    expect(() => resolveWithin(root, join('link-out', 'secret.txt'))).toThrow(/escapes root/);
+    expect(() => resolveWithin(root, join('link-out', 'missing.txt'))).toThrow(/escapes root/);
+  });
+
+  it('accepts a directory link that resolves inside the root', () => {
+    expect(isInside(root, join(root, 'link-in'))).toBe(true);
+    expect(isInside(root, join(root, 'link-in', 'ok.txt'))).toBe(true);
+    const resolved = resolveWithin(root, join('link-in', 'ok.txt'));
+    expect(resolved).toBe(join(root, 'link-in', 'ok.txt'));
+    expect(readFileSync(resolved, 'utf8')).toBe('ok');
+  });
+
+  it('accepts the root reached through a link that resolves to it', () => {
+    symlinkSync(root, join(base, 'root-link'), isWindows ? 'junction' : 'dir');
+    expect(isInside(join(base, 'root-link'), join(root, 'src', 'ok.txt'))).toBe(true);
+    expect(isInside(join(base, 'root-link'), join(outside, 'secret.txt'))).toBe(false);
+    expect(() => resolveWithin(join(base, 'root-link'), join('..', 'outside', 'secret.txt'))).toThrow(
+      /escapes root/,
+    );
+  });
+
+  it.runIf(!isWindows)('rejects a file link that points outside the root', () => {
+    symlinkSync(join(outside, 'secret.txt'), join(root, 'file-out.txt'), 'file');
+    expect(isInside(root, join(root, 'file-out.txt'))).toBe(false);
+    expect(() => resolveWithin(root, 'file-out.txt')).toThrow(/escapes root/);
+  });
+
+  it.runIf(!isWindows)('rejects a dangling link whose target would be created outside', () => {
+    symlinkSync(join(outside, 'created.txt'), join(root, 'dangling.txt'), 'file');
+    expect(isInside(root, join(root, 'dangling.txt'))).toBe(false);
+    expect(() => resolveWithin(root, 'dangling.txt')).toThrow(/escapes root/);
   });
 });

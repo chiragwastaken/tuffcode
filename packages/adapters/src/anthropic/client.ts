@@ -28,7 +28,8 @@ export interface AnthropicToolUseBlock {
 export interface AnthropicToolResultBlock {
   type: 'tool_result';
   tool_use_id: string;
-  content: string;
+  /** Text, or text plus image blocks that belong to this result's own user message. */
+  content: string | (AnthropicTextBlock | AnthropicImageBlock)[];
   is_error?: boolean;
 }
 
