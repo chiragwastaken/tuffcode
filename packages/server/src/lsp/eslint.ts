@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { scrubbedEnv } from '../git/runGit.js';
 import type { LspDiagnostic } from './diagnostics.js';
@@ -19,6 +19,7 @@ import { languageForPath, localBin } from './servers.js';
  */
 export const ESLINT_TIMEOUT_MS = 1_500;
 const CACHE_LIMIT = 64;
+const DIRECTORY_CACHE_LIMIT = 64;
 
 export type EslintRunner = (input: {
   command: string;
@@ -137,20 +138,31 @@ function parseEslintOutput(stdout: string): LspDiagnostic[] {
   return diagnostics;
 }
 
+/** The relative path inside the first base that contains `filePath`, if any. */
+function matchingRelative(bases: readonly string[], filePath: string): string | null {
+  for (const base of bases) {
+    const rel = relative(base, filePath);
+    if (rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)) return rel;
+  }
+  return null;
+}
+
 export function createEslintProvider(options: EslintProviderOptions): EslintProvider {
   const platform = options.platform ?? process.platform;
   const timeoutMs = options.timeoutMs ?? ESLINT_TIMEOUT_MS;
   const runCommand = options.runCommand ?? defaultRunner;
   const commands = new Map<string, string | null>();
   const roots = new Map<string, string>();
+  const directories = new Map<string, string>();
   const cache = new Map<string, LspDiagnostic[]>();
 
   /**
    * A worktree arrives spelled the way its owner named it, which can be a symlink
    * (macOS `/var`, a linked checkout) or a Windows 8.3 short path, while the file path
-   * arrives already resolved, or the other way round. `relative()` across the two
-   * spellings walks out of the tree, so both forms are compared before the file is
-   * declared outside the worktree and ESLint goes silent.
+   * arrives either resolved or still linked. `relative()` across two spellings walks
+   * out of the tree, so both sides are resolved: the worktree once per worktree, and
+   * the file's directory only when its given spelling does not match. The four
+   * combinations are covered and a file genuinely outside the worktree still fails.
    */
   async function realRoot(worktree: string): Promise<string> {
     const cached = roots.get(worktree);
@@ -165,13 +177,35 @@ export function createEslintProvider(options: EslintProviderOptions): EslintProv
     return root;
   }
 
+  async function realDirectory(filePath: string): Promise<string> {
+    const directory = dirname(filePath);
+    const cached = directories.get(directory);
+    if (cached !== undefined) return cached;
+    let resolved: string;
+    try {
+      resolved = await realpath(directory);
+    } catch {
+      // A file that does not exist yet keeps the spelling it was given.
+      resolved = directory;
+    }
+    if (directories.size >= DIRECTORY_CACHE_LIMIT) {
+      const oldest = directories.keys().next().value;
+      if (oldest !== undefined) directories.delete(oldest);
+    }
+    directories.set(directory, resolved);
+    return resolved;
+  }
+
   async function relativeToRoot(root: string, filePath: string): Promise<string | null> {
     const real = await realRoot(root);
-    for (const base of real === root ? [root] : [root, real]) {
-      const rel = relative(base, filePath);
-      if (rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)) return rel;
-    }
-    return null;
+    const bases = real === root ? [root] : [root, real];
+    const direct = matchingRelative(bases, filePath);
+    if (direct !== null) return direct;
+    // The file path may carry a spelling the worktree does not, so resolve the
+    // directory it lives in and try again. This realpath runs only on the miss.
+    const directory = await realDirectory(filePath);
+    if (directory === dirname(filePath)) return null;
+    return matchingRelative(bases, join(directory, basename(filePath)));
   }
 
   async function commandFor(root: string): Promise<string | null> {

@@ -200,4 +200,56 @@ describe('createEslintProvider', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('lints when the worktree is already real and the file path keeps the link', async () => {
+    const { root, text } = await fixture();
+    const linked = `${root}-link`;
+    await symlink(root, linked, process.platform === 'win32' ? 'junction' : 'dir');
+    // The mirror of the case above: the worktree arrives resolved while the editor
+    // kept the linked spelling of the file path, so the file side must resolve too.
+    const worktree = await realpath(root);
+    const filePath = join(linked, 'a.js');
+    try {
+      const runCommand = vi.fn<EslintRunner>(async () => REAL_OUTPUT);
+      const provider = createEslintProvider({
+        resolveCommand: async () => '/usr/bin/eslint',
+        runCommand,
+        platform: 'linux',
+      });
+
+      const diagnostics = await provider.diagnosticsFor({ worktree, filePath, text });
+
+      expect(diagnostics?.[0]?.code).toBe('no-debugger');
+      expect(runCommand).toHaveBeenCalledWith(
+        expect.objectContaining({ cwd: worktree, args: expect.arrayContaining(['a.js']) }),
+      );
+    } finally {
+      // Unlink the link itself; a recursive remove must never walk into the target.
+      await unlink(linked);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('still ignores a file genuinely outside the worktree', async () => {
+    const { root, text } = await fixture();
+    try {
+      const runCommand = vi.fn<EslintRunner>(async () => REAL_OUTPUT);
+      const provider = createEslintProvider({
+        resolveCommand: async () => '/usr/bin/eslint',
+        runCommand,
+        platform: 'linux',
+      });
+
+      const outside = await mkdtemp(join(tmpdir(), 'tuffcode-outside-'));
+      try {
+        const filePath = join(outside, 'a.js');
+        expect(await provider.diagnosticsFor({ worktree: root, filePath, text })).toBeNull();
+        expect(runCommand).not.toHaveBeenCalled();
+      } finally {
+        await rm(outside, { recursive: true, force: true });
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
