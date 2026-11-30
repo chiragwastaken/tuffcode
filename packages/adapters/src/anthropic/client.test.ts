@@ -11,6 +11,7 @@ import {
   type AnthropicRequestBody,
 } from './client.js';
 import { RetryBudget } from '../retry.js';
+import { StreamInterrupted } from '../stream.js';
 
 const encoder = new TextEncoder();
 const LF = String.fromCharCode(10);
@@ -42,9 +43,10 @@ function sseText(events: { event: string; data: unknown }[]): string {
 
 async function collect(
   stream: ReadableStream<Uint8Array>,
+  options: { idleTimeoutMs?: number } = {},
 ): Promise<{ event: string | null; data: unknown }[]> {
   const events: { event: string | null; data: unknown }[] = [];
-  for await (const event of streamAnthropicSse(stream)) events.push(event);
+  for await (const event of streamAnthropicSse(stream, options)) events.push(event);
   return events;
 }
 
@@ -475,6 +477,11 @@ describe('streamAnthropicSse', () => {
       String.fromCharCode(233) +
       'llo"}}' +
       LF +
+      LF +
+      'event: message_stop' +
+      LF +
+      'data: {"type":"message_stop"}' +
+      LF +
       LF;
     const bytes = encoder.encode(text);
     const chunks = Array.from(bytes, (byte) => Uint8Array.of(byte));
@@ -486,7 +493,7 @@ describe('streamAnthropicSse', () => {
     });
 
     const events = await collect(stream);
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     expect(events[0]?.event).toBe('message_start');
     expect(events[0]?.data).toEqual({
       type: 'message_start',
@@ -496,6 +503,7 @@ describe('streamAnthropicSse', () => {
     expect(events[1]?.data).toMatchObject({
       delta: { type: 'text_delta', text: 'h' + String.fromCharCode(233) + 'llo' },
     });
+    expect(events[2]?.event).toBe('message_stop');
   });
 
   it('joins data lines, skips comments and invalid json, and flushes a final block', async () => {
@@ -516,12 +524,33 @@ describe('streamAnthropicSse', () => {
       LF +
       'event: tail' +
       LF +
-      'data: {"done":true}';
+      'data: {"done":true}' +
+      LF +
+      LF +
+      'event: message_stop' +
+      LF +
+      'data: {"type":"message_stop"}';
     const events = await collect(streamOf(text));
     expect(events).toEqual([
       { event: 'ping', data: { a: 1 } },
       { event: 'tail', data: { done: true } },
+      { event: 'message_stop', data: { type: 'message_stop' } },
     ]);
+  });
+
+  it('fails a clean EOF that never carried message_stop', async () => {
+    const text =
+      'event: content_block_delta' +
+      LF +
+      'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"half"}}' +
+      LF +
+      LF;
+    await expect(collect(streamOf(text))).rejects.toThrow(StreamInterrupted);
+  });
+
+  it('fails a read that stalls past the idle timeout', async () => {
+    const stalled = new ReadableStream<Uint8Array>({ start() {} });
+    await expect(collect(stalled, { idleTimeoutMs: 20 })).rejects.toThrow(StreamInterrupted);
   });
 });
 

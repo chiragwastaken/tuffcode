@@ -34,6 +34,8 @@ import {
 } from '../tool-policy.js';
 import { isExtraToolName } from '../extra-tools.js';
 import { redactToolInput } from '../redact.js';
+import { RetryBudget } from '../retry.js';
+import { StreamInterrupted } from '../stream.js';
 
 const LF = String.fromCharCode(10);
 
@@ -265,6 +267,9 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
   const turnId = ctx.turnId;
   const toolOptions = resolveToolOptions(ctx, deps);
   const repeatGuard = new RepeatedToolCallGuard();
+  const retryBudget = ctx.retryBudget ?? new RetryBudget();
+  /** A request is replayed only while nothing it asked for has run. */
+  let toolsExecuted = false;
   let reason: 'complete' | 'interrupted' | 'error' = 'complete';
 
   try {
@@ -286,65 +291,109 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
         break;
       }
 
-      let stream: ReadableStream<Uint8Array>;
-      try {
-        stream = await client.stream(
-          {
-            model: ctx.model,
-            messages: requestMessages(ctx, messages),
-            ...(ctx.maxOutputTokens !== undefined ? { maxTokens: ctx.maxOutputTokens } : {}),
-            ...(ctx.toolAllowlist !== undefined ? { toolAllowlist: ctx.toolAllowlist } : {}),
-            toolOptions,
-            ...(ctx.toolProfile !== undefined ? { toolProfile: ctx.toolProfile } : {}),
-            ...(ctx.reasoningEffort !== undefined ? { reasoningEffort: ctx.reasoningEffort } : {}),
-          },
-          signal,
-          ctx.retryBudget,
-        );
-      } catch (error) {
-        if (signal.aborted || isAbortError(error)) {
-          reason = 'interrupted';
-          break;
-        }
-        const retryable = error instanceof OpenAIRequestError ? error.retryable : true;
-        yield { type: 'error', message: 'openai: ' + errorMessage(error), retryable };
-        reason = 'error';
-        break;
-      }
-      const textParts: string[] = [];
-      const calls = new Map<number, ToolCallAccumulator>();
+      let textParts: string[] = [];
+      let calls = new Map<number, ToolCallAccumulator>();
       let finishReason: string | null = null;
       let inputTokens: number | undefined;
       let outputTokens: number | undefined;
 
-      try {
-        for await (const raw of streamSse(stream, { signal, logger: deps.logger })) {
-          if (signal.aborted) break;
-          const chunk = parseChunk(raw);
-          if (chunk === null) continue;
-          if (chunk.inputTokens !== undefined) inputTokens = chunk.inputTokens;
-          if (chunk.outputTokens !== undefined) outputTokens = chunk.outputTokens;
-          if (chunk.content.length > 0) {
-            textParts.push(chunk.content);
-            yield { type: 'text.delta', turnId, text: chunk.content };
+      let streamAttempt = 1;
+
+      for (;;) {
+        let stream: ReadableStream<Uint8Array>;
+        try {
+          stream = await client.stream(
+            {
+              model: ctx.model,
+              messages: requestMessages(ctx, messages),
+              ...(ctx.maxOutputTokens !== undefined ? { maxTokens: ctx.maxOutputTokens } : {}),
+              ...(ctx.toolAllowlist !== undefined ? { toolAllowlist: ctx.toolAllowlist } : {}),
+              toolOptions,
+              ...(ctx.toolProfile !== undefined ? { toolProfile: ctx.toolProfile } : {}),
+              ...(ctx.reasoningEffort !== undefined
+                ? { reasoningEffort: ctx.reasoningEffort }
+                : {}),
+            },
+            signal,
+            retryBudget,
+          );
+        } catch (error) {
+          if (signal.aborted || isAbortError(error)) {
+            reason = 'interrupted';
+            break;
           }
-          if (chunk.reasoning.length > 0) {
-            yield { type: 'reasoning.delta', turnId, text: chunk.reasoning };
-          }
-          for (const rawCall of chunk.toolCalls) {
-            accumulateCall(calls, parseToolCallDelta(rawCall, calls.size));
-          }
-          if (chunk.finishReason !== null) finishReason = chunk.finishReason;
-        }
-      } catch (error) {
-        if (signal.aborted || isAbortError(error)) {
-          reason = 'interrupted';
+          const retryable = error instanceof OpenAIRequestError ? error.retryable : true;
+          yield { type: 'error', message: 'openai: ' + errorMessage(error), retryable };
+          reason = 'error';
           break;
         }
-        yield { type: 'error', message: 'openai: ' + errorMessage(error), retryable: true };
-        reason = 'error';
+
+        // A replay starts from a clean slate: the failed attempt never reached the
+        // assistant message or executed a tool, so only its partial deltas are lost.
+        textParts = [];
+        calls = new Map();
+        finishReason = null;
+        inputTokens = undefined;
+        outputTokens = undefined;
+
+        try {
+          for await (const raw of streamSse(stream, { signal, logger: deps.logger })) {
+            if (signal.aborted) break;
+            const chunk = parseChunk(raw);
+            if (chunk === null) continue;
+            if (chunk.inputTokens !== undefined) inputTokens = chunk.inputTokens;
+            if (chunk.outputTokens !== undefined) outputTokens = chunk.outputTokens;
+            if (chunk.content.length > 0) {
+              textParts.push(chunk.content);
+              yield { type: 'text.delta', turnId, text: chunk.content };
+            }
+            if (chunk.reasoning.length > 0) {
+              yield { type: 'reasoning.delta', turnId, text: chunk.reasoning };
+            }
+            for (const rawCall of chunk.toolCalls) {
+              accumulateCall(calls, parseToolCallDelta(rawCall, calls.size));
+            }
+            if (chunk.finishReason !== null) finishReason = chunk.finishReason;
+          }
+        } catch (error) {
+          if (signal.aborted || isAbortError(error)) {
+            reason = 'interrupted';
+            break;
+          }
+          if (error instanceof StreamInterrupted && !toolsExecuted) {
+            streamAttempt += 1;
+            // A restart is another attempt of the same request, not a fresh one:
+            // the first `minAttempts - 1` restarts use its floor, later ones spend
+            // from the turn's shared pool.
+            const allowed =
+              streamAttempt <= retryBudget.maxAttempts &&
+              (streamAttempt <= retryBudget.minAttempts || retryBudget.spendExtra());
+            if (allowed) {
+              deps.logger.warn('openai stream interrupted, restarting', {
+                turnId,
+                attempt: streamAttempt,
+                reason: errorMessage(error),
+              });
+              // The retry re-streams the whole reply; drop the prefix this attempt
+              // already showed so the transcript holds one answer, not two.
+              yield { type: 'text.reset', turnId };
+              yield {
+                type: 'notice',
+                message:
+                  'openai: the stream ended before finish_reason, so the request is being retried',
+                tone: 'warning',
+              };
+              continue;
+            }
+          }
+          yield { type: 'error', message: 'openai: ' + errorMessage(error), retryable: true };
+          reason = 'error';
+          break;
+        }
         break;
       }
+
+      if (reason !== 'complete') break;
 
       if (signal.aborted) {
         reason = 'interrupted';
@@ -537,6 +586,10 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
           messages.push({ role: 'tool', tool_call_id: toolCallId, content: result.output });
         }
       }
+
+      // A step that ran tools must not be replayed: the request now carries their
+      // results, and a second run would repeat side effects the user already saw.
+      toolsExecuted = true;
 
       if (signal.aborted) {
         reason = 'interrupted';

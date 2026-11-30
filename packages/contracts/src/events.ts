@@ -39,6 +39,15 @@ export const AdapterEventSchema = z.discriminatedUnion('type', [
     text: z.string(),
   }),
   z.object({
+    /**
+     * The turn's streamed assistant text is being discarded: a restarted request
+     * re-streams the whole answer, so a reader must drop what it already has for
+     * this turn instead of appending the retry to the failed attempt's prefix.
+     */
+    type: z.literal('text.reset'),
+    turnId: IdSchema,
+  }),
+  z.object({
     type: z.literal('reasoning.delta'),
     turnId: IdSchema,
     text: z.string(),

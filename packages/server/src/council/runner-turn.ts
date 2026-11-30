@@ -100,6 +100,12 @@ export function createBusTurnRunner(
         buffer += payload.text;
         return;
       }
+      // A restarted request re-streams the whole reply; the failed attempt's text
+      // must not reach the caller alongside the answer.
+      if (payload.type === 'text.reset') {
+        buffer = '';
+        return;
+      }
       if (payload.type !== 'turn.finished') return;
       finished.value = { turnId: payload.turnId, reason: payload.reason };
       if (currentTurnId === payload.turnId) {
