@@ -25,7 +25,7 @@ import { dashboardThreads } from './dashboard.js';
 import type { Repos } from './db/repos/index.js';
 import type { DiagnosticsInput } from './diagnostics.js';
 import { createDiagnosticsHandlers } from './diagnostics.js';
-import { RpcError } from './errors.js';
+import { badRequest, RpcError } from './errors.js';
 import type { EventBus } from './events.js';
 import {
   assertGitHubCli,
@@ -36,9 +36,11 @@ import {
   openPullRequest,
   preparePullRequest,
   pushThread,
+  requireWorktree,
   revertCheckpoint,
 } from './git/index.js';
 import { applyHunks, readThreadHunks } from './git/hunks.js';
+import { parsePullRequestNumber, readChecks } from './git/checks.js';
 import { discoverInterfaces } from './interfaces.js';
 import { registerMcpRpc } from './mcp/rpc.js';
 import type { McpService } from './mcp/service.js';
@@ -230,6 +232,12 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     deps.repos.threads.setPrUrl(threadId, result.url);
     emitThread(getThread(deps.repos, threadId));
     return result;
+  });
+  define('git.checks', async ({ threadId }) => {
+    const { thread, worktreePath } = requireWorktree(deps.repos, threadId);
+    const prNumber = parsePullRequestNumber(thread.prUrl);
+    if (prNumber === null) throw badRequest('thread has no pull request');
+    return readChecks(worktreePath, prNumber);
   });
 
   register(createRunnerHandlers({ runner: deps.runner }));
