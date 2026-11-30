@@ -1,5 +1,8 @@
 import type { AdapterEvent, ThreadEventRow } from '@tuffcode/contracts';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { trimThreadEvents } from '../../store/app-store';
 import {
   groupTimeline,
   collapseToolRuns,
@@ -11,6 +14,7 @@ import {
   type SubagentTimelineInput,
   type TimelineItem,
 } from './grouping';
+import { NoticeRow } from './timeline-items';
 import { foldTurnSteps, groupTurnBlocks } from './turn-blocks';
 
 function event(
@@ -1148,5 +1152,58 @@ describe('subagent timeline rows', () => {
 
     expect(items.map((item) => item.kind)).toEqual(['subagent']);
     expect(subagentIds(items)).toEqual(['orphan']);
+  });
+});
+
+describe('trimmed transcript', () => {
+  it('renders the rows that stay and the summary of the range that went', () => {
+    const events = [
+      event(1, {
+        type: 'tool.started',
+        turnId: 'turn-1',
+        toolCallId: 'call_1',
+        name: 'bash',
+        input: { command: 'first' },
+      }),
+      event(2, {
+        type: 'tool.finished',
+        turnId: 'turn-1',
+        toolCallId: 'call_1',
+        output: 'ok',
+        isError: false,
+      }),
+      event(3, {
+        type: 'tool.started',
+        turnId: 'turn-2',
+        toolCallId: 'call_2',
+        name: 'bash',
+        input: { command: 'second' },
+      }),
+      event(4, {
+        type: 'tool.finished',
+        turnId: 'turn-2',
+        toolCallId: 'call_2',
+        output: 'ok',
+        isError: false,
+      }),
+      event(5, { type: 'text.delta', turnId: 'turn-2', text: 'done' }),
+    ];
+
+    const trimmed = trimThreadEvents(events, 4);
+    expect(trimmed).toHaveLength(4);
+
+    const items = groupTimeline({ events: trimmed, userMessages: [], approvals: {} });
+    const notice = items.find((item) => item.kind === 'notice');
+    if (notice?.kind !== 'notice') throw new Error('expected the trim summary notice');
+    expect(notice.text).toContain('Trimmed 2 events (1 tool call)');
+    expect(items.some((item) => item.kind === 'tool' && item.toolCallId === 'call_2')).toBe(true);
+    expect(items.some((item) => item.kind === 'assistant' && item.text === 'done')).toBe(true);
+
+    const blocks = groupTurnBlocks(items);
+    expect(blocks.some((block) => block.kind === 'tools')).toBe(true);
+    expect(blocks.some((block) => block.kind === 'notice')).toBe(true);
+    const html = renderToStaticMarkup(createElement(NoticeRow, { item: notice }));
+    expect(html).toContain('Trimmed 2 events (1 tool call)');
+    expect(html).toContain('full transcript is still stored');
   });
 });
