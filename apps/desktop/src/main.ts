@@ -49,7 +49,7 @@ import {
   spawnCli,
 } from './cli';
 import { createApplicationMenu } from './menu';
-import { createSecretStore } from './secrets';
+import { createSecretStore, type SecretStatus } from './secrets';
 import {
   readServerConnection,
   resolveServerEntry,
@@ -342,7 +342,7 @@ async function startServerProcess(): Promise<RunningServer | null> {
   }
 }
 
-function readBootstrap(port: number): BootstrapInfo | null {
+function readBootstrap(port: number, secrets: SecretStatus): BootstrapInfo | null {
   try {
     const connection = readServerConnection(serverJsonPath(), port);
     return {
@@ -351,6 +351,7 @@ function readBootstrap(port: number): BootstrapInfo | null {
       version: app.getVersion(),
       platform: process.platform,
       home: tuffcodeHome(),
+      secrets,
     };
   } catch (error) {
     showStartupError(
@@ -383,9 +384,10 @@ async function bootstrapApplication(): Promise<void> {
     return;
   }
   server = running;
-  attachSecretBridge(running.child, createSecretStore(), logger);
+  const secretStore = createSecretStore();
+  attachSecretBridge(running.child, secretStore, logger);
 
-  const info = readBootstrap(running.port);
+  const info = readBootstrap(running.port, secretStore.status());
   if (info === null) {
     server = null;
     await stopServer(running, logger).catch(() => undefined);

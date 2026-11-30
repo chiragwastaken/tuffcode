@@ -45,6 +45,8 @@ function createChild(): { child: SecretBridgeChild; messages: unknown[] } {
 
 interface StoreOptions {
   available?: boolean;
+  backend?: string;
+  unavailableError?: string;
   failGet?: Error;
   failSet?: Error;
 }
@@ -52,6 +54,15 @@ interface StoreOptions {
 function createStore(initial: Record<string, string> = {}, options: StoreOptions = {}) {
   const values = new Map(Object.entries(initial));
   const store: SecretStore = {
+    status: () => ({
+      available: options.available ?? true,
+      backend: options.backend ?? 'gnome_libsecret',
+      error:
+        options.available === false
+          ? (options.unavailableError ??
+            'The secret backend cannot encrypt secrets. Start and unlock a keyring, then restart Tuffcode.')
+          : null,
+    }),
     available: () => options.available ?? true,
     read: () => Object.fromEntries(values),
     write: () => undefined,
@@ -163,9 +174,14 @@ describe('handleChildMessage', () => {
     expect(calls).toHaveLength(3);
   });
 
-  it('refuses reads and writes when OS encryption is unavailable', () => {
+  it('refuses reads and writes when the secret backend is unavailable', () => {
+    const unavailable =
+      'The secret backend is "basic_text", which does not protect secrets. Start and unlock a keyring (gnome-keyring or KWallet), then restart Tuffcode.';
     const { child, messages } = createChild();
-    const { store, values } = createStore({ openai: 'sk-test' }, { available: false });
+    const { store, values } = createStore(
+      { openai: 'sk-test' },
+      { available: false, backend: 'basic_text', unavailableError: unavailable },
+    );
 
     const getReply = handleChildMessage(
       child,
@@ -180,7 +196,8 @@ describe('handleChildMessage', () => {
 
     expect(getReply).toMatchObject({ id: 'r9', ok: false });
     expect(setReply).toMatchObject({ id: 'r10', ok: false });
-    expect(getReply).toHaveProperty('error', expect.stringMatching(/encryption is unavailable/i));
+    expect(getReply).toHaveProperty('error', unavailable);
+    expect(setReply).toHaveProperty('error', unavailable);
     expect(values).toEqual(new Map([['openai', 'sk-test']]));
     expect(messages).toEqual([getReply, setReply]);
   });
