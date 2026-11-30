@@ -50,7 +50,7 @@ export default defineConfig({
   // The budget is global on purpose: no per-assertion weakening and no retries.
   expect: { timeout: 30_000 },
   reporter: [['list'], ['html', { open: 'never' }]],
-  use: { trace: 'retain-on-failure' },
+  use: { trace: 'retain-on-failure', screenshot: 'only-on-failure' },
   webServer: {
     command: 'node scripts/mobile-test-server.mjs',
     // A LAN or Tailscale run binds that address, so the readiness probe follows it.
