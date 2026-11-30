@@ -802,6 +802,19 @@ describe('runTurn', () => {
     expect(budget.extraRetriesSpent).toBe(0);
     expect(events.filter((event) => event.type === 'error')).toEqual([]);
     expect(events.filter((event) => event.type === 'notice')).toHaveLength(1);
+    // The retry re-streams the reply, so the prefix is dropped before its deltas.
+    const resetIndex = events.findIndex((event) => event.type === 'text.reset');
+    expect(resetIndex).toBeGreaterThan(0);
+    expect(events.slice(0, resetIndex)).toContainEqual({
+      type: 'text.delta',
+      turnId: 'turn_1',
+      text: 'half',
+    });
+    expect(events.slice(resetIndex)).toContainEqual({
+      type: 'text.delta',
+      turnId: 'turn_1',
+      text: 'Hel',
+    });
     expect(events.at(-1)).toEqual({
       type: 'turn.finished',
       turnId: 'turn_1',

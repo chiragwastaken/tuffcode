@@ -375,6 +375,47 @@ describe('thread runner', () => {
     expect(messages[1]?.content).toBe('hello world');
   });
 
+  it('drops a restarted attempt so the persisted message holds one answer', async () => {
+    const f = setup();
+    const ended = waitForTurnEnd(f.bus);
+
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+
+    // The usage row forces the buffered prefix out, so the log holds text the
+    // restart has to remove rather than a prefix that never reached a reader.
+    f.adapter.push(
+      { type: 'turn.started', turnId },
+      { type: 'text.delta', turnId, text: 'partial prefix ' },
+      { type: 'usage', turnId, inputTokens: 3 },
+      { type: 'text.reset', turnId },
+      { type: 'text.delta', turnId, text: 'full answer' },
+      { type: 'turn.finished', turnId, reason: 'complete' },
+    );
+    await ended;
+
+    const rows = storedEvents(f);
+    expect(rows.map((row) => row.type)).toEqual([
+      'turn.started',
+      'text.delta',
+      'usage',
+      'text.reset',
+      'text.delta',
+      'turn.finished',
+    ]);
+    expect(rows[3]?.payload).toEqual({ type: 'text.reset', turnId });
+    expect(rows.filter((row) => row.type === 'text.delta').map((row) => row.payload)).toEqual([
+      { type: 'text.delta', turnId, text: 'partial prefix ' },
+      { type: 'text.delta', turnId, text: 'full answer' },
+    ]);
+    expect(f.ctx.repos.messages.list('thr_a')[1]?.content).toBe('full answer');
+    // The live frame carries the reset so a renderer drops what it already showed.
+    expect(
+      f.events.some(
+        (event) => event.type === 'thread.event' && event.payload.type === 'text.reset',
+      ),
+    ).toBe(true);
+  });
+
   it('stamps a review comment delivered only when the turn completes', async () => {
     const f = setup();
     f.ctx.repos.comments.create({
