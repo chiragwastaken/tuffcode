@@ -235,20 +235,35 @@ export function profileAllows(
     return { allowed: true };
   }
   if (name === 'write' || name === 'edit') {
-    const target = typeof args.path === 'string' ? args.path : '';
+    // Every path-like spelling the model may send is checked. A single preferred key
+    // would validate one value while the runtime writes another.
+    const targets: string[] = [];
+    for (const key of ['path', 'file_path', 'filePaths', 'file_paths']) {
+      const value = args[key];
+      if (typeof value === 'string' && value.length > 0) {
+        targets.push(value);
+      } else if (Array.isArray(value)) {
+        for (const entry of value) {
+          if (typeof entry === 'string' && entry.length > 0) targets.push(entry);
+        }
+      }
+    }
+    if (targets.length === 0) targets.push('');
     const globs = profile.writeGlobs ?? [];
-    const label = target.length === 0 ? null : relativeLabel(cwd, target);
-    // Glob matching is case-insensitive on every platform, so README.MD matches **/*.md.
-    const candidate = label?.toLowerCase() ?? null;
-    const matched =
-      candidate !== null &&
-      globs.some((glob) => matchesGlob(candidate, glob.replace(/\\/g, '/').toLowerCase()));
-    if (!matched) {
-      const limit = globs.length === 0 ? 'no paths' : 'only these paths: ' + globs.join(', ');
-      return {
-        allowed: false,
-        reason: name + ' may touch ' + limit + '; ' + quoted(target) + ' is refused',
-      };
+    const limit = globs.length === 0 ? 'no paths' : 'only these paths: ' + globs.join(', ');
+    for (const target of targets) {
+      const label = target.length === 0 ? null : relativeLabel(cwd, target);
+      // Glob matching is case-insensitive on every platform, so README.MD matches **/*.md.
+      const candidate = label?.toLowerCase() ?? null;
+      const matched =
+        candidate !== null &&
+        globs.some((glob) => matchesGlob(candidate, glob.replace(/\\/g, '/').toLowerCase()));
+      if (!matched) {
+        return {
+          allowed: false,
+          reason: name + ' may touch ' + limit + '; ' + quoted(target) + ' is refused',
+        };
+      }
     }
     return { allowed: true };
   }
@@ -291,22 +306,25 @@ const CHILD_APPROVAL_ISSUE = '#535';
  * returns approve, so a child can never block.
  */
 export function resolveChildApproval(
-  decision: PermissionDecision,
+  decision: PermissionDecision | 'ask',
   mode: PermissionMode,
   name: string,
 ): { decision: PermissionDecision; reason: string | null } {
-  if (decision !== 'approve') return { decision, reason: null };
-  if (mode === 'ask') {
+  if (decision === 'deny') return { decision, reason: null };
+  if (decision === 'ask' || (decision === 'approve' && mode === 'ask')) {
     return {
       decision: 'deny',
       reason:
         'A subagent cannot request approval for "' +
         name +
-        '" in ask mode yet (see ' +
+        '" in ' +
+        mode +
+        ' mode yet (see ' +
         CHILD_APPROVAL_ISSUE +
         '). Run it in the parent turn.',
     };
   }
+  if (decision === 'allow') return { decision, reason: null };
   if (mode === 'accept-edits' && !EDIT_TOOL_NAMES.has(name.toLowerCase())) {
     return {
       decision: 'deny',

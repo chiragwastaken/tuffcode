@@ -32,9 +32,12 @@ const VENDOR_TOOL_NAMES: Readonly<Record<string, string>> = {
   Read: 'read',
   Write: 'write',
   Edit: 'edit',
+  NotebookEdit: 'edit',
   Bash: 'bash',
   Glob: 'glob',
   Grep: 'grep',
+  WebFetch: 'web_fetch',
+  WebSearch: 'web_search',
 };
 
 /**

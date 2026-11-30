@@ -378,6 +378,25 @@ describe('extra tools', () => {
     expect(JSON.stringify(h.providerCalls[0]?.config)).not.toContain('sk-ant-alias');
   });
 
+  it('trims a config action before dispatch and rejects a case variant', async () => {
+    const h = harness();
+
+    await h.run(
+      'config',
+      { action: 'provider.add ', kind: 'anthropic', label: 'Spaced' },
+      'C:/work',
+    );
+    expect(h.providerCalls).toHaveLength(1);
+
+    const text = await h.run(
+      'config',
+      { action: 'Provider.Add', kind: 'anthropic', label: 'Cased' },
+      'C:/work',
+    );
+    expect(text).toContain('unknown config action: Provider.Add');
+    expect(h.providerCalls).toHaveLength(1);
+  });
+
   it('lists the provider that provider.add just created without its secret', async () => {
     const h = harness();
 

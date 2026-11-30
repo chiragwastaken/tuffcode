@@ -197,12 +197,13 @@ export function classifyExtraTool(
     if (mode === 'read-only') return 'deny';
     return mode === 'ask' || mode === 'accept-edits' ? 'approve' : 'allow';
   }
-  const action = typeof args.action === 'string' ? args.action : '';
+  // Normalize before comparing: the runner trims, so a trailing space must not make a
+  // write look like an unknown action the classifier waves through. Unknown actions,
+  // including a case variant, deny for every extra tool; the runner's own error is a
+  // tool result, never a way around the permission ladder.
+  const action = typeof args.action === 'string' ? args.action.trim() : '';
   if (ACTIONLESS_EXTRA_TOOLS[name] !== true && !EXTRA_TOOL_ACTIONS[name].includes(action)) {
-    // The config runner answers an unknown action with the valid list; a denial here
-    // would report a permission error and send the model hunting for the wrong cause.
-    // No unknown action can write, because the runner validates before it touches a row.
-    return name === 'config' ? 'allow' : 'deny';
+    return 'deny';
   }
   // Reading the configured providers and servers changes nothing, so it never asks.
   if (name === 'config' && action === 'list') return 'allow';

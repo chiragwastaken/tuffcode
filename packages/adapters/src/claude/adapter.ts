@@ -15,7 +15,7 @@ import {
 } from '@tuffcode/contracts';
 import { TOOL_NAMES, type ToolName } from '@tuffcode/prompt';
 import { newId } from '@tuffcode/shared';
-import { classifyTool } from '../openai/tools.js';
+import { classifyExtraTool, classifyTool } from '../openai/tools.js';
 import { redactToolInput } from '../redact.js';
 import {
   availableToolOptions,
@@ -250,31 +250,37 @@ class ClaudeAdapter implements AdapterSession {
             // refuses whatever the profile says.
             const mapped = claudeHarnessToolName(toolName);
             if (ctx.toolProfile !== undefined && mapped !== null) {
-              const verdict = profileAllows(mapped, input, ctx.toolProfile, ctx.cwd);
+              // WebSearch is a read-only search, so the profile sees it as read.
+              const profileName = mapped === 'web_search' ? 'read' : mapped;
+              const verdict = profileAllows(profileName, input, ctx.toolProfile, ctx.cwd);
               if (!verdict.allowed) {
                 return Promise.resolve({ behavior: 'deny' as const, message: verdict.reason });
               }
             }
             // Tuffcode's own tools use their classifier. A profile-checked vendor
-            // built-in uses the harness classifier, so Write, Edit and Bash follow the
-            // same mode ladder as the other runtimes.
+            // built-in uses the harness classifier, so Write, Edit, Bash, WebFetch and
+            // WebSearch follow the same mode ladder as the other runtimes.
             let decision = classifyTuffcodeTool(toolName, input, ctx.permissionMode);
-            if (
-              decision === null &&
-              ctx.toolProfile !== undefined &&
-              mapped !== null &&
-              (TOOL_NAMES as readonly string[]).includes(mapped)
-            ) {
-              decision = classifyTool(mapped as ToolName, input, ctx.permissionMode);
+            if (decision === null && ctx.toolProfile !== undefined && mapped !== null) {
+              if (mapped === 'web_search') {
+                decision =
+                  ctx.permissionMode === 'read-only' || ctx.permissionMode === 'full-auto'
+                    ? 'allow'
+                    : 'approve';
+              } else if (mapped === 'web_fetch') {
+                decision = classifyExtraTool(mapped, input, ctx.permissionMode);
+              } else if ((TOOL_NAMES as readonly string[]).includes(mapped)) {
+                decision = classifyTool(mapped as ToolName, input, ctx.permissionMode);
+              }
             }
             if (decision === null) {
-              // An unmapped vendor MCP tool has no Tuffcode classifier. A child has no
-              // approval surface, so ask fails closed and the parent's other modes run.
+              // An unmapped vendor tool has no Tuffcode classifier. A child never
+              // allows it in a restricting mode; only full-auto is unrestricted.
               if (ctx.toolProfile !== undefined) {
-                if (ctx.permissionMode === 'ask') {
+                if (ctx.permissionMode !== 'full-auto') {
                   return Promise.resolve({
                     behavior: 'deny' as const,
-                    message: `${toolName} requires approval in ask mode, but a subagent turn has no approval surface`,
+                    message: `${toolName} is an unmapped vendor tool, so a subagent cannot run it in ${ctx.permissionMode} mode (see #535)`,
                   });
                 }
                 return Promise.resolve({ behavior: 'allow' as const });

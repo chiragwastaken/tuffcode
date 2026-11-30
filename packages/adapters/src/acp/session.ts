@@ -134,6 +134,26 @@ function supportsAcpMcp(capabilities: AgentCapabilities | undefined): boolean {
   return mcp?.['acp'] === true;
 }
 
+/** The harness tool a child profile should be asked about, by ACP tool kind. */
+function childProfileName(kind: string | null | undefined): string | null {
+  switch (kind) {
+    case 'edit':
+    case 'delete':
+    case 'move':
+      return 'edit';
+    case 'execute':
+      return 'bash';
+    case 'fetch':
+      return 'web_fetch';
+    case 'read':
+    case 'search':
+    case 'think':
+      return 'read';
+    default:
+      return null;
+  }
+}
+
 /** One spec as an MCP `tools/list` result shows it. */
 function toolDefinition(spec: TuffcodeToolSpec): Record<string, unknown> {
   return {
@@ -375,29 +395,67 @@ class AcpSession implements AdapterSession {
     this.active?.queue.push({ kind: 'update', update });
   }
 
+  /** A permission decision as an ACP response, with an optional reason in `_meta`. */
+  private permissionResponse(
+    request: RequestPermissionRequest,
+    choice: 'allow' | 'deny',
+    reason?: string,
+  ): RequestPermissionResponse {
+    const option = choosePermissionOption(request.options, choice);
+    const outcome = option
+      ? ({ outcome: 'selected', optionId: option.optionId } as const)
+      : ({ outcome: 'cancelled' } as const);
+    return reason === undefined ? { outcome } : { outcome, _meta: { reason } };
+  }
+
   async onPermissionRequest(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     const turn = this.active;
     if (!turn || request.sessionId !== this.sessionId) {
       return { outcome: { outcome: 'cancelled' } };
     }
-    const verdict = decidePermission(turn.ctx.permissionMode, request.toolCall.kind);
-    if (verdict !== 'ask') {
-      const option = choosePermissionOption(
-        request.options,
-        verdict === 'allow' ? 'allow' : 'deny',
+    const { ctx } = turn;
+    const verdict = decidePermission(ctx.permissionMode, request.toolCall.kind);
+    if (ctx.toolProfile !== undefined) {
+      // A child gets the same rule as its MCP tool calls: profile first, then the
+      // effect mapping, and never an approval event nothing can answer.
+      const raw = request.toolCall.rawInput;
+      const input =
+        typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : {};
+      const profileName = childProfileName(request.toolCall.kind);
+      if (profileName !== null) {
+        const allowed = profileAllows(profileName, input, ctx.toolProfile, ctx.cwd);
+        if (!allowed.allowed) {
+          return this.permissionResponse(request, 'deny', allowed.reason);
+        }
+      }
+      const displayName =
+        request.toolCall.name ?? request.toolCall.title ?? request.toolCall.kind ?? 'tool';
+      const effectName =
+        profileName === 'edit' ? 'edit' : displayName;
+      const resolved = resolveChildApproval(
+        verdict === 'ask' ? 'approve' : verdict,
+        ctx.permissionMode,
+        effectName,
       );
-      return option
-        ? { outcome: { outcome: 'selected', optionId: option.optionId } }
-        : { outcome: { outcome: 'cancelled' } };
+      if (resolved.decision === 'deny') {
+        return this.permissionResponse(
+          request,
+          'deny',
+          resolved.reason ?? `tool is not allowed in ${ctx.permissionMode} mode`,
+        );
+      }
+      return this.permissionResponse(request, 'allow');
+    }
+    if (verdict !== 'ask') {
+      return this.permissionResponse(request, verdict === 'allow' ? 'allow' : 'deny');
     }
 
     const approvalId = `appr_${randomBytes(8).toString('hex')}`;
     const event = translatePermissionRequest(request, turn.turnId, approvalId);
     const choice = await this.askApproval(turn, event as Extract<AdapterEvent, { type: 'approval.requested' }>);
-    const option = choosePermissionOption(request.options, choice);
-    return option
-      ? { outcome: { outcome: 'selected', optionId: option.optionId } }
-      : { outcome: { outcome: 'cancelled' } };
+    return this.permissionResponse(request, choice === 'deny' ? 'deny' : 'allow');
   }
 
   approve(approvalId: string, decision: ApprovalChoice): void {

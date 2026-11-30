@@ -1034,14 +1034,20 @@ describe('classifyExtraTool', () => {
     expect(classifyExtraTool('mcp', { action: 'call' }, 'accept-edits')).toBe('approve');
   });
 
-  it('denies an unknown or missing action for mcp and memory but lets config report it', () => {
+  it('denies an unknown or missing action for every extra tool', () => {
     for (const mode of MODES) {
       expect(classifyExtraTool('mcp', { action: 'destroy' }, mode)).toBe('deny');
       expect(classifyExtraTool('memory', {}, mode)).toBe('deny');
-      // The config runner names the valid actions; a denial here would read as a
-      // permission error and send the model hunting for the wrong cause.
-      expect(classifyExtraTool('config', { action: 'provider.delete' }, mode)).toBe('allow');
+      expect(classifyExtraTool('config', { action: 'provider.delete' }, mode)).toBe('deny');
+      expect(classifyExtraTool('config', { action: 'Provider.Add' }, mode)).toBe('deny');
     }
+  });
+
+  it('trims a config action before classifying it', () => {
+    expect(classifyExtraTool('config', { action: 'provider.add ' }, 'read-only')).toBe('deny');
+    expect(classifyExtraTool('config', { action: 'provider.add' }, 'read-only')).toBe('deny');
+    expect(classifyExtraTool('config', { action: 'provider.add ' }, 'full-auto')).toBe('approve');
+    expect(classifyExtraTool('config', { action: 'provider.add' }, 'full-auto')).toBe('approve');
   });
 });
 

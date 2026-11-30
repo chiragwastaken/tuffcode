@@ -527,6 +527,11 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
 
   async function configAction(args: Record<string, unknown>): Promise<string> {
     const action = requireString(args, 'action');
+    if (!(CONFIG_ACTIONS as readonly string[]).includes(action)) {
+      throw new Error(
+        `unknown config action: ${action} (valid actions: ${CONFIG_ACTIONS.join(', ')})`,
+      );
+    }
     switch (action) {
       case 'list':
         return configList();
@@ -564,7 +569,7 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
           case 'config': {
             const result = await configAction(args);
             // A config write can change what the palette lists; a read must stay quiet.
-            if (args['action'] !== 'list') emitDiscovery();
+            if (String(args['action'] ?? '').trim() !== 'list') emitDiscovery();
             return result;
           }
           case 'todo': {

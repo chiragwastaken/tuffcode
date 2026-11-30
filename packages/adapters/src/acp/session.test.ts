@@ -45,6 +45,7 @@ interface Observed {
   newSession: NewSessionRequest | null;
   promptBlocks: ContentBlock[] | null;
   permissionOutcome: RequestPermissionResponse['outcome'] | null;
+  permissionResponse: RequestPermissionResponse | null;
   cancelled: boolean;
   readonly mcpOutcomes: unknown[];
   readonly promptStarted: Promise<void>;
@@ -61,6 +62,7 @@ function createObserved(): Observed {
     newSession: null,
     promptBlocks: null,
     permissionOutcome: null,
+    permissionResponse: null,
     cancelled: false,
     mcpOutcomes: [],
     promptStarted,
@@ -113,6 +115,7 @@ function createFakeAgent(script: FakeScript, observed: Observed) {
           options: script.permission.options,
         });
         observed.permissionOutcome = response.outcome;
+        observed.permissionResponse = response;
       }
       if (script.mcp !== undefined) {
         const declaration = observed.newSession?.mcpServers?.[0] as
@@ -730,6 +733,80 @@ describe('ACP adapter session over an in-process fake agent', () => {
       turnId: 'turn-1',
       reason: 'complete',
     });
+  });
+
+  it('denies a worker execute permission request in accept-edits with the child limitation', async () => {
+    const { session, observed } = await openFakeSession({
+      permission: {
+        toolCall: {
+          toolCallId: 'call-exec',
+          title: 'Run tests',
+          name: 'bash',
+          kind: 'execute',
+          rawInput: { command: 'pnpm test' },
+        },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      },
+    });
+
+    const events = await collect(
+      session.send(
+        'hello',
+        turnContext({
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+      ),
+    );
+
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+    expect(observed.permissionOutcome).toEqual({
+      outcome: 'selected',
+      optionId: 'reject-once',
+    });
+    const reason =
+      (observed.permissionResponse?._meta as { reason?: string } | undefined)?.reason ?? '';
+    expect(reason).toContain('#535');
+    expect(reason).toContain('execute');
+    expect(reason).toContain('accept-edits');
+  });
+
+  it('denies a worker execute permission request in ask mode with the child limitation', async () => {
+    const { session, observed } = await openFakeSession({
+      permission: {
+        toolCall: {
+          toolCallId: 'call-exec',
+          title: 'Run tests',
+          name: 'bash',
+          kind: 'execute',
+          rawInput: { command: 'pnpm test' },
+        },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      },
+    });
+
+    const events = await collect(
+      session.send(
+        'hello',
+        turnContext({ permissionMode: 'ask', toolProfile: SUBAGENT_TOOL_PROFILES.worker }),
+      ),
+    );
+
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+    expect(observed.permissionOutcome).toEqual({
+      outcome: 'selected',
+      optionId: 'reject-once',
+    });
+    const reason =
+      (observed.permissionResponse?._meta as { reason?: string } | undefined)?.reason ?? '';
+    expect(reason).toContain('#535');
+    expect(reason).toContain('ask mode');
   });
 
   it('auto-allows in full-auto mode without asking', async () => {
