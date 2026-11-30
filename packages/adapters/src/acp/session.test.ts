@@ -10,7 +10,14 @@ import {
   type SessionUpdate,
   type ToolCallUpdate,
 } from '@agentclientprotocol/sdk/unstable';
-import type { AdapterDeps, AdapterEvent, AdapterLogger, TurnContext } from '@tuffcode/contracts';
+import type {
+  AdapterDeps,
+  AdapterEvent,
+  AdapterLogger,
+  AdapterSession,
+  ApprovalChoice,
+  TurnContext,
+} from '@tuffcode/contracts';
 import { tuffcodeToolSpecs } from '../tuffcode-tool-specs.js';
 import { openAcpSession, type AcpSessionOptions } from './session.js';
 
@@ -195,6 +202,23 @@ async function collect(iterable: AsyncIterable<AdapterEvent>): Promise<AdapterEv
   return events;
 }
 
+/** Drives a turn and answers every approval with the same choice. */
+async function collectWithApproval(
+  session: AdapterSession,
+  text: string,
+  ctx: TurnContext,
+  choice: ApprovalChoice,
+): Promise<AdapterEvent[]> {
+  const events: AdapterEvent[] = [];
+  for await (const event of session.send(text, ctx)) {
+    events.push(event);
+    if (event.type === 'approval.requested') {
+      session.approve(event.approvalId, choice);
+    }
+  }
+  return events;
+}
+
 describe('ACP adapter session over an in-process fake agent', () => {
   it('creates a session with the turn cwd and streams mapped events', async () => {
     const { session, observed } = await openFakeSession({
@@ -244,9 +268,31 @@ describe('ACP adapter session over an in-process fake agent', () => {
     expect(session.id).toBe('sess-1');
   });
 
-  it('serves the config tool over ACP MCP and routes provider.add to the service', async () => {
-    const calls: { name: string; args: Record<string, unknown> }[] = [];
-    const deps: AdapterDeps = {
+  function configToolScript(): FakeScript {
+    return {
+      advertiseAcpMcp: true,
+      mcp: [
+        { method: 'tools/list' },
+        {
+          method: 'tools/call',
+          params: {
+            name: 'config',
+            arguments: {
+              action: 'provider.add',
+              kind: 'openai',
+              label: 'Local',
+              baseUrl: 'http://127.0.0.1:1234/v1',
+              model: 'local-model',
+              secret: 'sk-test',
+            },
+          },
+        },
+      ],
+    };
+  }
+
+  function configToolDeps(calls: { name: string; args: Record<string, unknown> }[]): AdapterDeps {
+    return {
       logger: createLogger(),
       resolveCommand: async () => null,
       env: {},
@@ -255,31 +301,22 @@ describe('ACP adapter session over an in-process fake agent', () => {
         return `configured ${String(args.action)}`;
       },
     };
+  }
+
+  it('serves the config tool over ACP MCP and runs provider.add after approval', async () => {
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
+    const deps = configToolDeps(calls);
     const { session, observed } = await openFakeSession(
-      {
-        advertiseAcpMcp: true,
-        mcp: [
-          { method: 'tools/list' },
-          {
-            method: 'tools/call',
-            params: {
-              name: 'config',
-              arguments: {
-                action: 'provider.add',
-                kind: 'openai',
-                label: 'Local',
-                baseUrl: 'http://127.0.0.1:1234/v1',
-                model: 'local-model',
-                secret: 'sk-test',
-              },
-            },
-          },
-        ],
-      },
+      configToolScript(),
       (ctx) => tuffcodeToolSpecs(deps, ctx),
     );
 
-    await collect(session.send('hello', turnContext({ threadId: 'thr_1' })));
+    const events = await collectWithApproval(
+      session,
+      'hello',
+      turnContext({ threadId: 'thr_1' }),
+      'allow',
+    );
 
     expect(observed.newSession?.mcpServers).toHaveLength(1);
     expect(session.serverTools.extra).toBe(true);
@@ -291,10 +328,16 @@ describe('ACP adapter session over an in-process fake agent', () => {
     expect(listed.result.tools.find((tool) => tool.name === 'config')?.inputSchema.type).toBe(
       'object',
     );
+    expect(events.find((event) => event.type === 'approval.requested')).toMatchObject({
+      type: 'approval.requested',
+      name: 'config',
+      input: expect.objectContaining({ action: 'provider.add' }),
+    });
 
     const called = observed.mcpOutcomes[1] as {
-      result: { content: { type: string; text: string }[] };
+      result: { content: { type: string; text: string }[]; isError?: boolean };
     };
+    expect(called.result.isError).toBeUndefined();
     expect(called.result.content).toEqual([{ type: 'text', text: 'configured provider.add' }]);
     expect(calls).toEqual([
       {
@@ -309,6 +352,53 @@ describe('ACP adapter session over an in-process fake agent', () => {
         }),
       },
     ]);
+  });
+
+  it('refuses a config tool call in read-only mode without asking or running it', async () => {
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
+    const deps = configToolDeps(calls);
+    const { session, observed } = await openFakeSession(
+      configToolScript(),
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    const events = await collect(
+      session.send('hello', turnContext({ threadId: 'thr_1', permissionMode: 'read-only' })),
+    );
+
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+    const called = observed.mcpOutcomes[1] as {
+      result: { content: { type: string; text: string }[]; isError?: boolean };
+    };
+    expect(called.result.isError).toBe(true);
+    expect(called.result.content).toEqual([
+      { type: 'text', text: 'tool is not allowed in read-only mode' },
+    ]);
+    expect(calls).toEqual([]);
+  });
+
+  it('requires approval in ask mode and does not run a denied config call', async () => {
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
+    const deps = configToolDeps(calls);
+    const { session, observed } = await openFakeSession(
+      configToolScript(),
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    const events = await collectWithApproval(
+      session,
+      'hello',
+      turnContext({ threadId: 'thr_1', permissionMode: 'ask' }),
+      'deny',
+    );
+
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(true);
+    const called = observed.mcpOutcomes[1] as {
+      result: { content: { type: string; text: string }[]; isError?: boolean };
+    };
+    expect(called.result.isError).toBe(true);
+    expect(called.result.content).toEqual([{ type: 'text', text: 'denied by user' }]);
+    expect(calls).toEqual([]);
   });
 
   it('sends the system prompt only when the agent advertises support', async () => {

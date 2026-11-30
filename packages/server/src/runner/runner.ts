@@ -11,6 +11,7 @@ import {
   type Thread,
   type ThreadStatus,
   type TurnContext,
+  type TurnToolOptions,
 } from '@tuffcode/contracts';
 import { newId, resolveWithin, type Logger } from '@tuffcode/shared';
 import { persistAttachments, readStoredAttachment } from '../attachments/store.js';
@@ -61,6 +62,8 @@ export interface Runner {
   disposeAll(): Promise<void>;
   recoverOrphanedRuns(): void;
   listActive(): ActiveRunInfo[];
+  /** Server tools the cached session can execute, or undefined when none is cached. */
+  serverToolsFor(threadId: string): TurnToolOptions | undefined;
 }
 
 interface CachedSession {
@@ -1118,5 +1121,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         turnId: run.turnId,
         adapterKey: run.adapterKey,
       })),
+
+    serverToolsFor: (threadId) => sessions.get(threadId)?.session.serverTools,
   };
 }

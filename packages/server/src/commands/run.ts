@@ -12,7 +12,7 @@ import { notFound } from '../errors.js';
 import type { EventBus } from '../events.js';
 import { planPrompt } from '../prompt/service.js';
 import type { Runner } from '../runner/runner.js';
-import { turnToolPolicyFor } from '../runner/turn-options.js';
+import { offeredToolOptions, turnToolPolicyFor } from '../runner/turn-options.js';
 import { discoverSkills } from '../skills/discover.js';
 import { pluginCommandDirs, pluginSkillRoots } from '../skills/roots.js';
 import type { Subagents } from '../subagents/types.js';
@@ -32,7 +32,7 @@ export interface CommandRunDeps {
   council?: Council;
   subagents?: Subagents;
   /** Drops the cached adapter session so clear and compact really free context. */
-  runner?: Pick<Runner, 'disposeThread'>;
+  runner?: Pick<Runner, 'disposeThread' | 'serverToolsFor'>;
   /** Re-reads live configuration and returns the summary line `/reload` prints. */
   reload?: (projectId: string) => Promise<string>;
   onWarning?: (message: string) => void;
@@ -66,12 +66,14 @@ function previewPrompt(
   message: string,
 ): PromptPreview {
   const settings = deps.repos.settings.get();
+  const policy = turnToolPolicyFor(deps.repos, thread, settings).toolOptions;
+  const serverTools = deps.runner?.serverToolsFor(thread.id);
   const { assembly } = planPrompt(deps.repos, {
     thread,
     project,
     message,
     settings,
-    toolOptions: turnToolPolicyFor(deps.repos, thread, settings).toolOptions,
+    toolOptions: serverTools === undefined ? policy : offeredToolOptions(policy, serverTools),
   });
   return { sections: assembly.sections, total: assembly.total };
 }

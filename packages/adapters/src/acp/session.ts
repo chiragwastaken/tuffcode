@@ -28,7 +28,11 @@ import type {
   TurnContext,
   TurnToolOptions,
 } from '@tuffcode/contracts';
+import { SUBAGENT_TOOL_NAME } from '@tuffcode/prompt';
 import { z } from 'zod';
+import { isExtraToolName } from '../extra-tools.js';
+import { classifyExtraTool, classifySubagentTool } from '../openai/tools.js';
+import { redactToolInput } from '../redact.js';
 import {
   TUFFCODE_SERVER_NAME,
   type TuffcodeToolSpec,
@@ -233,15 +237,28 @@ class AcpSession implements AdapterSession {
       return { result: { resultType: 'complete', tools: specs.map(toolDefinition) } };
     }
     if (operation.method === 'tools/call') {
-      return this.callMcpTool(specs, operation.params);
+      return this.callMcpTool(specs, operation.params, ctx, operation.requestId);
     }
     return { error: { code: -32601, message: `method not supported: ${operation.method}` } };
   };
+
+  /** A tool failure the agent reads as text, never a transport error. */
+  private toolError(text: string): McpOutcome {
+    return {
+      result: {
+        resultType: 'complete',
+        content: [{ type: 'text', text }],
+        isError: true,
+      },
+    };
+  }
 
   /** Runs one tool call in this process, through the same specs the harness uses. */
   private async callMcpTool(
     specs: readonly TuffcodeToolSpec[],
     params: Record<string, unknown> | undefined,
+    ctx: TurnContext | null,
+    requestId: string,
   ): Promise<McpOutcome> {
     const name = params?.['name'];
     if (typeof name !== 'string') {
@@ -251,11 +268,48 @@ class AcpSession implements AdapterSession {
     if (spec === undefined) {
       return { error: { code: -32602, message: `unknown tool: ${name}` } };
     }
+    if (ctx === null) {
+      return this.toolError('no active turn for this tool call');
+    }
     const raw = params?.['arguments'];
     const args =
       typeof raw === 'object' && raw !== null && !Array.isArray(raw)
         ? (raw as Record<string, unknown>)
         : {};
+    // The same ladder the native loops enforce: a child's profile is final, and every
+    // other call is classified by the turn's permission mode before it can run.
+    const decision =
+      ctx.toolProfile !== undefined
+        ? 'allow'
+        : name === SUBAGENT_TOOL_NAME
+          ? classifySubagentTool(ctx.permissionMode, args)
+          : isExtraToolName(name)
+            ? classifyExtraTool(name, args, ctx.permissionMode)
+            : 'deny';
+    if (decision === 'deny') {
+      return this.toolError(`tool is not allowed in ${ctx.permissionMode} mode`);
+    }
+    if (decision === 'approve') {
+      const turn = this.active;
+      if (turn === null) {
+        return this.toolError('approval is not available outside a turn');
+      }
+      const approvalId = `apr_${randomBytes(8).toString('hex')}`;
+      const choice = await this.askApproval(turn, {
+        type: 'approval.requested',
+        turnId: ctx.turnId,
+        approvalId,
+        toolCallId: requestId,
+        name,
+        input: redactToolInput(args),
+      });
+      if (ctx.signal.aborted) {
+        return this.toolError('[interrupted]');
+      }
+      if (choice === 'deny') {
+        return this.toolError('denied by user');
+      }
+    }
     const result = await spec.run(args);
     return {
       result: {
@@ -264,6 +318,18 @@ class AcpSession implements AdapterSession {
         ...(result.isError === true ? { isError: true } : {}),
       },
     };
+  }
+
+  /** Queues one approval event and waits for the matching `approve` call. */
+  private askApproval(
+    turn: ActiveTurn,
+    event: Extract<AdapterEvent, { type: 'approval.requested' }>,
+  ): Promise<ApprovalChoice> {
+    const decision = new Promise<ApprovalChoice>((resolve) => {
+      turn.approvals.set(event.approvalId, resolve);
+    });
+    turn.queue.push({ kind: 'approval', event });
+    return decision;
   }
 
   attach(connection: ClientConnection): void {
@@ -311,11 +377,7 @@ class AcpSession implements AdapterSession {
 
     const approvalId = `appr_${randomBytes(8).toString('hex')}`;
     const event = translatePermissionRequest(request, turn.turnId, approvalId);
-    const decision = new Promise<ApprovalChoice>((resolve) => {
-      turn.approvals.set(approvalId, resolve);
-    });
-    turn.queue.push({ kind: 'approval', event });
-    const choice = await decision;
+    const choice = await this.askApproval(turn, event as Extract<AdapterEvent, { type: 'approval.requested' }>);
     const option = choosePermissionOption(request.options, choice);
     return option
       ? { outcome: { outcome: 'selected', optionId: option.optionId } }

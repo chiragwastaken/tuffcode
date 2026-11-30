@@ -222,8 +222,8 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   });
 
   register(createRunnerHandlers({ runner: deps.runner }));
-  register(createPromptHandlers({ repos: deps.repos }));
-  register(createContextHandlers({ repos: deps.repos }));
+  register(createPromptHandlers({ repos: deps.repos, runner: deps.runner }));
+  register(createContextHandlers({ repos: deps.repos, runner: deps.runner }));
   register(createProviderHandlers({ providers: deps.providers }));
   register(createCommentHandlers({ repos: deps.repos }));
   register(createBrainRpcHandlers(deps.brain));

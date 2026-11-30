@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { TurnToolOptions } from '@tuffcode/contracts';
 import type { PromptSection } from '@tuffcode/prompt';
 import {
   BASE_SYSTEM_PROMPT,
@@ -31,6 +32,37 @@ interface PreviewResult {
 
 function preview(ctx: TestContext, message: string): PreviewResult {
   const handler = createPromptHandlers({ repos: ctx.repos }).get('prompt.preview');
+  if (handler === undefined) throw new Error('prompt.preview is not registered');
+  return handler({ threadId: 'thr_p', message }) as PreviewResult;
+}
+
+const NO_SERVER_TOOLS: TurnToolOptions = {
+  subagent: false,
+  extra: false,
+  todo: false,
+  skill: false,
+  webFetch: false,
+  mcp: false,
+};
+
+const ALL_SERVER_TOOLS: TurnToolOptions = {
+  subagent: true,
+  extra: true,
+  todo: true,
+  skill: true,
+  webFetch: true,
+  mcp: true,
+};
+
+function previewWithServerTools(
+  ctx: TestContext,
+  message: string,
+  serverTools: TurnToolOptions,
+): PreviewResult {
+  const handler = createPromptHandlers({
+    repos: ctx.repos,
+    runner: { serverToolsFor: () => serverTools },
+  }).get('prompt.preview');
   if (handler === undefined) throw new Error('prompt.preview is not registered');
   return handler({ threadId: 'thr_p', message }) as PreviewResult;
 }
@@ -243,6 +275,20 @@ describe('prompt planning', () => {
     });
     expect(withTool.assembly.systemPrompt).toContain('### Skill: edit-tuffcode');
     expect(withTool.assembly.systemPrompt).toContain('`config` tool');
+  });
+
+  it('previews the cached session tools, not just the policy', () => {
+    const ctx = setup();
+    const message = 'add this MCP server with this token';
+
+    const codex = previewWithServerTools(ctx, message, NO_SERVER_TOOLS);
+    expect(codex.sections.some((section) => section.name === 'skills')).toBe(false);
+    expect(codex.sections.find((section) => section.name === 'available-skills')).toBeUndefined();
+
+    const claude = previewWithServerTools(ctx, message, ALL_SERVER_TOOLS);
+    const skills = claude.sections.find((section) => section.name === 'skills');
+    expect(skills?.text).toContain('### Skill: edit-tuffcode');
+    expect(skills?.text).toContain('`config` tool');
   });
 
   it('reports the injected brain ids and their reasons', () => {
