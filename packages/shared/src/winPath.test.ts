@@ -78,6 +78,8 @@ describe('resolveWithin', () => {
   });
 
   it('throws on escape attempts', () => {
+    // A backslash is a separator only on win32. On posix it is an ordinary filename
+    // character, so `..\escape.txt` names a child of `root` and stays inside it.
     if (isWindows) {
       expect(() => resolveWithin(root, '..\\escape.txt')).toThrow(/escapes root/);
     } else {
