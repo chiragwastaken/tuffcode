@@ -17,6 +17,7 @@ import {
   runWithRetry,
   statusClass,
   type AttemptResult,
+  type RequestCallContext,
   type RetryFailure,
 } from '../retry.js';
 
@@ -161,6 +162,8 @@ export function adaptiveEffort(model: string, effort: string | undefined): strin
 export type FetchFn = (input: string, init: RequestInit) => Promise<Response>;
 
 export interface AnthropicClientConfig {
+  /** The provider row this client speaks for; absent only in direct construction. */
+  providerId?: string;
   baseUrl: string;
   headers: Record<string, string>;
   secret: string;
@@ -181,6 +184,7 @@ export interface MessagesStreamer {
     request: AnthropicRequestBody,
     signal: AbortSignal,
     budget?: TurnRetryBudget,
+    context?: RequestCallContext,
   ): Promise<ReadableStream<Uint8Array>>;
 }
 
@@ -247,6 +251,7 @@ export function readAnthropicConfig(provider: ProviderConfig): AnthropicClientCo
       : undefined;
 
   return {
+    providerId: provider.id,
     baseUrl: normalizeBaseUrl(provider.config.baseUrl),
     headers,
     secret,
@@ -355,7 +360,7 @@ function failureFor(response: Response, excerpt: string): RetryFailure {
     retryable,
     className: statusClass(status),
     ...(asked !== null ? { retryAfterMs: asked } : {}),
-    logFields: { status },
+    status,
     terminal: (attempts) =>
       new AnthropicRequestError(
         attempts > 1 ? message + ' after ' + attemptCount(attempts) : message,
@@ -385,6 +390,7 @@ export class AnthropicClient implements MessagesStreamer {
     request: AnthropicRequestBody,
     signal: AbortSignal,
     budget: TurnRetryBudget = new RetryBudget(),
+    context: RequestCallContext = {},
   ): Promise<ReadableStream<Uint8Array>> {
     return runWithRetry(
       {
@@ -392,6 +398,13 @@ export class AnthropicClient implements MessagesStreamer {
         sleep: this.sleep,
         logger: this.logger,
         label: 'anthropic',
+        context: {
+          providerId: this.config.providerId ?? null,
+          model: request.model,
+          turnId: context.turnId ?? null,
+          threadId: context.threadId ?? null,
+          requestKind: context.requestKind ?? 'turn',
+        },
         random: this.random,
       },
       async (): Promise<AttemptResult<ReadableStream<Uint8Array>>> => {
@@ -415,6 +428,7 @@ export class AnthropicClient implements MessagesStreamer {
             failure: {
               retryable: true,
               className: classified.className,
+              status: 0,
               terminal: (attempts) =>
                 new AnthropicRequestError(
                   label + ' after ' + attemptCount(attempts),
@@ -432,6 +446,7 @@ export class AnthropicClient implements MessagesStreamer {
               failure: {
                 retryable: true,
                 className: 'protocol',
+                status: response.status,
                 terminal: (attempts) =>
                   new AnthropicRequestError(
                     'response has no body after ' + attemptCount(attempts),

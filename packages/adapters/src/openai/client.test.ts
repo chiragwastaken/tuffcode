@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { AdapterUnavailableError, type ProviderConfig } from '@tuffcode/contracts';
+import {
+  AdapterUnavailableError,
+  type AdapterLogger,
+  type ProviderConfig,
+} from '@tuffcode/contracts';
 import {
   OpenAIClient,
   OpenAIRequestError,
@@ -21,6 +25,26 @@ const TOKEN_FIELD_ERROR =
   '"code":"unsupported_parameter"}}';
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
+
+interface LogLine {
+  level: string;
+  msg: string;
+  fields: Record<string, unknown>;
+}
+
+function recordingLogger(lines: LogLine[]): AdapterLogger {
+  const record =
+    (level: string) =>
+    (msg: string, fields?: Record<string, unknown>): void => {
+      lines.push({ level, msg, fields: fields ?? {} });
+    };
+  return {
+    debug: record('debug'),
+    info: record('info'),
+    warn: record('warn'),
+    error: record('error'),
+  };
+}
 
 function response(status: number, body = '', headers: Record<string, string> = {}): Response {
   return new Response(body, { status, headers });
@@ -353,6 +377,98 @@ describe('OpenAIClient', () => {
     expect(calls).toBe(10);
   });
 
+  it('logs one structured line for a retried attempt', async () => {
+    const lines: LogLine[] = [];
+    let calls = 0;
+    const client = new OpenAIClient(
+      {
+        providerId: 'prov-openai',
+        baseUrl: 'http://x/v1',
+        headers: {},
+        secret: 'sk-secret-value',
+      },
+      {
+        fetchFn: async () => {
+          calls += 1;
+          return calls === 1 ? response(500, 'boom') : response(200);
+        },
+        sleep: async () => {},
+        logger: recordingLogger(lines),
+        random: () => 1,
+      },
+    );
+
+    await client.stream(request, new AbortController().signal, new RetryBudget(3), {
+      turnId: 'turn_1',
+      threadId: 'thr_1',
+      requestKind: 'turn',
+    });
+
+    expect(lines).toHaveLength(1);
+    const line = lines[0];
+    expect(line?.level).toBe('warn');
+    expect(line?.msg).toBe('openai request attempt failed');
+    expect(line?.fields).toMatchObject({
+      providerId: 'prov-openai',
+      model: 'test-model',
+      turnId: 'turn_1',
+      threadId: 'thr_1',
+      requestKind: 'turn',
+      attempt: 1,
+      maxAttempts: 3,
+      errorClass: 'server_error',
+      status: 500,
+      retryAfterMs: null,
+      delayMs: 500,
+    });
+    expect(typeof line?.fields.elapsedMs).toBe('number');
+    expect(JSON.stringify(lines)).not.toContain('sk-secret-value');
+  });
+
+  it('logs a terminal line naming the attempt count on a failed call', async () => {
+    const lines: LogLine[] = [];
+    const client = new OpenAIClient(
+      {
+        providerId: 'prov-openai',
+        baseUrl: 'http://x/v1',
+        headers: {},
+        secret: null,
+      },
+      {
+        fetchFn: async () => response(502),
+        sleep: async () => {},
+        logger: recordingLogger(lines),
+        random: () => 1,
+      },
+    );
+
+    await expect(
+      client.stream(request, new AbortController().signal, new RetryBudget(3), {
+        turnId: 'turn_1',
+        threadId: 'thr_1',
+        requestKind: 'turn',
+      }),
+    ).rejects.toMatchObject({ status: 502 });
+
+    const attempts = lines.filter((line) => line.msg === 'openai request attempt failed');
+    expect(attempts.map((line) => line.fields.attempt)).toEqual([1, 2, 3]);
+    expect(attempts.map((line) => line.fields.delayMs)).toEqual([500, 1000, null]);
+    const terminal = lines.at(-1);
+    expect(terminal?.level).toBe('error');
+    expect(terminal?.msg).toBe('openai request failed after 3 attempts');
+    expect(terminal?.fields).toMatchObject({
+      providerId: 'prov-openai',
+      model: 'test-model',
+      turnId: 'turn_1',
+      threadId: 'thr_1',
+      requestKind: 'turn',
+      attempts: 3,
+      maxAttempts: 3,
+      errorClass: 'server_error',
+      status: 502,
+    });
+  });
+
   it('retries a reset connection instead of throwing it out', async () => {
     let calls = 0;
     const client = new OpenAIClient(
@@ -415,9 +531,7 @@ describe('OpenAIClient', () => {
       {
         fetchFn: async () => {
           calls += 1;
-          return calls === 1
-            ? response(429, '', { 'retry-after': '2' })
-            : response(200);
+          return calls === 1 ? response(429, '', { 'retry-after': '2' }) : response(200);
         },
         sleep: async (ms) => {
           delays.push(ms);
@@ -514,9 +628,9 @@ describe('OpenAIClient', () => {
       },
     );
 
-    await expect(
-      client.stream(request, new AbortController().signal, budget),
-    ).rejects.toThrow('after 10 attempts');
+    await expect(client.stream(request, new AbortController().signal, budget)).rejects.toThrow(
+      'after 10 attempts',
+    );
     expect(calls).toBe(10);
     expect(budget.extraRetriesSpent).toBe(7);
 
