@@ -100,6 +100,7 @@ describe('createSecretStore', () => {
     const store = createSecretStore({
       filePath,
       backend: backendWith('gnome_libsecret', false),
+      platform: 'linux',
     });
 
     expect(store.available()).toBe(false);
@@ -193,45 +194,49 @@ describe('createSecretStore', () => {
     });
   });
 
-  it.each(platforms)(
-    'names the unavailable %s store, the fix, and the env way out',
-    (platform) => {
-      safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
-      safeStorageMock.getSelectedStorageBackend.mockReturnValue('gnome_libsecret');
-      const filePath = temporaryStorePath();
-      const store = createSecretStore({ filePath, platform });
-      const expected = platformDetail[platform];
+  it.each(platforms)('names the unavailable %s store, the fix, and the env way out', (platform) => {
+    safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
+    safeStorageMock.getSelectedStorageBackend.mockReturnValue('gnome_libsecret');
+    const filePath = temporaryStorePath();
+    const store = createSecretStore({
+      filePath,
+      platform,
+      backend: backendWith('gnome_libsecret', false),
+    });
+    const expected = platformDetail[platform];
 
-      expect(store.status()).toMatchObject({
-        mode: 'unavailable',
-        backend: 'gnome_libsecret',
-        encryptionAvailable: false,
-      });
-      expect(store.status().detail).toContain(expected.cause);
-      expect(store.status().detail).toContain(expected.remedy);
-      let message = '';
-      try {
-        store.write({ openai: 'sk-test' });
-      } catch (error) {
-        message = error instanceof Error ? error.message : String(error);
-      }
-      expect(message).toContain('cannot store keys');
-      expect(message).toContain(expected.cause);
-      expect(message).toContain(expected.remedy);
-      expect(message).toContain('gnome_libsecret');
-      expect(message).toContain('TUFFCODE_SECRETS_BACKEND=env');
-      expect(message).not.toContain('sk-test');
-      for (const other of platforms) {
-        if (other !== platform) expect(message).not.toContain(platformDetail[other].cause);
-      }
-      expect(existsSync(filePath)).toBe(false);
-    },
-  );
+    expect(store.status()).toMatchObject({
+      mode: 'unavailable',
+      backend: 'gnome_libsecret',
+      encryptionAvailable: false,
+    });
+    expect(store.status().detail).toContain(expected.cause);
+    expect(store.status().detail).toContain(expected.remedy);
+    let message = '';
+    try {
+      store.write({ openai: 'sk-test' });
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain('cannot store keys');
+    expect(message).toContain(expected.cause);
+    expect(message).toContain(expected.remedy);
+    expect(message).toContain('gnome_libsecret');
+    expect(message).toContain('TUFFCODE_SECRETS_BACKEND=env');
+    expect(message).not.toContain('sk-test');
+    for (const other of platforms) {
+      if (other !== platform) expect(message).not.toContain(platformDetail[other].cause);
+    }
+    expect(existsSync(filePath)).toBe(false);
+  });
 
   it('names the running platform store when no platform is injected', () => {
     safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
     safeStorageMock.getSelectedStorageBackend.mockReturnValue('gnome_libsecret');
-    const store = createSecretStore({ filePath: temporaryStorePath() });
+    const store = createSecretStore({
+      filePath: temporaryStorePath(),
+      backend: backendWith('gnome_libsecret', false),
+    });
     const expected =
       process.platform === 'linux' || process.platform === 'darwin'
         ? platformDetail[process.platform]
@@ -242,10 +247,15 @@ describe('createSecretStore', () => {
   });
 
   it('keeps the encryption result when the backend cannot be read', () => {
-    safeStorageMock.getSelectedStorageBackend.mockImplementation(() => {
-      throw new Error('not supported here');
+    const store = createSecretStore({
+      filePath: temporaryStorePath(),
+      backend: {
+        ...backendWith('gnome_libsecret'),
+        getSelectedStorageBackend: () => {
+          throw new Error('not supported here');
+        },
+      },
     });
-    const store = createSecretStore({ filePath: temporaryStorePath() });
 
     expect(store.status()).toMatchObject({
       mode: 'safeStorage',
@@ -256,10 +266,12 @@ describe('createSecretStore', () => {
 
   it('reports env mode even when the keyring is locked', () => {
     safeStorageMock.isEncryptionAvailable.mockReturnValue(false);
-    safeStorageMock.getSelectedStorageBackend.mockReturnValue('basic_text');
     process.env['TUFFCODE_SECRETS_BACKEND'] = 'env';
     try {
-      const store = createSecretStore({ filePath: temporaryStorePath() });
+      const store = createSecretStore({
+        filePath: temporaryStorePath(),
+        backend: backendWith('basic_text', false),
+      });
 
       expect(store.status()).toMatchObject({
         mode: 'env',
