@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { ndJsonStream, type Stream } from '@agentclientprotocol/sdk/unstable';
+import { killProcessTree, processTreeSpawnOptions, terminateProcessTree } from '@tuffcode/shared';
 
 export interface AcpProcessOptions {
   readonly command: string;
@@ -45,14 +46,14 @@ function childEnv(overrides: Record<string, string | undefined>): Record<string,
 }
 
 /**
- * Kills the agent process tree. Windows agents spawn grandchildren (`agy` runs a
- * Node child), so `taskkill /T` is used there; elsewhere SIGTERM then SIGKILL.
+ * Kills the agent process tree. Agents spawn grandchildren (`agy` runs a Node child), so
+ * the whole group is signalled. Windows has no group signal, so `taskkill /T` is used
+ * there; posix gets SIGTERM first and SIGKILL after the grace period.
  */
 function terminateChild(child: ChildProcessWithoutNullStreams): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
     return Promise.resolve();
   }
-  const pid = child.pid;
   return new Promise<void>((resolve) => {
     let settled = false;
     const finish = () => {
@@ -64,19 +65,14 @@ function terminateChild(child: ChildProcessWithoutNullStreams): Promise<void> {
     };
     child.once('exit', finish);
     if (process.platform === 'win32') {
-      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      killer.once('error', () => {
-        child.kill();
-      });
+      killProcessTree(child);
     } else {
-      child.kill('SIGTERM');
+      terminateProcessTree(child);
+      // Escalate even when the child already exited: an agent can trap SIGTERM and exit
+      // normally while a grandchild that ignores SIGTERM keeps running. The group kill
+      // tolerates ESRCH, and the direct signal handles a child that is already gone.
       setTimeout(() => {
-        if (child.exitCode === null) {
-          child.kill('SIGKILL');
-        }
+        killProcessTree(child);
       }, 2000).unref();
     }
     setTimeout(finish, 5000).unref();
@@ -97,6 +93,7 @@ export function startAcpProcess(options: AcpProcessOptions): AcpProcess {
     env: childEnv(options.env),
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
+    ...processTreeSpawnOptions(),
   });
 
   // Agent stderr is drained but never logged: it can echo prompts or file
