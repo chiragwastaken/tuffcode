@@ -91,6 +91,7 @@ function DiffPanelBody({ threadId, onOpenInTerminal }: DiffPanelProps) {
 
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [checkpointError, setCheckpointError] = useState<string | null>(null);
+  const remote = useAppStore((state) => state.bootstrap?.remote === true);
 
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [commentsError, setCommentsError] = useState<string | null>(null);
@@ -353,15 +354,17 @@ function DiffPanelBody({ threadId, onOpenInTerminal }: DiffPanelProps) {
             onValueChange={handleCheckpointChange}
           />
         </div>
-        <Button
-          size="sm"
-          variant="ghost"
-          data-testid="diff-save-checkpoint"
-          disabled={savingCheckpoint}
-          onClick={() => void saveCheckpoint()}
-        >
-          Save checkpoint
-        </Button>
+        {remote ? null : (
+          <Button
+            size="sm"
+            variant="ghost"
+            data-testid="diff-save-checkpoint"
+            disabled={savingCheckpoint}
+            onClick={() => void saveCheckpoint()}
+          >
+            Save checkpoint
+          </Button>
+        )}
         {files.length > 0 ? (
           <span className="ml-auto flex shrink-0 items-center gap-1.5 text-2xs tabular-nums">
             <span className="text-success-foreground">+{summary.additions}</span>

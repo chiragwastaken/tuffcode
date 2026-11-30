@@ -10,6 +10,7 @@ import {
   type ProviderConfig,
   type TurnContext,
 } from '@tuffcode/contracts';
+import { NO_SERVER_TOOLS } from '../tool-policy.js';
 import { asRecord, readString } from './guards.js';
 import {
   createJsonlRpcClient,
@@ -171,6 +172,12 @@ class CodexAdapter implements AdapterSession {
   readonly id: string;
   readonly providerId: string;
   readonly capabilities = { tools: true, approvals: true, resume: true, models: true };
+  /**
+   * Codex app-server may accept dynamic tools at `thread/start`, but the wire shape is
+   * unverified against an installed CLI, so this session reports no server tools and
+   * prompt planning never names one it cannot call. Tracked in #514.
+   */
+  readonly serverTools = NO_SERVER_TOOLS;
 
   private readonly client: JsonlRpcClient;
   private readonly pendingApprovals = new Map<string, PendingApproval>();

@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import type { Dirent } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Project, ProviderView, Thread } from '@tuffcode/contracts';
@@ -123,10 +124,16 @@ export function git(cwd: string, args: string[]): string {
   }).trim();
 }
 
-interface TemplateFile {
+export interface TemplateFile {
   /** Path relative to the repository root. */
   path: string;
   content: Buffer;
+}
+
+/** The filesystem calls the template walk makes, so a test can race them. */
+export interface TreeReader {
+  readdirSync(path: string, options: { withFileTypes: true }): Dirent[];
+  readFileSync(path: string): Buffer;
 }
 
 const templateCache = new Map<string, TemplateFile[]>();
@@ -177,17 +184,48 @@ function templateFiles(branch: string): TemplateFile[] {
   }
 }
 
-function readTree(root: string): TemplateFile[] {
+/**
+ * Snapshots a repository tree as files. Git's background maintenance takes and releases
+ * `objects/maintenance.lock` while a `gc --auto` runs, so a path that `readdir` listed can
+ * be gone by the time it is read, and a directory can be gone before it is descended into.
+ * A path that vanishes mid-walk is skipped; the snapshot is of what is still there. Any
+ * other read error still throws.
+ */
+export function readTree(
+  root: string,
+  reader: TreeReader = { readdirSync, readFileSync },
+): TemplateFile[] {
   const files: TemplateFile[] = [];
   const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    let entries: Dirent[];
+    try {
+      entries = reader.readdirSync(dir, { withFileTypes: true });
+    } catch (error) {
+      if (isMissing(error)) return;
+      throw error;
+    }
+    for (const entry of entries) {
       const full = join(dir, entry.name);
-      if (entry.isDirectory()) walk(full);
-      else files.push({ path: relative(root, full), content: readFileSync(full) });
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      let content: Buffer;
+      try {
+        content = reader.readFileSync(full);
+      } catch (error) {
+        if (isMissing(error)) continue;
+        throw error;
+      }
+      files.push({ path: relative(root, full), content });
     }
   };
   walk(root);
   return files;
+}
+
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && (error as NodeJS.ErrnoException).code === 'ENOENT';
 }
 
 /** Real repository with one commit on `main` and local identity configured. */

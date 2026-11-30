@@ -4,11 +4,15 @@
   "private": true,
   "type": "module",
   "main": "./out/main/main.js",
+  "homepage": "https://github.com/tuffcode-net/tuffcode",
+  "desktopName": "tuffcode.desktop",
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
     "build:win": "pnpm -w run build:server && electron-vite build && electron-builder --win nsis --publish never",
     "build:win:publish": "pnpm -w run build:server && electron-vite build && electron-builder --win nsis --publish always",
+    "build:linux": "pnpm -w run build:server && electron-vite build && electron-builder --linux AppImage deb --publish never",
+    "build:linux:publish": "pnpm -w run build:server && electron-vite build && electron-builder --linux AppImage deb --publish always",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "cd ../.. && vitest run apps/desktop/src"
   },
