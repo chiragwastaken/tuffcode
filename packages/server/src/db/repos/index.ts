@@ -19,6 +19,7 @@ import { createSettingsRepo, type SettingsRepo } from './settings.js';
 import { createSubagentsRepo, type SubagentsRepo } from './subagents.js';
 import { createThreadsRepo, type ThreadsRepo } from './threads.js';
 import { createTodosRepo, type TodosRepo } from './todos.js';
+import { createTurnUsageRepo, type TurnUsageRepo } from './turn-usage.js';
 import { createTurnsRepo, type TurnsRepo } from './turns.js';
 
 export interface Repos {
@@ -34,6 +35,7 @@ export interface Repos {
   brain: BrainRepo;
   council: CouncilRepo;
   turns: TurnsRepo;
+  turnUsage: TurnUsageRepo;
   subagents: SubagentsRepo;
   settings: SettingsRepo;
   todos: TodosRepo;
@@ -58,6 +60,7 @@ export function createRepos(db: DatabaseSync): Repos {
     brain: createBrainRepo(db),
     council: createCouncilRepo(db),
     turns: createTurnsRepo(db),
+    turnUsage: createTurnUsageRepo(db),
     subagents: createSubagentsRepo(db),
     settings: createSettingsRepo(db),
     todos: createTodosRepo(db),

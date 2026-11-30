@@ -357,6 +357,21 @@ describe('thread runner', () => {
     );
     await ended;
 
+    // The event carried only inputTokens: every other count and the cost are pinned to
+    // their defaults, so the behavior holds before and after #89 adds the fields.
+    const usage = f.ctx.repos.turnUsage.listByThread('thr_a');
+    expect(usage).toHaveLength(1);
+    expect(usage[0]).toMatchObject({
+      turnId,
+      inputTokens: 5,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+      outputTokens: 0,
+      reasoningOutputTokens: 0,
+      costUsd: null,
+      costSource: 'unknown',
+    });
+
     const rows = f.ctx.repos.events.since('thr_a', 0, 100);
     expect(rows.map((row) => row.type)).toEqual([
       'turn.started',
@@ -385,6 +400,56 @@ describe('thread runner', () => {
     const messages = f.ctx.repos.messages.list('thr_a');
     expect(messages.map((message) => message.role)).toEqual(['user', 'assistant']);
     expect(messages[1]?.content).toBe('hello world');
+  });
+
+  it('replaces cumulative usage frames with one row of the last values', async () => {
+    const f = setup();
+    const ended = waitForTurnEnd(f.bus);
+    const { turnId } = await f.runner.send('thr_a', 'hello');
+
+    const first = {
+      type: 'usage',
+      turnId,
+      inputTokens: 100,
+      cachedInputTokens: 40,
+      cacheWriteInputTokens: 5,
+      outputTokens: 20,
+      reasoningOutputTokens: 8,
+      costUsd: 0.01,
+    } as unknown as AdapterEvent;
+    const second = {
+      type: 'usage',
+      turnId,
+      inputTokens: 150,
+      cachedInputTokens: 60,
+      cacheWriteInputTokens: 7,
+      outputTokens: 30,
+      reasoningOutputTokens: 12,
+      costUsd: 0.02,
+    } as unknown as AdapterEvent;
+
+    f.adapter.push({ type: 'turn.started', turnId }, first, second, {
+      type: 'turn.finished',
+      turnId,
+      reason: 'complete',
+    });
+    await ended;
+
+    const rows = f.ctx.repos.turnUsage.listByThread('thr_a');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      turnId,
+      threadId: 'thr_a',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      inputTokens: 150,
+      cachedInputTokens: 60,
+      cacheWriteInputTokens: 7,
+      outputTokens: 30,
+      reasoningOutputTokens: 12,
+      costUsd: 0.02,
+      costSource: 'reported',
+    });
   });
 
   it('stamps a review comment delivered only when the turn completes', async () => {

@@ -221,6 +221,15 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   }));
   define('diff.applyHunks', (params) => applyHunks(deps.repos, params));
 
+  define('usage.get', ({ threadId }) => {
+    // getThread is the ownership check: an unknown thread is not-found.
+    getThread(deps.repos, threadId);
+    return {
+      turns: deps.repos.turnUsage.listByThread(threadId),
+      total: deps.repos.turnUsage.totalByThread(threadId),
+    };
+  });
+
   define('git.commit', ({ threadId, message }) => commitThread(deps.repos, threadId, message));
   define('git.push', ({ threadId }) => pushThread(deps.repos, threadId));
   define('git.pr', async ({ threadId, title, body, draft }) => {

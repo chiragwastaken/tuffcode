@@ -332,10 +332,32 @@ export function createRunner(deps: RunnerDeps): Runner {
     return next;
   }
 
+  /** Persists the cache and reasoning counts the usage event already carries. */
+  function persistUsage(threadId: string, event: AdapterEvent, createdAt: string): void {
+    if (event.type !== 'usage') return;
+    const thread = repos.threads.get(threadId);
+    if (thread === undefined) return;
+    repos.turnUsage.upsert({
+      turnId: event.turnId,
+      threadId,
+      providerId: thread.providerId,
+      modelId: thread.modelId,
+      inputTokens: event.inputTokens ?? 0,
+      cachedInputTokens: event.cachedInputTokens ?? 0,
+      cacheWriteInputTokens: event.cacheWriteInputTokens ?? 0,
+      outputTokens: event.outputTokens ?? 0,
+      reasoningOutputTokens: event.reasoningOutputTokens ?? 0,
+      costUsd: event.costUsd ?? null,
+      costSource: event.costUsd === undefined ? 'unknown' : 'reported',
+      createdAt,
+    });
+  }
+
   function appendEvent(threadId: string, event: AdapterEvent): number {
     // One timestamp per event, so the persisted row and the live frame agree.
     const createdAt = nowIso();
     const seq = repos.events.append(threadId, event.type, event, createdAt);
+    persistUsage(threadId, event, createdAt);
     bus.emit({
       kind: 'event',
       type: 'thread.event',
