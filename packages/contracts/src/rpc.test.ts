@@ -1871,6 +1871,7 @@ describe('settings', () => {
         browser: true,
       },
       searchProvider: 'brave',
+      searchFallback: true,
       notifications: {
         turnFinished: true,
         approvalNeeded: true,

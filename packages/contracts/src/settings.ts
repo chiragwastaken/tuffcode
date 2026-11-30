@@ -13,7 +13,7 @@ export const UpdateChannelSchema = z.enum(['stable', 'beta', 'nightly']);
 export type UpdateChannel = z.infer<typeof UpdateChannelSchema>;
 
 /** Search backends the server ships. The id is also the provider's registry key. */
-export const SEARCH_PROVIDER_IDS = ['brave', 'exa'] as const;
+export const SEARCH_PROVIDER_IDS = ['brave', 'exa', 'duckduckgo'] as const;
 export const SearchProviderIdSchema = z.enum(SEARCH_PROVIDER_IDS);
 export type SearchProviderId = z.infer<typeof SearchProviderIdSchema>;
 
@@ -202,6 +202,8 @@ const SettingsFields = {
   capabilities: CapabilitiesSchema,
   /** The search backend `web_search` uses; the token itself lives in the secret bridge. */
   searchProvider: SearchProviderIdSchema,
+  /** Try the other providers that have a key when the selected one fails or returns nothing. */
+  searchFallback: z.boolean(),
   notifications: NotificationSettingsSchema,
   /** Block system sleep while any agent turn is running. */
   keepAwake: z.boolean(),
@@ -257,6 +259,7 @@ export const SettingsSchema = z.object({
   brainCapture: SettingsFields.brainCapture.default(true),
   capabilities: SettingsFields.capabilities.default(() => ({ ...DEFAULT_CAPABILITIES })),
   searchProvider: SettingsFields.searchProvider.default('brave'),
+  searchFallback: SettingsFields.searchFallback.default(true),
   notifications: SettingsFields.notifications.default(() => ({ ...DEFAULT_NOTIFICATIONS })),
   keepAwake: SettingsFields.keepAwake.default(false),
   keepInTray: SettingsFields.keepInTray.default(true),
