@@ -97,6 +97,11 @@ export interface TuffcodeBridge {
   onMenuAction(callback: (action: string) => void): () => void;
   /** Paints the native chrome for a base scheme; the renderer owns the palette. */
   setTheme(kind: 'dark' | 'light'): void;
+  /**
+   * Fires when the OS theme flips while the preference is `system`, after the native
+   * chrome has been repainted. The renderer re-resolves its palette from this.
+   */
+  onSystemThemeChange(callback: (theme: 'dark' | 'light') => void): () => void;
   checkForUpdates(): Promise<UpdateCheckOutcome>;
   notify(request: NotifyRequest): void;
   notifyTest(request: NotifyRequest): Promise<NotifyTestResult>;
@@ -117,6 +122,7 @@ export const CHECK_UPDATES_CHANNEL = 'updates:check';
 export const PICK_FOLDER_CHANNEL = 'dialog:pick-folder';
 export const MENU_ACTION_CHANNEL = 'menu:action';
 export const SET_THEME_CHANNEL = 'theme:set';
+export const SYSTEM_THEME_CHANNEL = 'theme:system-changed';
 export const NOTIFY_CHANNEL = 'notify:show';
 export const NOTIFY_TEST_CHANNEL = 'notify:test';
 export const KEEP_AWAKE_CHANNEL = 'power:keep-awake';

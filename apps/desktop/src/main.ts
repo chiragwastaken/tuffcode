@@ -28,6 +28,7 @@ import {
   PICK_FILE_CHANNEL,
   PICK_FOLDER_CHANNEL,
   SET_THEME_CHANNEL,
+  SYSTEM_THEME_CHANNEL,
   TRAY_STATE_CHANNEL,
   TRAY_STOP_ALL_CHANNEL,
   WINDOW_CLOSE_CHANNEL,
@@ -76,7 +77,8 @@ import {
 } from './server';
 import {
   applyThemeChrome,
-  readPersistedTheme,
+  handleSystemThemeUpdate,
+  readPersistedThemePreference,
   resolveTheme,
   windowChromeOptions,
   type ResolvedTheme,
@@ -293,6 +295,23 @@ function setKeepAwake(on: boolean): void {
     if (powerSaveBlocker.isStarted(keepAwakeId)) powerSaveBlocker.stop(keepAwakeId);
     keepAwakeId = null;
   }
+}
+
+/**
+ * An OS theme flip repaints the native chrome and tells the renderer to re-resolve its
+ * palette, but only while the stored preference is `system`: an explicit dark or light
+ * choice is the user's and must not move. `themeSource` is re-asserted because the
+ * renderer sends a base scheme, which would otherwise pin the OS resolution.
+ */
+function handleSystemThemeChange(): void {
+  const preference = readPersistedThemePreference(dbPath());
+  if (preference !== 'system') return;
+  nativeTheme.themeSource = 'system';
+  const resolved = handleSystemThemeUpdate(preference, nativeTheme);
+  const window = mainWindow;
+  if (resolved === null || window === null || window.isDestroyed()) return;
+  applyThemeChrome(window, resolved);
+  window.webContents.send(SYSTEM_THEME_CHANNEL, resolved);
 }
 
 /**
@@ -529,9 +548,16 @@ function registerIpcHandlers(): void {
 
   ipcMain.on(SET_THEME_CHANNEL, (event, theme: unknown) => {
     if (!isTheme(theme)) return;
-    // `shouldUseDarkColors` follows `themeSource`, so ask for `system` before resolving.
-    nativeTheme.themeSource = theme;
-    const resolved = resolveTheme(theme, nativeTheme.shouldUseDarkColors);
+    // The renderer sends the base scheme it just applied, but the stored preference
+    // decides whether the OS keeps control of `themeSource`. The payload still paints
+    // the immediate chrome, so a settings write that has not reached the database yet
+    // cannot paint the previous preference.
+    const preference = readPersistedThemePreference(dbPath());
+    nativeTheme.themeSource = preference;
+    const base: ResolvedTheme =
+      theme === 'system' ? resolveTheme('system', nativeTheme.shouldUseDarkColors) : theme;
+    const resolved: ResolvedTheme =
+      preference === 'system' ? resolveTheme('system', nativeTheme.shouldUseDarkColors) : base;
     const target =
       BrowserWindow.getFocusedWindow() ?? BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
     if (target === null || target.isDestroyed()) return;
@@ -647,6 +673,7 @@ async function bootstrapApplication(): Promise<void> {
   app.setAppUserModelId('net.tuffcode.app');
 
   registerIpcHandlers();
+  nativeTheme.on('updated', handleSystemThemeChange);
 
   // The utility process boots slower than the window (it parses the server bundle,
   // opens the database and runs the migrations), so it starts first and the window is
@@ -654,7 +681,9 @@ async function bootstrapApplication(): Promise<void> {
   // returning null, which the await below turns into the usual error dialog.
   const starting = startServerProcess();
 
-  const window = createWindow(readPersistedTheme(dbPath()));
+  const preference = readPersistedThemePreference(dbPath());
+  nativeTheme.themeSource = preference;
+  const window = createWindow(resolveTheme(preference, nativeTheme.shouldUseDarkColors));
   mainWindow = window;
   createApplicationMenu(window);
   setupTray();
@@ -867,6 +896,9 @@ async function startApplication(): Promise<void> {
   });
 
   app.on('will-quit', () => {
+    // The OS theme listener outlives the window, so it is detached before the process
+    // goes away rather than firing into a torn-down nativeTheme.
+    nativeTheme.removeListener('updated', handleSystemThemeChange);
     tray?.destroy();
     tray = null;
   });

@@ -15,6 +15,7 @@ import {
   WINDOW_CLOSE_CHANNEL,
   WINDOW_MINIMIZE_CHANNEL,
   WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
+  SYSTEM_THEME_CHANNEL,
   type NotifyRequest,
   type TrayReport,
   type NotifyTestResult,
@@ -67,6 +68,15 @@ const bridge: TuffcodeBridge = {
     ipcRenderer.on(TRAY_STOP_ALL_CHANNEL, listener);
     return () => {
       ipcRenderer.removeListener(TRAY_STOP_ALL_CHANNEL, listener);
+    };
+  },
+  onSystemThemeChange: (callback: (theme: 'dark' | 'light') => void): (() => void) => {
+    const listener = (_event: IpcRendererEvent, theme: unknown): void => {
+      if (theme === 'dark' || theme === 'light') callback(theme);
+    };
+    ipcRenderer.on(SYSTEM_THEME_CHANNEL, listener);
+    return () => {
+      ipcRenderer.removeListener(SYSTEM_THEME_CHANNEL, listener);
     };
   },
 };
