@@ -155,11 +155,16 @@ describe('the same promise on every surface', () => {
     expect(classifyExtraTool('memory', { action: 'search' }, 'read-only')).toBe('allow');
     expect(classifyExtraTool('mcp', { action: 'list' }, 'read-only')).toBe('deny');
     expect(classifyExtraTool('mcp', { action: 'list' }, 'ask')).toBe('allow');
-    // A fetch reaches the network, so read-only refuses it and ask wants approval.
+    // A fetch or a search reaches the network, so read-only refuses it and ask wants approval.
     const fetchArgs = { url: 'https://example.com' };
     expect(classifyExtraTool('web_fetch', fetchArgs, 'read-only')).toBe('deny');
     expect(classifyExtraTool('web_fetch', fetchArgs, 'ask')).toBe('approve');
     expect(classifyExtraTool('web_fetch', fetchArgs, 'full-auto')).toBe('allow');
+    const searchArgs = { query: 'tuffcode' };
+    expect(classifyExtraTool('web_search', searchArgs, 'read-only')).toBe('deny');
+    expect(classifyExtraTool('web_search', searchArgs, 'ask')).toBe('approve');
+    expect(classifyExtraTool('web_search', searchArgs, 'accept-edits')).toBe('approve');
+    expect(classifyExtraTool('web_search', searchArgs, 'full-auto')).toBe('allow');
     // The task list only changes Tuffcode's own state.
     expect(classifyExtraTool('todo', { op: 'view' }, 'read-only')).toBe('allow');
   });

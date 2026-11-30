@@ -14,6 +14,7 @@ import { updateThread } from '../threads.js';
 import { createRunner, type Runner } from './runner.js';
 import {
   HANDOFF_HEADING,
+  HANDOFF_SUMMARY_HEADING,
   buildHandoffDigest,
   handoffChildren,
   isCouncilThread,
@@ -28,6 +29,15 @@ const ISO = '2026-11-25T10:00:00.000Z';
 class EchoAdapter implements AdapterSession {
   readonly id = 'sess_echo';
   readonly capabilities = { tools: true, approvals: true, resume: false, models: false };
+  readonly serverTools = {
+    subagent: true,
+    extra: true,
+    todo: true,
+    skill: true,
+    webFetch: true,
+    webSearch: true,
+    mcp: true,
+  };
   readonly contexts: TurnContext[] = [];
   constructor(readonly providerId: string) {}
   async *send(_text: string, ctx: TurnContext): AsyncIterable<AdapterEvent> {
@@ -41,14 +51,18 @@ class EchoAdapter implements AdapterSession {
 }
 
 function message(role: Message['role'], content: string, index: number): Message {
-  return { id: `m${index}`, threadId: 't', role, content, createdAt: ISO };
+  return { id: `m${index}`, threadId: 't', turnId: null, role, content, createdAt: ISO };
 }
 
 describe('handoff digest', () => {
   it('returns null with nothing to replay and keeps the newest messages under budget', () => {
     expect(buildHandoffDigest([])).toBeNull();
     const messages = Array.from({ length: 60 }, (_, index) =>
-      message(index % 2 === 0 ? 'user' : 'assistant', `message number ${index} ${'x'.repeat(200)}`, index),
+      message(
+        index % 2 === 0 ? 'user' : 'assistant',
+        `message number ${index} ${'x'.repeat(200)}`,
+        index,
+      ),
     );
     const digest = buildHandoffDigest(messages, 400) ?? '';
     expect(digest.startsWith(HANDOFF_HEADING)).toBe(true);
@@ -59,15 +73,48 @@ describe('handoff digest', () => {
 
   it('skips tool rows and caps one long message', () => {
     const digest =
-      buildHandoffDigest([message('tool', 'raw output', 1), message('user', 'y'.repeat(5000), 2)]) ?? '';
+      buildHandoffDigest([
+        message('tool', 'raw output', 1),
+        message('user', 'y'.repeat(5000), 2),
+      ]) ?? '';
     expect(digest).not.toContain('raw output');
     expect(digest).toContain('...');
     expect(digest.length).toBeLessThan(1000);
   });
 
+  it('replays the compact digest whole under its own heading', () => {
+    const digest =
+      buildHandoffDigest([
+        message('user', 'earlier prompt', 0),
+        message('system', 'Compacted 2 earlier messages.\n- user: folded prompt', 1),
+        message('assistant', 'earlier answer', 2),
+      ]) ?? '';
+    expect(digest).toContain(HANDOFF_SUMMARY_HEADING);
+    expect(digest).toContain('Compacted 2 earlier messages.');
+    expect(digest).toContain('earlier prompt');
+    expect(digest).toContain('earlier answer');
+    // A digest is a section, never a one-line system message row.
+    expect(digest).not.toContain('- system:');
+  });
+
+  it('reserves the newest digest even when the message budget is spent', () => {
+    const messages = [
+      ...Array.from({ length: 20 }, (_, index) =>
+        message('user', `filler ${index} ${'x'.repeat(200)}`, index),
+      ),
+      message('system', 'Compacted 40 earlier messages.\n- user: the only record', 21),
+    ];
+    const digest = buildHandoffDigest(messages, 200) ?? '';
+    expect(digest).toContain('the only record');
+  });
+
   it('keeps one line per child so a compaction cannot lose a report', () => {
     const messages = Array.from({ length: 40 }, (_, index) =>
-      message(index % 2 === 0 ? 'user' : 'assistant', `message number ${index} ${'x'.repeat(200)}`, index),
+      message(
+        index % 2 === 0 ? 'user' : 'assistant',
+        `message number ${index} ${'x'.repeat(200)}`,
+        index,
+      ),
     );
     const digest =
       buildHandoffDigest(messages, 400, [
@@ -159,10 +206,47 @@ describe('turn tool policy', () => {
     };
     const ordinary = turnToolPolicy({ settings: narrowed, council: false });
     expect(ordinary.toolAllowlist).toEqual(['read']);
-    expect(ordinary.toolOptions).toMatchObject({ skill: false, mcp: false, todo: false, subagent: true });
-    const council = turnToolPolicy({ settings: narrowed, council: true });
+    expect(ordinary.toolOptions).toMatchObject({
+      skill: false,
+      mcp: false,
+      todo: false,
+      subagent: true,
+    });
+    const council = turnToolPolicy({
+      settings: narrowed,
+      council: true,
+      search: { available: true, provider: 'brave' },
+    });
     expect(council.toolAllowlist).toBeUndefined();
     expect(Object.values(council.toolOptions).every(Boolean)).toBe(true);
+  });
+
+  it('omits web_search when no provider and key are configured', () => {
+    const settings = ctx.repos.settings.get();
+    expect(turnToolPolicy({ settings, council: false }).toolOptions.webSearch).toBe(false);
+    expect(turnToolPolicy({ settings, council: true }).toolOptions.webSearch).toBe(false);
+    expect(
+      turnToolPolicy({ settings, council: false }).toolOptions.webSearchProvider,
+    ).toBeUndefined();
+  });
+
+  it('offers web_search only when available and enabled, and council ignores the switch', () => {
+    const settings = ctx.repos.settings.get();
+    const search = { available: true, provider: 'brave' };
+    expect(turnToolPolicy({ settings, council: false, search }).toolOptions).toMatchObject({
+      webSearch: true,
+      webSearchProvider: 'brave',
+    });
+    const disabled = {
+      ...settings,
+      capabilities: { ...settings.capabilities, webSearch: false },
+    };
+    expect(
+      turnToolPolicy({ settings: disabled, council: false, search }).toolOptions.webSearch,
+    ).toBe(false);
+    expect(
+      turnToolPolicy({ settings: disabled, council: true, search }).toolOptions.webSearch,
+    ).toBe(true);
   });
 
   it('carries a child profile through unchanged and leaves it unset otherwise', () => {
@@ -216,14 +300,20 @@ describe('turn tool policy', () => {
   it('prefers the thread reasoning level over the provider default', () => {
     const base = { reasoningEffort: null } as const;
     expect(turnReasoningEffort({ ...base } as never, { reasoningEffort: 'high' })).toBe('high');
-    expect(turnReasoningEffort({ reasoningEffort: 'low' } as never, { reasoningEffort: 'high' })).toBe(
-      'low',
-    );
+    expect(
+      turnReasoningEffort({ reasoningEffort: 'low' } as never, { reasoningEffort: 'high' }),
+    ).toBe('low');
     expect(turnReasoningEffort({ ...base } as never, {})).toBeUndefined();
   });
 
   it('detects council goal threads and their children, not ordinary threads', () => {
-    ctx.repos.projects.add({ id: 'prj', name: 'p', path: ctx.env.root, defaultBranch: 'main', createdAt: ISO });
+    ctx.repos.projects.add({
+      id: 'prj',
+      name: 'p',
+      path: ctx.env.root,
+      defaultBranch: 'main',
+      createdAt: ISO,
+    });
     const make = (id: string, parent: string | null, mode: 'work' | 'plan' | 'council') =>
       ctx.repos.threads.create({
         id,
@@ -275,9 +365,21 @@ describe('runner provider switch', () => {
     ctx = createTestContext();
     bus = createEventBus();
     adapters.clear();
-    ctx.repos.projects.add({ id: 'prj', name: 'p', path: ctx.env.root, defaultBranch: 'main', createdAt: ISO });
+    ctx.repos.projects.add({
+      id: 'prj',
+      name: 'p',
+      path: ctx.env.root,
+      defaultBranch: 'main',
+      createdAt: ISO,
+    });
     for (const id of ['prv_a', 'prv_b']) {
-      ctx.repos.providers.upsert({ id, kind: 'openai-compatible', label: id, config: {}, enabled: true });
+      ctx.repos.providers.upsert({
+        id,
+        kind: 'openai-compatible',
+        label: id,
+        config: {},
+        enabled: true,
+      });
     }
     ctx.repos.threads.create({
       id: 'thr',
@@ -323,7 +425,12 @@ describe('runner provider switch', () => {
     expect(first?.threadId).toBe('thr');
     expect(first?.systemPrompt).not.toContain(HANDOFF_HEADING);
 
-    updateThread(ctx.repos, { id: 'thr', providerId: 'prv_b', modelId: 'model-b', reasoningEffort: 'high' });
+    updateThread(ctx.repos, {
+      id: 'thr',
+      providerId: 'prv_b',
+      modelId: 'model-b',
+      reasoningEffort: 'high',
+    });
     ended = turnEnd();
     await runner.send('thr', 'now add a regression test');
     await ended;
@@ -343,12 +450,18 @@ describe('runner provider switch', () => {
 
   it('refuses a provider switch without a model or to a disabled provider', () => {
     expect(() => updateThread(ctx.repos, { id: 'thr', providerId: 'prv_b' })).toThrow(/model id/);
-    ctx.repos.providers.upsert({ id: 'prv_off', kind: 'openai-compatible', label: 'off', config: {}, enabled: false });
+    ctx.repos.providers.upsert({
+      id: 'prv_off',
+      kind: 'openai-compatible',
+      label: 'off',
+      config: {},
+      enabled: false,
+    });
     expect(() =>
       updateThread(ctx.repos, { id: 'thr', providerId: 'prv_off', modelId: 'x' }),
     ).toThrow(/disabled/);
-    expect(() => updateThread(ctx.repos, { id: 'thr', providerId: 'prv_missing', modelId: 'x' })).toThrow(
-      /not found/,
-    );
+    expect(() =>
+      updateThread(ctx.repos, { id: 'thr', providerId: 'prv_missing', modelId: 'x' }),
+    ).toThrow(/not found/);
   });
 });

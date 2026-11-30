@@ -1,16 +1,18 @@
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type {
   PermissionOption,
   RequestPermissionRequest,
   SessionUpdate,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import type { AdapterEvent } from '@tuffcode/contracts';
 import {
   buildPromptBlocks,
   choosePermissionOption,
   decidePermission,
   emptyTranslationState,
+  fileUrlForPath,
   mapStopReason,
   translatePermissionRequest,
   translateSessionUpdate,
@@ -101,6 +103,29 @@ describe('translateSessionUpdate', () => {
         output: '',
         isError: false,
       },
+    ]);
+  });
+
+  it('reports only the usage fields ACP sends', () => {
+    const update: SessionUpdate = {
+      sessionUpdate: 'usage_update',
+      used: 1200,
+      size: 200000,
+      cost: { amount: 0.012, currency: 'USD' },
+    };
+
+    const result = translateSessionUpdate(update, 'turn-1', emptyTranslationState);
+
+    expect(result.events).toEqual([
+      { type: 'usage', turnId: 'turn-1', inputTokens: 1200, costUsd: 0.012 },
+    ]);
+    // ACP reports context used and cost only; it has no cache or reasoning counts, so
+    // the adapter must not invent them.
+    expect(Object.keys(result.events[0] ?? {})).toEqual([
+      'type',
+      'turnId',
+      'inputTokens',
+      'costUsd',
     ]);
   });
 
@@ -249,18 +274,22 @@ describe('stop reasons and prompts', () => {
   });
 
   it('builds text and resource link prompt blocks', () => {
+    // `TurnAttachment.path` is an absolute path inside the worktree, so the fixture has
+    // to be absolute under the host's rules; `C:/work` is only absolute on win32.
+    const workDir = process.platform === 'win32' ? 'C:\\work' : '/work';
+    const workUrl = process.platform === 'win32' ? 'file:///C:/work' : 'file:///work';
     const blocks = buildPromptBlocks('hello', [
-      { path: 'C:/work/a.txt', kind: 'file' },
-      { path: 'C:/work/b.png', kind: 'image', mimeType: 'image/png' },
+      { path: join(workDir, 'a.txt'), kind: 'file' },
+      { path: join(workDir, 'b.png'), kind: 'image', mimeType: 'image/png' },
     ]);
 
     expect(blocks).toEqual([
       { type: 'text', text: 'hello' },
-      { type: 'resource_link', name: 'a.txt', uri: 'file:///C:/work/a.txt' },
+      { type: 'resource_link', name: 'a.txt', uri: `${workUrl}/a.txt` },
       {
         type: 'resource_link',
         name: 'b.png',
-        uri: 'file:///C:/work/b.png',
+        uri: `${workUrl}/b.png`,
         mimeType: 'image/png',
       },
     ]);
@@ -293,5 +322,23 @@ describe('stop reasons and prompts', () => {
         text: '[Image attached: shot.png - this agent cannot receive images]',
       },
     ]);
+  });
+});
+describe('fileUrlForPath', () => {
+  it.each([
+    ['C:\\work\\a.txt', 'file:///C:/work/a.txt'],
+    ['C:/work/a.txt', 'file:///C:/work/a.txt'],
+    ['C:\\work\\a b#c%.txt', 'file:///C:/work/a%20b%23c%25.txt'],
+    ['\\\\server\\share\\n.txt', 'file://server/share/n.txt'],
+    ['\\\\server\\share\\dir with space\\n.txt', 'file://server/share/dir%20with%20space/n.txt'],
+    ['/srv/x/a b.txt', 'file:///srv/x/a%20b.txt'],
+    ['/srv/x/a#b%.txt', 'file:///srv/x/a%23b%25.txt'],
+  ] as [string, string][])('builds a file URL for %s', (path, expected) => {
+    expect(fileUrlForPath(path)).toBe(expected);
+  });
+
+  it('refuses a relative path instead of resolving it against the host cwd', () => {
+    expect(() => fileUrlForPath('work/a.txt')).toThrow(/relative path/);
+    expect(() => fileUrlForPath('C:work\\a.txt')).toThrow(/relative path/);
   });
 });

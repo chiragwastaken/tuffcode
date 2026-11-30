@@ -12,7 +12,9 @@ export type FindField =
   | 'tool-input'
   | 'tool-output'
   | 'approval'
-  | 'notice';
+  | 'notice'
+  | 'subagent'
+  | 'summary';
 
 /** One literal occurrence of the query in the timeline model. */
 export interface FindMatch {
@@ -89,6 +91,30 @@ function fieldsOf(block: TimelineBlock, ancestors: readonly string[] = []): Fiel
       ];
     case 'notice':
       return [{ field: 'notice', text: block.item.text, expandKeys: uniqueKeys(ancestors) }];
+    case 'subagent': {
+      // The row renders the type as a role label, the task and the status. The
+      // summary lives only in the child pane, so indexing it would count a hit
+      // the timeline cannot paint; open the child to read its summary.
+      const text = [block.item.type, block.item.task]
+        .filter((part) => part.length > 0)
+        .join('\n');
+      return [{ field: 'subagent', text, expandKeys: uniqueKeys(ancestors) }];
+    }
+    case 'subagent-group':
+      return block.children.flatMap((child) => {
+        const text = [child.type, child.task]
+          .filter((part) => part.length > 0)
+          .join('\n');
+        return [
+          {
+            field: 'subagent' as const,
+            text,
+            expandKeys: uniqueKeys([...ancestors, block.key]),
+          },
+        ];
+      });
+    case 'summary':
+      return [{ field: 'summary', text: block.item.text, expandKeys: uniqueKeys(ancestors) }];
     case 'tools':
       return block.tools.flatMap((tool) => {
         const keys = uniqueKeys([...ancestors, block.key, tool.key]);

@@ -187,6 +187,7 @@ async function createHarness(ctx: TestContext): Promise<CommandHarness> {
     disposeThread: async (threadId: string) => {
       disposed.push(threadId);
     },
+    serverToolsFor: () => undefined,
   } as unknown as Runner;
   const deps = { repos: ctx.repos, council, subagents, runner };
   return {
@@ -402,16 +403,43 @@ describe('commands.run', () => {
     expect(harness.disposed).toEqual([harness.threadId]);
   });
 
-  it('refuses to clear or compact while a turn is running', async () => {
-    ctx.repos.threads.update(harness.threadId, {
-      status: 'running',
-      updatedAt: new Date().toISOString(),
-    });
-    const cleared = await harness.run('/clear');
-    expect(cleared.kind).toBe('error');
-    const compacted = await harness.run('/compact');
-    expect(compacted.kind).toBe('error');
+  it('refuses to clear or compact while a turn is live, naming the status', async () => {
+    // Every status the schema reports while a turn owns the stream, not only running.
+    for (const status of ['running', 'needs-approval'] as const) {
+      ctx.repos.threads.update(harness.threadId, {
+        status,
+        updatedAt: new Date().toISOString(),
+      });
+      expect(await harness.run('/clear')).toEqual({
+        kind: 'error',
+        message: `Stop the ${status} turn before clearing.`,
+      });
+      expect(await harness.run('/compact')).toEqual({
+        kind: 'error',
+        message: `Stop the ${status} turn before compacting.`,
+      });
+    }
     expect(harness.disposed).toEqual([]);
+  });
+
+  it('reports a short thread as nothing to compact instead of failing', async () => {
+    const empty = await harness.run('/compact');
+    expect(empty.kind).toBe('text');
+    if (empty.kind === 'text') expect(empty.text).toContain('Nothing to compact');
+
+    ctx.repos.messages.add({
+      id: 'msg_turn_1_user',
+      threadId: harness.threadId,
+      role: 'user',
+      content: 'one message',
+      createdAt: new Date().toISOString(),
+    });
+    const short = await harness.run('/compact');
+    expect(short.kind).toBe('text');
+    if (short.kind === 'text') expect(short.text).toContain('Nothing to compact');
+    expect(ctx.repos.messages.list(harness.threadId).map((message) => message.role)).toEqual([
+      'user',
+    ]);
   });
 
   it('lists commands and skills for /help and explains one command', async () => {

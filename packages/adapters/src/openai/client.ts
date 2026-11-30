@@ -3,9 +3,23 @@ import {
   type AdapterLogger,
   type ProviderConfig,
   type ToolProfile,
+  type TurnRetryBudget,
 } from '@tuffcode/contracts';
 import type { HarnessToolSchema, ToolListOptions } from '../tool-policy.js';
 import { allowedToolSchemas } from '../tool-policy.js';
+import {
+  RetryBudget,
+  attemptCount,
+  classifyError,
+  errorCode,
+  isRetryableStatus,
+  retryAfterMs,
+  runWithRetry,
+  statusClass,
+  type AttemptResult,
+  type RequestCallContext,
+  type RetryFailure,
+} from '../retry.js';
 
 export interface OpenAIToolCall {
   id: string;
@@ -69,6 +83,8 @@ export function maxTokensField(model: string, configured?: unknown): MaxTokensFi
 export type FetchFn = (input: string, init: RequestInit) => Promise<Response>;
 
 export interface OpenAIClientConfig {
+  /** The provider row this client speaks for; absent only in direct construction. */
+  providerId?: string;
   baseUrl: string;
   headers: Record<string, string>;
   secret: string | null;
@@ -81,33 +97,40 @@ export interface OpenAIClientOptions {
   fetchFn?: FetchFn;
   sleep?: (ms: number) => Promise<void>;
   logger: AdapterLogger;
+  /** Injectable jitter source for tests; defaults to Math.random. */
+  random?: () => number;
 }
 
 export interface ChatStreamer {
-  stream(request: ChatRequestBody, signal: AbortSignal): Promise<ReadableStream<Uint8Array>>;
+  stream(
+    request: ChatRequestBody,
+    signal: AbortSignal,
+    budget?: TurnRetryBudget,
+    context?: RequestCallContext,
+  ): Promise<ReadableStream<Uint8Array>>;
 }
 
 export class OpenAIRequestError extends Error {
   readonly status: number;
   readonly retryable: boolean;
+  /** The transport class, when a thrown fetch failure produced this error. */
+  readonly errorClass: string | null;
 
-  constructor(message: string, status: number, retryable: boolean) {
+  constructor(
+    message: string,
+    status: number,
+    retryable: boolean,
+    errorClass: string | null = null,
+  ) {
     super(message);
     this.name = 'OpenAIRequestError';
     this.status = status;
     this.retryable = retryable;
+    this.errorClass = errorClass;
   }
 }
 
 const MAX_ERROR_BYTES = 4096;
-const MAX_RETRY_DELAY = 10000;
-const DEFAULT_RETRY_DELAY = 500;
-/**
- * One request plus two retries. A shared provider key under concurrent load answers
- * 429 or 502 for a few seconds; a single retry gives up inside that window and the
- * whole turn fails. Backoff doubles per attempt, and Retry-After still wins.
- */
-const MAX_ATTEMPTS = 3;
 
 export function readClientConfig(provider: ProviderConfig): OpenAIClientConfig {
   const rawBase = provider.config.baseUrl;
@@ -143,6 +166,7 @@ export function readClientConfig(provider: ProviderConfig): OpenAIClientConfig {
       ? rawTokensField
       : undefined;
   return {
+    providerId: provider.id,
     baseUrl,
     headers,
     secret,
@@ -200,32 +224,34 @@ function rejectsTokenField(excerpt: string): boolean {
   return excerpt.includes('max_tokens') && excerpt.includes('max_completion_tokens');
 }
 
-function errorFor(status: number, excerpt: string): OpenAIRequestError {
-  if (status === 401 || status === 403) {
-    return new OpenAIRequestError('unauthorized (check the provider key)', status, false);
-  }
-  if (status === 429 || status >= 500) {
-    return new OpenAIRequestError('request failed with status ' + status, status, true);
-  }
+function failureFor(response: Response, excerpt: string): RetryFailure {
+  const status = response.status;
   const detail = excerpt.length > 0 ? ': ' + excerpt.slice(0, 300) : '';
-  return new OpenAIRequestError('request failed with status ' + status + detail, status, false);
-}
-
-function retryDelay(response: Response, attempt: number): number {
-  const header = response.headers.get('retry-after');
-  if (header) {
-    const seconds = Number(header);
-    if (Number.isFinite(seconds) && seconds >= 0) {
-      return Math.min(seconds * 1000, MAX_RETRY_DELAY);
-    }
-  }
-  return Math.min(DEFAULT_RETRY_DELAY * 2 ** (attempt - 1), MAX_RETRY_DELAY);
+  const retryable = isRetryableStatus(status);
+  const message =
+    status === 401 || status === 403
+      ? 'unauthorized (check the provider key)'
+      : 'request failed with status ' + status + (retryable ? '' : detail);
+  const asked = retryAfterMs(response.headers.get('retry-after'));
+  return {
+    retryable,
+    className: statusClass(status),
+    ...(asked !== null ? { retryAfterMs: asked } : {}),
+    status,
+    terminal: (attempts) =>
+      new OpenAIRequestError(
+        attempts > 1 ? message + ' after ' + attempts + ' attempts' : message,
+        status,
+        retryable,
+      ),
+  };
 }
 
 export class OpenAIClient implements ChatStreamer {
   private readonly fetchFn: FetchFn;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly logger: AdapterLogger;
+  private readonly random: (() => number) | undefined;
 
   constructor(
     private readonly config: OpenAIClientConfig,
@@ -234,45 +260,112 @@ export class OpenAIClient implements ChatStreamer {
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.sleep = options.sleep ?? ((ms) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     this.logger = options.logger;
+    this.random = options.random;
   }
 
-  async stream(request: ChatRequestBody, signal: AbortSignal): Promise<ReadableStream<Uint8Array>> {
-    let attempt = 0;
-    let fieldRetried = false;
+  async stream(
+    request: ChatRequestBody,
+    signal: AbortSignal,
+    budget: TurnRetryBudget = new RetryBudget(),
+    context: RequestCallContext = {},
+  ): Promise<ReadableStream<Uint8Array>> {
     let field = maxTokensField(request.model, this.config.maxTokensField);
-    while (true) {
-      const response = await this.fetchFn(this.config.baseUrl + '/chat/completions', {
-        method: 'POST',
-        headers: this.headers(),
-        body: JSON.stringify(buildBody(this.config, request, field)),
-        signal,
-      });
-      if (response.ok) {
-        if (!response.body) {
-          throw new OpenAIRequestError('response has no body', response.status, true);
+    let fieldRetried = false;
+    return runWithRetry(
+      {
+        budget,
+        sleep: this.sleep,
+        logger: this.logger,
+        label: 'openai',
+        context: {
+          providerId: this.config.providerId ?? null,
+          model: request.model,
+          turnId: context.turnId ?? null,
+          threadId: context.threadId ?? null,
+          requestKind: context.requestKind ?? 'turn',
+        },
+        random: this.random,
+      },
+      async (): Promise<AttemptResult<ReadableStream<Uint8Array>>> => {
+        let response: Response;
+        try {
+          response = await this.fetchFn(this.config.baseUrl + '/chat/completions', {
+            method: 'POST',
+            headers: this.headers(),
+            body: JSON.stringify(buildBody(this.config, request, field)),
+            signal,
+          });
+        } catch (error) {
+          if (signal.aborted) throw error;
+          const classified = classifyError(error);
+          if (classified === null) throw error;
+          const code = errorCode(error);
+          const label =
+            classified.className + (code === null ? ' failure' : ' failure (' + code + ')');
+          return {
+            ok: false,
+            failure: {
+              retryable: true,
+              className: classified.className,
+              status: 0,
+              terminal: (attempts) =>
+                new OpenAIRequestError(
+                  label + ' after ' + attemptCount(attempts),
+                  0,
+                  true,
+                  classified.className,
+                ),
+            },
+          };
         }
-        return response.body;
-      }
-      const excerpt = await readExcerpt(response);
-      if (response.status === 400 && !fieldRetried && rejectsTokenField(excerpt)) {
-        fieldRetried = true;
-        const from = field;
-        field = field === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
-        this.logger.warn('openai rejected the output token field, retrying with the alternate', {
-          from,
-          to: field,
-        });
-        continue;
-      }
-      const error = errorFor(response.status, excerpt);
-      this.logger.warn('openai request failed', {
-        status: response.status,
-        retryable: error.retryable,
-      });
-      if (!error.retryable || attempt >= MAX_ATTEMPTS - 1) throw error;
-      attempt += 1;
-      await this.sleep(retryDelay(response, attempt));
-    }
+        if (response.ok) {
+          if (!response.body) {
+            return {
+              ok: false,
+              failure: {
+                retryable: true,
+                className: 'protocol',
+                status: response.status,
+                terminal: (attempts) =>
+                  new OpenAIRequestError(
+                    'response has no body after ' + attemptCount(attempts),
+                    response.status,
+                    true,
+                  ),
+              },
+            };
+          }
+          return { ok: true, value: response.body };
+        }
+        const excerpt = await readExcerpt(response);
+        if (response.status === 400 && !fieldRetried && rejectsTokenField(excerpt)) {
+          fieldRetried = true;
+          const from = field;
+          field = field === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
+          this.logger.warn('openai rejected the output token field, retrying with the alternate', {
+            from,
+            to: field,
+          });
+          const detail = excerpt.length > 0 ? ': ' + excerpt.slice(0, 300) : '';
+          return {
+            ok: false,
+            failure: {
+              retryable: true,
+              className: 'token-field',
+              immediate: true,
+              status: 400,
+              terminal: (attempts) =>
+                new OpenAIRequestError(
+                  'request failed with status 400 after ' + attemptCount(attempts) + detail,
+                  400,
+                  false,
+                ),
+            },
+          };
+        }
+        return { ok: false, failure: failureFor(response, excerpt) };
+      },
+    );
   }
 
   private headers(): Record<string, string> {

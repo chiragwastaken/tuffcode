@@ -6,8 +6,14 @@
 
 @layer base {
   :root {
-    /* Right edge reserved for native caption buttons; set from the bootstrap platform. */
-    --window-controls-inset: 0px;
+    /* Right edge reserved for native caption buttons. The renderer overrides it from
+       getTitlebarAreaRect(); this capped calc is the fallback from the overlay env
+       values and stays sane if Chromium reports a zero-sized titlebar area. */
+    --window-controls-inset: min(
+      480px,
+      50vw,
+      calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw))
+    );
     /* Phone insets. They resolve to 0 until the viewport meta opts into
        viewport-fit=cover, so the same rules serve desktop and phone. */
     --safe-area-top: env(safe-area-inset-top, 0px);

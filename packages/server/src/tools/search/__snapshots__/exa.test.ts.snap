@@ -1,0 +1,49 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`Exa search provider > maps the recorded response and keeps the key out of the URL, body and results 1`] = `
+[
+  {
+    "snippet": "Tuffcode open source harness remembers what you do - Memory and Council | Hacker News
+
+Tuffcode open source harness remembers what you do - Memory and Council
+
+1 point by holosticwave 54 minutes ago | past | favorite | discuss
+
+We have made Tuffcode. I used to keep switching between two or three har",
+    "title": "Tuffcode open source harness remembers what you do - Memory and Council | Hacker News",
+    "url": "https://news.ycombinator.com/item?id=50680216",
+  },
+  {
+    "date": "2026-11-29T00:00:00.000Z",
+    "snippet": "tuffcode-memory-council-agent-harness · ainews radar
+
+📡 AINEWS RADAR 2026-11-29 02:09 UTC
+
+# Tuffcode creator describes open-source harness with persistent memory and agent council
+
+## What is this?
+
+Tuffcode is presented by its maker as an open-source coding-agent harness, but the supplied evidenc",
+    "title": "tuffcode-memory-council-agent-harness · ainews radar",
+    "url": "https://ainews.leverageai.com.au/case/tuffcode-memory-council-agent-harness",
+  },
+  {
+    "date": "2026-11-28T17:57:57.000Z",
+    "snippet": "开源工具 Tuffcode 发布：主打多智能体记忆与协作流程 | AI 热点雷达
+
+# 开源工具 Tuffcode 发布：主打多智能体记忆与协作流程
+
+原标题：Tuffcode open source harness remembers what you do - Memory and Council
+
+## 导读
+
+作者在介绍开源工具Tuffcode时提到，该项目大部分工作由DeepSeek V4.1 1017完成，累计消耗约60亿token。
+
+值得看的原因：适合关注 AI Agent 工作流与多智能体架构的开发者，可参考其主/子智能体通信机制及记忆管理思路。
+
+导读由 AI 根据原文写成",
+    "title": "开源工具 Tuffcode 发布：主打多智能体记忆与协作流程 | AI 热点雷达",
+    "url": "https://aihotradar.com/items/9913513e-49ee-4b0e-bae1-145dd9f571f3",
+  },
+]
+`;
