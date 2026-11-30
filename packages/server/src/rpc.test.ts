@@ -692,6 +692,107 @@ describe('rpc registry', () => {
     resolve();
   });
 
+  it('answers threads.steer with the accepted frame and refuses a stale turn id', async () => {
+    const { promise: release, resolve } = Promise.withResolvers<void>();
+    const steered: { steerId: string; text: string }[] = [];
+    const adapter: AdapterSession = {
+      id: 'sess_steer',
+      providerId: 'prv_test',
+      capabilities: { tools: true, approvals: true, resume: false, models: false, steer: true },
+      serverTools: {
+        subagent: true,
+        extra: true,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        webSearch: true,
+        mcp: true,
+      },
+      send: () => ({
+        [Symbol.asyncIterator]: () => ({
+          next: async () => {
+            await release;
+            return { done: true, value: undefined };
+          },
+        }),
+      }),
+      steer: (entry) => {
+        steered.push(entry);
+        return true;
+      },
+      cancelSteer: () => true,
+      approve: () => undefined,
+      interrupt: async () => undefined,
+      dispose: async () => undefined,
+    };
+    const { ctx, handlers } = fixture({ createAdapter: async () => adapter });
+    ctx.repos.projects.add({
+      id: 'prj_a',
+      name: 'alpha',
+      path: ctx.env.root,
+      defaultBranch: 'main',
+      createdAt: new Date().toISOString(),
+    });
+    ctx.repos.providers.upsert({ id: 'prv_test', kind: 'claude', label: 'Test', config: {} });
+    ctx.repos.threads.create({
+      id: 'thr_a',
+      projectId: 'prj_a',
+      parentThreadId: null,
+      title: 'thread',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      executionMode: 'work',
+      permissionMode: 'ask',
+      status: 'idle',
+      worktreePath: ctx.env.root,
+      branch: null,
+      baseBranch: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const sent = await dispatch(handlers, {
+      id: 'send',
+      method: 'threads.send',
+      params: { id: 'thr_a', text: 'hello' },
+    });
+    expect(sent.ok).toBe(true);
+    if (!sent.ok) return;
+    const { turnId } = sent.result as { turnId: string };
+
+    // The frame the client receives, not the handler's internal return value.
+    const accepted = await dispatch(handlers, {
+      id: 'steer',
+      method: 'threads.steer',
+      params: { id: 'thr_a', turnId, text: 'focus on tests' },
+    });
+    expect(accepted).toEqual({
+      id: 'steer',
+      ok: true,
+      result: {
+        accepted: true,
+        turnId,
+        steerId: expect.stringMatching(/^str_/),
+      },
+    });
+    expect(steered).toEqual([
+      { steerId: expect.stringMatching(/^str_/), text: 'focus on tests' },
+    ]);
+
+    const stale = await dispatch(handlers, {
+      id: 'stale',
+      method: 'threads.steer',
+      params: { id: 'thr_a', turnId: 'turn_stale', text: 'too late' },
+    });
+    expect(stale).toEqual({
+      id: 'stale',
+      ok: false,
+      error: { code: 'turn-mismatch', message: expect.any(String) },
+    });
+
+    resolve();
+  });
+
   it('reports a provider-unavailable failure through threads.send', async () => {
     const { ctx, handlers } = fixture();
     ctx.repos.projects.add({
