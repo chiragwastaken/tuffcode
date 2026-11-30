@@ -14,8 +14,7 @@ const PROVIDERS: { value: SearchProviderId; label: string }[] = [
   { value: 'exa', label: 'Exa' },
 ];
 
-function statusText(status: SearchStatus | null): string {
-  if (status === null) return 'Checking the key.';
+function statusText(status: SearchStatus): string {
   if (status.source === 'env') return 'Using TUFFCODE_SEARCH_API_KEY from the environment.';
   if (status.keyConfigured) return 'A key is stored in the OS keychain.';
   return 'No key configured, so web_search is not offered.';
@@ -57,7 +56,11 @@ export function SearchSection() {
     if (value === null) return;
     setActionError(null);
     setTestResult(null);
-    await controller.save({ searchProvider: value as SearchProviderId });
+    const searchProvider = value as SearchProviderId;
+    // The select is bound to the draft, so update it before the store round-trip;
+    // otherwise the control snaps back to the stored value until the section remounts.
+    controller.update({ searchProvider });
+    await controller.save({ searchProvider });
     try {
       setStatus(await rpc.request('search.status', {}));
     } catch (error) {
@@ -140,7 +143,7 @@ export function SearchSection() {
           <SettingsRow
             label="API key"
             htmlFor="search-key"
-            description={statusText(status)}
+            description={status === null ? 'Checking the key.' : statusText(status)}
             error={actionError ?? undefined}
           >
             <div className="flex flex-wrap items-center gap-2">
@@ -173,7 +176,7 @@ export function SearchSection() {
               <Button
                 size="sm"
                 variant="outline"
-                disabled={busy !== null || status?.keyConfigured !== true}
+                disabled={busy !== null || status?.source !== 'stored'}
                 onClick={() => void clearKey()}
               >
                 {busy === 'clear' ? <Spinner size="sm" label="Clearing" /> : null}
