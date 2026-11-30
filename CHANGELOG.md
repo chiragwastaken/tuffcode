@@ -3,14 +3,28 @@
 All notable changes to Tuffcode are documented here. The format follows Keep a Changelog, and
 the project uses semantic versioning.
 
-## [Unreleased]
+## [0.3.3] - 2026-11-30
+
+### Prompt
+- The base prompt is a 480 token core, down from 1933. It carries identity, doing the work, truth,
+  verification, one precedence order, reporting, the four craft rules and three reasoning rules,
+  and it names no operating system and no tool, so one core serves every host and adapter.
+- The child core fell from 1465 to 318 tokens, and plan mode from 371 to 234. The child keeps the
+  working method, evidence and reporting rules and drops skills, the todo list, delegation and
+  approvals, so it never promises a tool its profile did not offer.
+- A generated environment section describes the host platform and the shell the bash tool actually
+  spawns, so a Linux turn is never told about pwsh, taskkill or drive letters.
+- Eleven capability-gated sections (investigation, editing, shell, tracking, delegation, memory,
+  skills, web, browser, diagnostics and frontend) are emitted only when the turn offers the tools
+  they describe. Plan mode is a turn mode, not a capability, and is placed by the turn's mode.
+- Per-model variants add at most three lines for Claude, GPT, Gemini and terser models, with a
+  default that batches independent tool calls.
+- One assembly path builds the core, environment, variant, capability sections, plan mode, custom
+  instructions, project rules, skills, brain block, retrieved memory, turn context and user
+  message. `prompt.preview` returns the same sections with token counts, and the static prefix
+  stays cache-friendly.
 
 ### Linux support
-
-Each item below lands through its own pull request in the round 9 stack, so this entry describes the
-release those pull requests make up: `main` alone does not contain them yet, and this document must
-merge last. The build command it refers to arrives with the Linux packaging pull request.
-
 - Linux is a first class target alongside Windows. `pnpm build:linux` produces
   `Tuffcode-<version>-x86_64.AppImage`, `Tuffcode_<version>_amd64.deb` and `latest-linux.yml`, with
   a desktop entry, a PNG icon set, `tuffcode` as the package and executable name, and an AppArmor
@@ -36,10 +50,137 @@ merge last. The build command it refers to arrives with the Linux packaging pull
 - The Playwright harness runs on Linux with an isolated XDG data directory, and `bench-memory`
   samples the real process tree there.
 
-### Fixes
-- SIGTERM, SIGINT, SIGHUP and a logind shutdown stop the server utility process and quit the
-  same way closing the window does. A server that ignores its shutdown request is killed after
-  `SHUTDOWN_TIMEOUT_MS`, and a second signal no longer starts a second teardown.
+### Remote access
+- The server can serve the built web app to a paired phone: SPA fallback, a per-request content
+  security policy, and a service worker with an offline shell. The desktop policy keeps its
+  loopback `connect-src`; only the served page gets the wider one.
+- Pairing uses an 8 character code from a 32 symbol alphabet, valid for 5 minutes, rate limited,
+  stored as an HMAC of the code under a server secret, and replaced by a hashed session row behind
+  an `HttpOnly; SameSite=Strict` cookie valid for 30 days.
+- A paired device is authorized by a default-deny allowlist per method and per event. It can list
+  projects and threads, read and add review comments, send, stream, interrupt, approve, answer a
+  subagent question, and read diffs and checkpoints. It is refused the terminal, settings writes,
+  provider and MCP changes, permission-mode changes, plugins, diagnostics and git push.
+- Revoke, session expiry, bearer-token rotation and disabling the feature cut live sockets. The
+  remote listener is separate from the loopback one and closes when the feature is off, so nothing
+  beyond loopback is reachable until it is enabled.
+- Pairing links are built from the configured public URL, a concrete non-loopback bind address or
+  a non-loopback request origin, and refused with `no-public-url` when none exists. Plain HTTP off
+  loopback carries the cookie only with an explicit opt-in (`allowInsecureLan`, off by default).
+- Settings shows paired and connected devices with a revoke action. The phone layout uses a
+  drawer, hides the terminal, and keeps the page interactive while the drawer is closed.
+- The served shell rewrites root-relative `./` asset URLs to `/`, so a deep link such as
+  `/project/p/thread/t` loads its modules instead of a 404.
+- The desktop renders the pairing URL as an inline SVG QR from `uqr`, with a live countdown and a
+  Refresh action, and an expired code leaves the page.
+- A served page with no session shows one code field and claims through `/pair/claim`, and the
+  desktop loopback listener answers 403 `session-auth-unsupported`.
+- A wildcard bind picks a deterministic RFC1918 IPv4 address and publishes no candidate until the
+  transport and host preflight pass.
+- One `dev_<16 hex>` id per database is returned by `GET /bootstrap` and `POST /pair/claim`, and
+  the sidebar groups projects and threads by device with a footer switcher.
+
+### Subagents and council
+- Every way a child or a council task can stop now leaves a terminal status and a reason the
+  parent shows. Deleting a parent thread cancels its live children and removes their rows, a
+  cancelled child keeps its reason, and a reply cut by `max_tokens` ends as an error instead of
+  finishing quietly.
+- One tool profile per role decides what the model is offered, what the policy executes and what
+  the prompt names. A parity test holds those three surfaces equal for every role and adapter, and
+  a refused call returns a recoverable error that lists the allowed tools.
+- Children share one running budget across parents (`subagentConcurrency`, default 4, max 8),
+  resumed children count against it, open questions survive a restart, and a worker checkout with
+  no commits and no uncommitted work is reclaimed when it finishes.
+- The dock shows running children and keeps a failed or cancelled child as its own chip with its
+  status dot, instead of folding it into "finished". The pane keeps a tab per child.
+- Read-only, plan mode and explorer children judge a command by the shell that will run it
+  (POSIX, PowerShell or cmd). Quoted content is allowed when inert and refused only when it hides
+  an operator or a denied flag; backslash escapes, command substitution and shell variable
+  expansion are refused.
+- Council recovery keeps any checkout that holds uncommitted or untracked work, a captain
+  escalation no longer strands a plan with a fan-in task, and the runner reserves the turn slot so
+  a queued send cannot start a second concurrent turn.
+- The timeline shows one row per settled child after the turn that spawned it, and one expandable
+  `N subagents` row for live children.
+
+### Checkpoints and git
+- A checkpoint includes untracked files, keeps the thread branch where it is, and restores what was
+  staged as well as what was modified. A tracked file that `.gitignore` also matches is no longer
+  dropped, a clean-tree checkpoint can remove files created after it, and pathspec matching is
+  literal.
+- The Changes panel can save a checkpoint, and a checkpoint selected as the diff base reports an
+  empty diff right after it was taken.
+- Commit and push from the thread shows the first `fatal:`, `error:` or `! [rejected]` line, checks
+  `gh` before pushing, and lists the files a one-click commit will stage.
+
+### Prompt and providers
+- Unresolved review comments are carried into the next turn, newest first, capped at 100 comments
+  and 500 characters each under a 2000 token budget, with an omitted count. `delivered_at`
+  (migration 17) records the first turn that carried a comment, so it stops repeating without
+  being marked resolved.
+- The Anthropic adapter sends `thinking: { type: 'adaptive' }` with `output_config.effort` to
+  Claude 4.6 and later, and the manual token budget to 4.5 and earlier, and no longer inflates
+  `max_tokens` for adaptive turns.
+- The composer warns before send about images the attachment budget will drop, using the caps the
+  server enforces (`MAX_ATTACHMENT_BASE64_CHARS`, `MAX_SEND_BASE64_CHARS` in contracts).
+
+### MCP and secrets
+- The OAuth callback persists the token bundle before it updates its cache, so a failed exchange
+  leaves the previous bundle in place.
+- `tools/list` follows pagination up to 20 pages, a server resolves by exact id or unique label,
+  `isError` results arrive as failures, and a transient spawn, timeout or transport failure retries
+  with capped backoff up to ten attempts.
+- A connector writes the credential before the row, so a rejected keyring write leaves no row and a
+  failed update leaves the previous row and credential intact.
+- `TUFFCODE_SECRETS_BACKEND=env` selects a read-only backend, bootstrap and diagnostics expose
+  `secretBackend`, and the failure copy names the backend, cause and fix.
+
+### Appearance
+- Fifteen editor themes with a one-click preview gallery. The built-in Dark and Light palettes are
+  copied from `tokens.css` and a test fails when they drift; text tokens meet 4.5:1 in every
+  palette, and Plan has its own foreground token distinct from Running.
+- Code blocks highlight again: the content security policy allows `'wasm-unsafe-eval'`, which
+  Shiki's WebAssembly needs.
+- The theme picker is one Tab stop with arrow keys.
+
+### Performance
+- The renderer is minified and split, with `@tuffcode/ui` subpaths for markdown, diff and terminal
+  plus lazy inspector and pane panels. The largest initial chunk fell from 2,381 kB to 968.7 kB.
+- Vendor adapters load on first use: the server entry went from 3.39 MB to 0.73 MB and reaches
+  `/health` in a median 176 ms, from 266 ms.
+- `pnpm bench:memory` gates summed private bytes at 300 MB and a 64 MB JS heap, and reports working
+  set without gating it. The retired 450 MB working-set target was below the measured floor.
+- The 5000 row cap bounds every row type, drops tool calls and turns, and replaces the dropped
+  range with one summary notice that carries the counts.
+
+### Reliability and tests
+- Process guards log a promise rejected outside a turn instead of taking the server down, and log
+  an uncaught exception before exiting, so startup recovery marks the turns that were running.
+- The test fixture builds one git repository template instead of spawning seven git processes per
+  hook: the suite went from 1065 git spawns to 222 and no longer flakes under load. The pty round
+  trip tests use a measured 60 second budget.
+- Playwright covers the mobile flow (pairing, service worker, offline shell, two devices with one
+  revoked, disable), the proof that every subagent stop has a reason, and the theme palette
+  assertions.
+- One shutdown controller drains the server on window close, SIGTERM, SIGINT, SIGHUP, a logind
+  `powerMonitor` shutdown, and on Windows the window's `query-session-end` and `session-end`, with
+  a SIGKILL at `SHUTDOWN_TIMEOUT_MS`.
+
+### Updates
+- Linux updater gate: updates require an AppImage or a deb, and every other package reports
+  `unavailable` before any feed call.
+- The updater has `stable`, `beta` and `nightly` channels. Nightly is one pinned semver prerelease
+  per base version, `v0.3.3-nightly`, whose assets are replaced on every merge; the provider reads
+  the version from `nightly.yml` inside that release. Stable refuses a downgrade through
+  `isUpdateAvailable`.
+- AppImage lock release: Restart now releases the single instance lock in `will-quit`, registers
+  `before-quit-for-update`, and retries a busy lock using `APPIMAGE_SILENT_INSTALL`.
+
+### Release
+- The release workflow builds Windows and Linux artifacts without electron-builder publish, creates
+  or reuses the GitHub release, publishes it, and fails verification if the release is still a
+  draft.
+- v0.3.3 is published from the release commit `38f99e9`.
 
 ## [0.3.2] - 2026-11-26
 
