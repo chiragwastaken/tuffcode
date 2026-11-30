@@ -8,38 +8,43 @@ import type { AdapterLogger, TurnRetryBudget } from '@tuffcode/contracts';
 
 /** Total attempts one request may reach, including its first. */
 export const DEFAULT_MAX_ATTEMPTS = 10;
+/** Every request gets this many attempts even when the shared pool is empty. */
+export const MIN_ATTEMPTS = 3;
 /** The first backoff ceiling; it doubles per retry until the cap. */
 export const RETRY_BASE_MS = 500;
 export const RETRY_CAP_MS = 20000;
 
 /**
- * A turn's shared retry allowance. `maxAttempts` is the total attempts one request
- * may reach; the first attempt of each request is free, so a turn with many tool
- * steps still runs while the retries it can spend stay bounded.
+ * A turn's retry allowance. Every request gets `minAttempts` attempts for free, so a
+ * blip late in a turn is still absorbed; retries above that floor draw from a shared
+ * pool, so a turn cannot fan out into hundreds of calls. `maxAttempts` caps a single
+ * request, and the pool holds `maxAttempts - 1` extra retries for the whole turn.
  */
 export class RetryBudget implements TurnRetryBudget {
-  private retries = 0;
+  private extras = 0;
+  readonly minAttempts: number;
 
   constructor(readonly maxAttempts: number = DEFAULT_MAX_ATTEMPTS) {
     if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
       throw new RangeError('a retry budget needs at least one attempt');
     }
+    this.minAttempts = Math.min(MIN_ATTEMPTS, maxAttempts);
   }
 
-  /** Retries spent by every request on this budget so far. */
-  get retriesSpent(): number {
-    return this.retries;
+  /** Extra retries spent from the shared pool. */
+  get extraRetriesSpent(): number {
+    return this.extras;
   }
 
-  /** Attempts still available to a request that starts now. */
-  get attemptsLeft(): number {
-    return this.maxAttempts - this.retries;
+  /** Extra retries the turn can still spend above the per-request floor. */
+  get extraRetriesLeft(): number {
+    return this.maxAttempts - 1 - this.extras;
   }
 
-  /** Spend one retry, or return false when the turn's allowance is gone. */
-  spend(): boolean {
-    if (this.retries >= this.maxAttempts - 1) return false;
-    this.retries += 1;
+  /** Spend one retry above the per-request floor, or false when the pool is gone. */
+  spendExtra(): boolean {
+    if (this.extras >= this.maxAttempts - 1) return false;
+    this.extras += 1;
     return true;
   }
 }
@@ -211,7 +216,11 @@ export async function runWithRetry<T>(
       ...failure.logFields,
     });
     if (!failure.retryable) throw failure.terminal(attempts);
-    if (!options.budget.spend()) throw failure.terminal(attempts);
+    // Every request keeps its floor; above it, a retry must come from the turn pool.
+    if (attempts >= options.budget.maxAttempts) throw failure.terminal(attempts);
+    if (attempts >= options.budget.minAttempts && !options.budget.spendExtra()) {
+      throw failure.terminal(attempts);
+    }
     const delay = failure.immediate
       ? 0
       : failure.retryAfterMs !== undefined

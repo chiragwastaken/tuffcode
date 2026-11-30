@@ -479,14 +479,14 @@ describe('OpenAIClient', () => {
     expect(delays[0]).toBeLessThanOrEqual(45000);
   });
 
-  it('counts the token-field retry against the shared budget', async () => {
+  it('counts the token-field retry toward the ten attempts', async () => {
     let calls = 0;
     const client = new OpenAIClient(
       { baseUrl: 'http://x/v1', headers: {}, secret: null, maxTokens: 64 },
       {
         fetchFn: async () => {
           calls += 1;
-          return response(400, TOKEN_FIELD_ERROR);
+          return calls === 1 ? response(400, TOKEN_FIELD_ERROR) : response(500);
         },
         sleep: async () => {},
         logger,
@@ -494,33 +494,31 @@ describe('OpenAIClient', () => {
     );
 
     await expect(
-      client.stream(
-        { ...request, model: 'mock-model' },
-        new AbortController().signal,
-        new RetryBudget(1),
-      ),
-    ).rejects.toThrow('after 1 attempt');
-    expect(calls).toBe(1);
+      client.stream({ ...request, model: 'mock-model' }, new AbortController().signal),
+    ).rejects.toThrow('after 10 attempts');
+    expect(calls).toBe(10);
   });
 
-  it('shares one budget across a retry and a later restart', async () => {
-    const budget = new RetryBudget(4);
+  it('shares one pool across a retry and a later restart', async () => {
+    const budget = new RetryBudget();
     let calls = 0;
     const client = new OpenAIClient(
       { baseUrl: 'http://x/v1', headers: {}, secret: null },
       {
         fetchFn: async () => {
           calls += 1;
-          return calls <= 2 ? response(502) : response(200);
+          return response(502);
         },
         sleep: async () => {},
         logger,
       },
     );
 
-    await client.stream(request, new AbortController().signal, budget);
-    expect(calls).toBe(3);
-    expect(budget.retriesSpent).toBe(2);
+    await expect(
+      client.stream(request, new AbortController().signal, budget),
+    ).rejects.toThrow('after 10 attempts');
+    expect(calls).toBe(10);
+    expect(budget.extraRetriesSpent).toBe(7);
 
     let restarted = 0;
     const restartClient = new OpenAIClient(
@@ -537,9 +535,9 @@ describe('OpenAIClient', () => {
 
     await expect(
       restartClient.stream(request, new AbortController().signal, budget),
-    ).rejects.toThrow('after 2 attempts');
-    expect(restarted).toBe(2);
-    expect(budget.retriesSpent).toBe(3);
+    ).rejects.toThrow('after 5 attempts');
+    expect(restarted).toBe(5);
+    expect(budget.extraRetriesSpent).toBe(9);
   });
 
   it('does not retry a 400 that is not about the output token field', async () => {

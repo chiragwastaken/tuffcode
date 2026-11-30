@@ -391,26 +391,26 @@ describe('AnthropicClient', () => {
     expect(sleeps).toEqual([60000]);
   });
 
-  it('shares one budget across a retry and a later restart', async () => {
-    const budget = new RetryBudget(4);
+  it('shares one pool across a retry and a later restart', async () => {
+    const budget = new RetryBudget();
     let calls = 0;
     const client = new AnthropicClient(
       { baseUrl: 'https://api.anthropic.com', headers: {}, secret: 'key', maxTokens: 64 },
       {
         fetchFn: async () => {
           calls += 1;
-          return calls <= 2
-            ? new Response('overloaded', { status: 529 })
-            : new Response(streamOf(''));
+          return new Response('overloaded', { status: 529 });
         },
         sleep: async () => {},
         logger,
       },
     );
 
-    await client.stream(request, new AbortController().signal, budget);
-    expect(calls).toBe(3);
-    expect(budget.retriesSpent).toBe(2);
+    await expect(
+      client.stream(request, new AbortController().signal, budget),
+    ).rejects.toThrow('after 10 attempts');
+    expect(calls).toBe(10);
+    expect(budget.extraRetriesSpent).toBe(7);
 
     let restarted = 0;
     const restartClient = new AnthropicClient(
@@ -427,9 +427,9 @@ describe('AnthropicClient', () => {
 
     await expect(
       restartClient.stream(request, new AbortController().signal, budget),
-    ).rejects.toThrow('after 2 attempts');
-    expect(restarted).toBe(2);
-    expect(budget.retriesSpent).toBe(3);
+    ).rejects.toThrow('after 5 attempts');
+    expect(restarted).toBe(5);
+    expect(budget.extraRetriesSpent).toBe(9);
   });
 
   it('maps 401 to a non-retryable error without retrying', async () => {
