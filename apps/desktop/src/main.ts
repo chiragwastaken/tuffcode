@@ -61,7 +61,6 @@ import {
   type BrowserHost,
   type BrowserPage,
   type BrowserPolicyState,
-  type BrowserRequestEntry,
   type BrowserViewState,
   type NotificationDelivery,
   type NotificationShowOutcome,
