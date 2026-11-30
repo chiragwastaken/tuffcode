@@ -60,6 +60,7 @@ const updaterMock = vi.hoisted(() => {
         vi.fn<
           () => Promise<{ isUpdateAvailable: boolean; updateInfo: { version: string } } | null>
         >(),
+      isUpdaterActive: vi.fn<() => boolean>(),
       quitAndInstall: vi.fn<() => void>(),
     },
   };
@@ -142,6 +143,8 @@ beforeEach(() => {
   updaterMock.autoUpdater.allowPrerelease = false;
   updaterMock.autoUpdater.allowDowngrade = false;
   updaterMock.autoUpdater.checkForUpdates.mockReset();
+  updaterMock.autoUpdater.isUpdaterActive.mockReset();
+  updaterMock.autoUpdater.isUpdaterActive.mockReturnValue(true);
   updaterMock.autoUpdater.quitAndInstall.mockReset();
   appMock.getVersion.mockReset();
   appMock.getVersion.mockReturnValue('0.1.3');
@@ -591,6 +594,29 @@ describe('checkNow', () => {
     );
     expect(updaterMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
     expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+  });
+
+  it('names the missing update configuration when the updater is inactive elsewhere', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue(null);
+    updaterMock.autoUpdater.isUpdaterActive.mockReturnValue(false);
+
+    const outcome = await checkNow({ env: {}, packaged: true, platform: 'win32' });
+
+    expect(outcome.status).toBe('unavailable');
+    expect(outcome.detail).toBe('This build cannot update itself: app-update.yml is missing.');
+  });
+
+  it('names the missing update configuration when a Linux AppImage has no feed file', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue(null);
+    updaterMock.autoUpdater.isUpdaterActive.mockReturnValue(false);
+
+    const outcome = await checkNow({
+      env: { APPIMAGE: '/tmp/Tuffcode.AppImage' },
+      packaged: true,
+      platform: 'linux',
+    });
+
+    expect(outcome.detail).toBe('This build cannot update itself: app-update.yml is missing.');
   });
 
   it('names the package type in the unavailable detail', async () => {

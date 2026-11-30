@@ -23,6 +23,12 @@ const LAUNCH_CHECK_DELAY_MS = 3000;
 
 const DISABLED_DETAIL = 'Updates are disabled in this build.';
 const BUSY_DETAIL = 'An update check is already in progress.';
+/**
+ * The Linux build that cannot replace itself is reported before the check by
+ * updaterDisabledDetail, so reaching the null result below means the updater is inactive
+ * for the one remaining reason: no app-update.yml in the packaged resources.
+ */
+const INACTIVE_CONFIG_DETAIL = 'This build cannot update itself: app-update.yml is missing.';
 
 export interface UpdaterOptions {
   env?: Record<string, string | undefined>;
@@ -204,7 +210,10 @@ export async function checkNow(options: UpdaterOptions = {}): Promise<UpdateChec
     applyUpdateChannel(channel);
     const result = await autoUpdater.checkForUpdates();
     if (result === null) {
-      return { status: 'unavailable', version: null, detail: BUSY_DETAIL, checkedAt };
+      // electron-updater resolves null both for an inactive updater and for a check
+      // that is already running; only the second case is genuinely busy.
+      const detail = autoUpdater.isUpdaterActive() ? BUSY_DETAIL : INACTIVE_CONFIG_DETAIL;
+      return { status: 'unavailable', version: null, detail, checkedAt };
     }
     const version = result.updateInfo.version;
     const current = app.getVersion();
