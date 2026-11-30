@@ -107,8 +107,6 @@ export interface PromptAssemblyInput {
   capabilities?: PromptCapabilities;
   /** The host the server runs on; absent omits the environment section. */
   platform?: PromptPlatform;
-  /** The user's configured shell, if any, used by the environment section. */
-  shell?: string | null;
   /** Provider and model ids, used to pick the small per-model variant. */
   model?: { providerId: string; modelId: string };
 }
@@ -159,7 +157,7 @@ export function assemblePrompt(input: PromptAssemblyInput): AssembledPrompt {
 
   const sections = [section('base', isChild ? CHILD_BASE_SYSTEM_PROMPT : CORE_SYSTEM_PROMPT)];
   if (input.platform !== undefined) {
-    sections.push(section('environment', buildEnvironmentSection(input.platform, input.shell)));
+    sections.push(section('environment', buildEnvironmentSection(input.platform)));
   }
   if (input.model !== undefined) {
     sections.push(section('variant', modelVariant(input.model.providerId, input.model.modelId)));

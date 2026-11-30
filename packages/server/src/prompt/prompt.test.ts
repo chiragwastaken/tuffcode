@@ -358,6 +358,21 @@ describe('prompt planning', () => {
     expect(skills?.text).toContain('`config` tool');
   });
 
+  it('emits diagnostics guidance when the cached session offers the tool', () => {
+    const ctx = setup();
+    const offered = previewWithServerTools(ctx, 'hello', {
+      ...ALL_SERVER_TOOLS,
+      diagnostics: true,
+    });
+    expect(offered.sections.some((section) => section.name === 'diagnostics')).toBe(true);
+
+    const withheld = previewWithServerTools(ctx, 'hello', {
+      ...ALL_SERVER_TOOLS,
+      diagnostics: false,
+    });
+    expect(withheld.sections.some((section) => section.name === 'diagnostics')).toBe(false);
+  });
+
   it('previews the child profile config exclusion', () => {
     const ctx = setup();
     ctx.repos.threads.create({
@@ -400,6 +415,60 @@ describe('prompt planning', () => {
 
     expect(result.sections.some((section) => section.name === 'skills')).toBe(false);
     expect(result.sections.find((section) => section.name === 'available-skills')).toBeUndefined();
+  });
+
+  it('keeps a search-only child from being told to write memory', () => {
+    const ctx = setup();
+    const addChild = (type: 'explorer' | 'worker', id: string): void => {
+      ctx.repos.threads.create({
+        id,
+        projectId: 'prj_p',
+        parentThreadId: 'thr_p',
+        title: `${type} child`,
+        providerId: 'prv_test',
+        modelId: 'model-x',
+        executionMode: 'work',
+        permissionMode: 'ask',
+        status: 'idle',
+        worktreePath: null,
+        branch: null,
+        baseBranch: 'main',
+        createdAt: ISO,
+        updatedAt: ISO,
+      });
+      ctx.repos.subagents.create({
+        childId: `sub_${id}`,
+        threadId: 'thr_p',
+        type,
+        providerId: 'prv_test',
+        model: 'model-x',
+        status: 'running',
+        task: 'map the code',
+        createdAt: ISO,
+      });
+      ctx.repos.subagents.setRunning(`sub_${id}`, id, ISO);
+    };
+    addChild('explorer', 'thr_explorer');
+    addChild('worker', 'thr_worker');
+
+    const handler = createPromptHandlers({
+      repos: ctx.repos,
+      runner: { serverToolsFor: () => ALL_SERVER_TOOLS },
+    }).get('prompt.preview');
+    if (handler === undefined) throw new Error('prompt.preview is not registered');
+
+    const explorer = handler({
+      threadId: 'thr_explorer',
+      message: 'map the code',
+    }) as PreviewResult;
+    const explorerMemory = explorer.sections.find((section) => section.name === 'memory')?.text;
+    expect(explorerMemory).toContain('evidence you can look up');
+    expect(explorerMemory).not.toContain('correct it with the memory tool');
+
+    const worker = handler({ threadId: 'thr_worker', message: 'map the code' }) as PreviewResult;
+    expect(worker.sections.find((section) => section.name === 'memory')?.text).toContain(
+      'correct it with the memory tool',
+    );
   });
 
   it('reports the injected brain ids and their reasons', () => {

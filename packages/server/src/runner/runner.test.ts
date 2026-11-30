@@ -1971,6 +1971,7 @@ describe('thread runner', () => {
         webSearch: false,
         browser: false,
         mcp: false,
+        diagnostics: false,
       },
     });
     const f = setup({ adapter });
@@ -1988,6 +1989,7 @@ describe('thread runner', () => {
       webSearch: false,
       browser: false,
       mcp: false,
+      diagnostics: false,
     });
     f.adapter.end();
   });

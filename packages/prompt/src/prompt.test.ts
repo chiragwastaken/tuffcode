@@ -104,12 +104,14 @@ describe('environment section', () => {
     expect(text).toContain('new files use LF');
   });
 
-  it('starts the shell chain with the user shell', () => {
-    expect(buildEnvironmentSection('linux', 'zsh')).toContain('Shell: zsh, then bash');
-    expect(buildEnvironmentSection('darwin')).toContain('Shell: zsh');
-    expect(buildEnvironmentSection('win32', 'pwsh')).toContain(
-      'Shell: pwsh, then powershell, then cmd',
-    );
+  it('names only shells the command runner spawns', () => {
+    expect(buildEnvironmentSection('win32')).toContain('Shell: pwsh, then powershell, then cmd');
+    for (const platform of ['linux', 'darwin'] as const) {
+      const text = buildEnvironmentSection(platform);
+      expect(text).toContain('Shell: bash -lc');
+      expect(text).toContain('/bin/sh');
+      expect(text).not.toContain('zsh');
+    }
   });
 });
 
@@ -141,12 +143,14 @@ describe('capability sections', () => {
   const FULL: PromptCapabilities = {
     subagent: true,
     extra: true,
+    mcp: true,
     todo: true,
     skill: true,
     webFetch: true,
     webSearch: true,
     browser: true,
     diagnostics: true,
+    memoryWrite: true,
     hasSearch: true,
     hasEdit: true,
     hasShell: true,
@@ -155,12 +159,14 @@ describe('capability sections', () => {
     ...FULL,
     subagent: false,
     extra: false,
+    mcp: false,
     todo: false,
     skill: false,
     webFetch: false,
     webSearch: false,
     browser: false,
     diagnostics: false,
+    memoryWrite: false,
     hasEdit: false,
     hasShell: false,
   };
@@ -250,6 +256,41 @@ describe('capability sections', () => {
     expect(plan).toContain('Phases:');
     expect(plan).toContain('Exit condition:');
     expect(plan).toContain('Do not start implementing.');
+  });
+
+  it('keeps the MCP sentence behind the mcp capability', () => {
+    const withMcp = assemblePrompt({
+      capabilities: FULL,
+      turnContext: context,
+      userMessage: 'build it',
+    });
+    expect(withMcp.systemPrompt).toContain('List MCP tools before guessing one.');
+
+    const withoutMcp = assemblePrompt({
+      capabilities: { ...FULL, mcp: false },
+      turnContext: context,
+      userMessage: 'build it',
+    });
+    expect(withoutMcp.systemPrompt).not.toContain('List MCP tools');
+    expect(withoutMcp.systemPrompt).toContain('# Skills');
+  });
+
+  it('tells a search-only agent to look notes up instead of correcting them', () => {
+    const searchOnly = assemblePrompt({
+      capabilities: { ...FULL, memoryWrite: false },
+      turnContext: context,
+      userMessage: 'build it',
+    });
+    const memory = searchOnly.sections.find((entry) => entry.name === 'memory')?.text ?? '';
+    expect(memory).toContain('evidence you can look up');
+    expect(memory).not.toContain('correct it with the memory tool');
+
+    const writer = assemblePrompt({
+      capabilities: FULL,
+      turnContext: context,
+      userMessage: 'build it',
+    });
+    expect(writer.systemPrompt).toContain('correct it with the memory tool');
   });
 
   it('keeps environment, variant and guidance in the cached prefix', () => {

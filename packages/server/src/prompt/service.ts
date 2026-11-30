@@ -72,7 +72,7 @@ interface SkillPlan {
  * options; file tools come from the child profile or the user's enabled-tool list, so a
  * read-only turn carries no editing or shell guidance. A child's profile also decides
  * which server tools it may use: it never gets delegation, skills, browser or
- * diagnostics, and it keeps memory through its own memory tools.
+ * diagnostics, and it may correct memory only when it offers a memory write.
  */
 function promptCapabilities(
   settings: Settings,
@@ -83,9 +83,11 @@ function promptCapabilities(
     profile === undefined ||
     profile.offer.some((entry) => entry === name || (prefixed && entry.startsWith(`${name}:`)));
   const fileTools: readonly string[] = profile?.offer ?? settings.enabledTools;
+  const extraTool = toolOptions?.extra ?? true;
   return {
     subagent: allows('subagent') && (toolOptions?.subagent ?? settings.capabilities.subagents),
-    extra: profile === undefined ? (toolOptions?.extra ?? true) : allows('memory', true),
+    extra: profile === undefined ? extraTool : allows('memory', true),
+    mcp: extraTool && allows('mcp', true) && (toolOptions?.mcp ?? settings.capabilities.connectors),
     todo: allows('todo') && (toolOptions?.todo ?? settings.capabilities.todo),
     skill: allows('skill') && (toolOptions?.skill ?? settings.capabilities.skills),
     webFetch: allows('web_fetch') && (toolOptions?.webFetch ?? settings.capabilities.webFetch),
@@ -93,6 +95,7 @@ function promptCapabilities(
       allows('web_search') && (toolOptions?.webSearch ?? settings.capabilities.webSearch),
     browser: allows('browser') && (toolOptions?.browser ?? settings.capabilities.browser),
     diagnostics: allows('diagnostics') && toolOptions?.diagnostics === true,
+    memoryWrite: profile === undefined ? extraTool : allows('memory:add'),
     hasSearch: fileTools.includes('grep') || fileTools.includes('glob'),
     hasEdit: fileTools.includes('edit') || fileTools.includes('write'),
     hasShell: fileTools.includes('bash'),
@@ -258,7 +261,6 @@ export function planPrompt(repos: Repos, input: PromptPlanInput): PromptPlan {
     role,
     capabilities: promptCapabilities(settings, input.toolOptions, profile),
     platform: promptPlatform(process.platform),
-    shell: settings.shell,
     model: { providerId: thread.providerId, modelId: thread.modelId },
     customInstructions: settings.customInstructions,
     projectRules: projectRules.text,
