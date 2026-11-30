@@ -567,6 +567,18 @@ export function groupTimeline({
         state.assistant.text += payload.text;
         break;
       }
+      case 'text.reset': {
+        const state = turnState(payload.turnId);
+        // A restarted request re-streams the whole reply. Drop the failed attempt's
+        // row so the retry's answer is the only assistant text for this turn.
+        if (state.assistantFinal) break;
+        if (state.assistant) {
+          const index = items.indexOf(state.assistant);
+          if (index >= 0) items.splice(index, 1);
+          state.assistant = null;
+        }
+        break;
+      }
       case 'reasoning.delta': {
         if (payload.text.length === 0) break;
         const state = turnState(payload.turnId);

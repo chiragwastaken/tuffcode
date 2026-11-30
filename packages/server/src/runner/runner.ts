@@ -413,6 +413,19 @@ export function createRunner(deps: RunnerDeps): Runner {
     });
   }
 
+  /**
+   * Drops whatever the turn buffered without writing it. A restarted request
+   * re-streams its whole reply, so the failed attempt's prefix must not become a
+   * row of its own: the reset event that follows is what removes it from readers
+   * that already saw it.
+   */
+  function discardDeltas(turnId: string): void {
+    const buffer = deltaBuffers.get(turnId);
+    if (buffer === undefined) return;
+    deltaBuffers.delete(turnId);
+    clearTimeout(buffer.timer ?? undefined);
+  }
+
   /** Buffers one delta, flushing first when the type changes so the order is kept. */
   function recordDelta(
     threadId: string,
@@ -574,6 +587,15 @@ export function createRunner(deps: RunnerDeps): Runner {
         // interrupt already wrote its boundary, so a late delta, approval, or finish
         // must not land in the log or move the thread.
         if (state.cancelled || state.settled) break;
+        if (event.type === 'text.reset') {
+          // The adapter restarted the same request: its retry streams the whole
+          // reply, so the failed attempt's text leaves the persisted message and
+          // the buffered prefix never becomes a row.
+          state.text = '';
+          discardDeltas(turnId);
+          appendEvent(thread.id, event);
+          continue;
+        }
         if (event.type === 'text.delta') state.text += event.text;
         if (event.type === 'turn.finished') {
           // Persist and broadcast the boundary before anything else observes it.

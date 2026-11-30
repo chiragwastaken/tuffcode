@@ -33,3 +33,4 @@ export {
   type TransportClass,
 } from './retry.js';
 export { createOpenAIChatAdapter, type OpenAIChatAdapterOverrides } from './openai/index.js';
+export { DEFAULT_IDLE_TIMEOUT_MS, StreamInterrupted } from './stream.js';

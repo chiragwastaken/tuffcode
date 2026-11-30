@@ -136,6 +136,7 @@ function toolUseEvents(index: number): FixtureEvent[] {
         usage: { output_tokens: 1 },
       },
     },
+    { event: 'message_stop', data: { type: 'message_stop' } },
   ];
 }
 
@@ -171,7 +172,30 @@ function multiToolUseEvents(
       usage: { output_tokens: 1 },
     },
   });
+  events.push({ event: 'message_stop', data: { type: 'message_stop' } });
   return events;
+}
+
+/** A reply that ends without the message_stop event Anthropic uses to close it. */
+function truncatedTextEvents(text: string): FixtureEvent[] {
+  return [
+    {
+      event: 'content_block_delta',
+      data: {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text },
+      },
+    },
+    {
+      event: 'message_delta',
+      data: {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn' },
+        usage: { output_tokens: 1 },
+      },
+    },
+  ];
 }
 
 /** A promise plus its resolver, so a test can hold a tool call open mid-flight. */
@@ -887,6 +911,143 @@ describe('runTurn', () => {
       { type: 'error', message: 'anthropic: repeated identical tool call', retryable: false },
     ]);
     expect(result.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'error',
+    });
+  });
+
+  it('restarts a request that ended before message_stop when no tool ran', async () => {
+    const budget = new RetryBudget();
+    const client = new FakeClient([
+      streamOf(truncatedTextEvents('half')),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(client.requests).toHaveLength(2);
+    expect(budget.extraRetriesSpent).toBe(0);
+    expect(events.filter((event) => event.type === 'error')).toEqual([]);
+    expect(events.filter((event) => event.type === 'notice')).toHaveLength(1);
+    // The retry re-streams the reply, so the prefix is dropped before its deltas.
+    const resetIndex = events.findIndex((event) => event.type === 'text.reset');
+    expect(resetIndex).toBeGreaterThan(0);
+    expect(events.slice(0, resetIndex)).toContainEqual({
+      type: 'text.delta',
+      turnId: 'turn_1',
+      text: 'half',
+    });
+    expect(events.slice(resetIndex)).toContainEqual({
+      type: 'text.delta',
+      turnId: 'turn_1',
+      text: 'Hel',
+    });
+    expect(events.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'complete',
+    });
+  });
+
+  it('counts restarts above the attempt floor against the shared pool', async () => {
+    const budget = new RetryBudget(4);
+    const client = new FakeClient([
+      streamOf(truncatedTextEvents('half')),
+      streamOf(truncatedTextEvents('half')),
+      streamOf(truncatedTextEvents('half')),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(client.requests).toHaveLength(4);
+    expect(budget.extraRetriesSpent).toBe(1);
+    expect(events.filter((event) => event.type === 'error')).toEqual([]);
+    expect(events.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'complete',
+    });
+  });
+
+  it('reports an interrupted stream when the retry budget is spent', async () => {
+    const budget = new RetryBudget(1);
+    const client = new FakeClient([
+      streamOf(truncatedTextEvents('half')),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(client.requests).toHaveLength(1);
+    expect(budget.extraRetriesSpent).toBe(0);
+    expect(events.find((event) => event.type === 'error')).toMatchObject({
+      type: 'error',
+      retryable: true,
+    });
+    expect(events.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'error',
+    });
+  });
+
+  it('does not replay a request after a tool call has run', async () => {
+    const budget = new RetryBudget();
+    const client = new FakeClient([
+      streamOf(toolUseEvents(0)),
+      streamOf(truncatedTextEvents('half')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(client.requests).toHaveLength(2);
+    expect(budget.extraRetriesSpent).toBe(0);
+    expect(events.filter((event) => event.type === 'notice')).toEqual([]);
+    const error = events.find((event) => event.type === 'error');
+    expect(error?.type === 'error' ? error.message : '').toContain('message_stop');
+    expect(events.at(-1)).toEqual({
       type: 'turn.finished',
       turnId: 'turn_1',
       reason: 'error',

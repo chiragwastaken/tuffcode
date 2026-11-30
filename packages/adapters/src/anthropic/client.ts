@@ -20,6 +20,7 @@ import {
   type RequestCallContext,
   type RetryFailure,
 } from '../retry.js';
+import { DEFAULT_IDLE_TIMEOUT_MS, StreamInterrupted, readWithIdleTimeout } from '../stream.js';
 
 export interface AnthropicTextBlock {
   type: 'text';
@@ -488,6 +489,8 @@ export interface AnthropicSseEvent {
 export interface AnthropicSseOptions {
   signal?: AbortSignal;
   logger?: AdapterLogger;
+  /** A read that stays pending this long fails as a dead socket. */
+  idleTimeoutMs?: number;
 }
 
 type ParsedEvent =
@@ -527,6 +530,16 @@ function parseEvent(block: string): ParsedEvent {
   }
 }
 
+/** Anthropic closes a response with `message_stop`; anything else is an interruption. */
+function isMessageStop(event: AnthropicSseEvent): boolean {
+  const record =
+    typeof event.data === 'object' && event.data !== null
+      ? (event.data as Record<string, unknown>)
+      : null;
+  const type = record !== null && typeof record.type === 'string' ? record.type : event.event;
+  return type === 'message_stop';
+}
+
 /**
  * Reads Anthropic's SSE stream. The parser tolerates CRLF, CR, byte splits
  * inside a UTF-8 sequence, comment lines, multi-line data, and an event that
@@ -540,8 +553,10 @@ export async function* streamAnthropicSse(
   const decoder = new TextDecoder();
   const signal = options.signal;
   const logger = options.logger;
+  const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   let buffer = '';
   let overflow = false;
+  let terminal = false;
 
   const drain = function* (): Generator<AnthropicSseEvent> {
     while (true) {
@@ -553,7 +568,9 @@ export async function* streamAnthropicSse(
       if (parsed.kind === 'invalid') {
         logger?.debug('anthropic sse payload skipped', { reason: 'invalid json' });
       } else if (parsed.kind === 'data') {
-        yield { event: parsed.event, data: parsed.value };
+        const event = { event: parsed.event, data: parsed.value };
+        if (isMessageStop(event)) terminal = true;
+        yield event;
       }
     }
   };
@@ -572,7 +589,9 @@ export async function* streamAnthropicSse(
   try {
     while (true) {
       if (signal?.aborted) return;
-      const chunk = await reader.read();
+      const chunk = await readWithIdleTimeout(reader, idleTimeoutMs, () =>
+        new StreamInterrupted('anthropic stream idle for ' + String(idleTimeoutMs) + ' ms'),
+      );
       if (chunk.done) break;
       buffer += decoder.decode(chunk.value, { stream: true });
 
@@ -602,8 +621,13 @@ export async function* streamAnthropicSse(
       if (parsed.kind === 'invalid') {
         logger?.debug('anthropic sse payload skipped', { reason: 'invalid json' });
       } else if (parsed.kind === 'data') {
-        yield { event: parsed.event, data: parsed.value };
+        const event = { event: parsed.event, data: parsed.value };
+        if (isMessageStop(event)) terminal = true;
+        yield event;
       }
+    }
+    if (!terminal) {
+      throw new StreamInterrupted('anthropic stream ended before message_stop');
     }
   } catch (error) {
     if (signal?.aborted) return;
