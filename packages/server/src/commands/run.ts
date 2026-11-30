@@ -12,7 +12,7 @@ import { notFound } from '../errors.js';
 import type { EventBus } from '../events.js';
 import { planPrompt } from '../prompt/service.js';
 import type { Runner } from '../runner/runner.js';
-import { offeredToolOptions, turnToolPolicyFor } from '../runner/turn-options.js';
+import { promptToolOptions, turnToolPolicyFor } from '../runner/turn-options.js';
 import { discoverSkills } from '../skills/discover.js';
 import { pluginCommandDirs, pluginSkillRoots } from '../skills/roots.js';
 import type { Subagents } from '../subagents/types.js';
@@ -66,14 +66,13 @@ function previewPrompt(
   message: string,
 ): PromptPreview {
   const settings = deps.repos.settings.get();
-  const policy = turnToolPolicyFor(deps.repos, thread, settings).toolOptions;
-  const serverTools = deps.runner?.serverToolsFor(thread.id);
+  const policy = turnToolPolicyFor(deps.repos, thread, settings);
   const { assembly } = planPrompt(deps.repos, {
     thread,
     project,
     message,
     settings,
-    toolOptions: serverTools === undefined ? policy : offeredToolOptions(policy, serverTools),
+    toolOptions: promptToolOptions(policy, deps.runner?.serverToolsFor(thread.id)),
   });
   return { sections: assembly.sections, total: assembly.total };
 }

@@ -448,6 +448,65 @@ describe('createClaudeAdapter', () => {
     expect(calls).toBe(0);
   });
 
+  it('allows a worker Bash in accept-edits without asking', async () => {
+    const outcomes: ClaudePermissionResult[] = [];
+    const adapter = await createClaudeAdapter(provider, deps, {
+      queryFn: ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          yield initMessage('sess_child');
+          outcomes.push(
+            await options.canUseTool(
+              'Bash',
+              { command: 'echo ok' },
+              { signal: options.abortController.signal, toolUseID: 'toolu_child' },
+            ),
+          );
+        },
+      }),
+    });
+
+    await drain(
+      adapter.send('hi', {
+        ...turnContext(),
+        permissionMode: 'accept-edits',
+        toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+      }),
+    );
+
+    expect(outcomes[0]).toMatchObject({ behavior: 'allow' });
+  });
+
+  it('denies a worker Bash in ask mode with the tool and mode named', async () => {
+    const outcomes: ClaudePermissionResult[] = [];
+    const adapter = await createClaudeAdapter(provider, deps, {
+      queryFn: ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          yield initMessage('sess_child');
+          outcomes.push(
+            await options.canUseTool(
+              'Bash',
+              { command: 'echo ok' },
+              { signal: options.abortController.signal, toolUseID: 'toolu_child' },
+            ),
+          );
+        },
+      }),
+    });
+
+    await drain(
+      adapter.send('hi', {
+        ...turnContext(),
+        permissionMode: 'ask',
+        toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+      }),
+    );
+
+    expect(outcomes[0]).toMatchObject({ behavior: 'deny' });
+    const message = outcomes[0]?.behavior === 'deny' ? outcomes[0].message : '';
+    expect(message).toContain('Bash');
+    expect(message).toContain('ask mode');
+  });
+
   it('uses the configured executable and maps every permission mode', async () => {
     const calls: RecordedCall[] = [];
     let resolved = 0;

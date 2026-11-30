@@ -925,6 +925,75 @@ describe('runTurn', () => {
     expect(client.requests[0]?.toolOptions?.extra).toBe(false);
   });
 
+  it('runs a worker bash in accept-edits without asking', async () => {
+    let approvals = 0;
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          { id: 'toolu_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => {
+          approvals += 1;
+          return 'allow';
+        },
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: false });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain('ok');
+    expect(approvals).toBe(0);
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
+  it('denies a worker bash in ask mode immediately without asking', async () => {
+    let approvals = 0;
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          { id: 'toolu_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ permissionMode: 'ask', toolProfile: SUBAGENT_TOOL_PROFILES.worker }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => {
+          approvals += 1;
+          return 'allow';
+        },
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: true });
+    const output = finished?.type === 'tool.finished' ? finished.output : '';
+    expect(output).toContain('bash');
+    expect(output).toContain('requires approval in ask mode');
+    expect(approvals).toBe(0);
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
   it('refuses a profile-allowed web_fetch in read-only mode without calling the runner', async () => {
     let calls = 0;
     const withRunner: AdapterDeps = {

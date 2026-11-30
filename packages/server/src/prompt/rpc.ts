@@ -3,7 +3,7 @@ import type { Repos } from '../db/repos/index.js';
 import { notFound } from '../errors.js';
 import type { RpcHandler, RpcHandlers } from '../rpc.js';
 import type { Runner } from '../runner/runner.js';
-import { offeredToolOptions, turnToolPolicyFor } from '../runner/turn-options.js';
+import { promptToolOptions, turnToolPolicyFor } from '../runner/turn-options.js';
 import { getThread } from '../threads.js';
 import { planPrompt } from './service.js';
 
@@ -27,15 +27,13 @@ export function createPromptHandlers(deps: PromptHandlerDeps): RpcHandlers {
     const project = deps.repos.projects.get(thread.projectId);
     if (project === undefined) throw notFound('project not found');
     const settings = deps.repos.settings.get();
-    const policy = turnToolPolicyFor(deps.repos, thread, settings).toolOptions;
-    const serverTools = deps.runner?.serverToolsFor(thread.id);
+    const policy = turnToolPolicyFor(deps.repos, thread, settings);
     const { assembly, brain } = planPrompt(deps.repos, {
       thread,
       project,
       message,
       settings,
-      toolOptions:
-        serverTools === undefined ? policy : offeredToolOptions(policy, serverTools),
+      toolOptions: promptToolOptions(policy, deps.runner?.serverToolsFor(thread.id)),
     });
     return {
       sections: assembly.sections,

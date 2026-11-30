@@ -96,6 +96,22 @@ export function turnToolPolicyFor(
   });
 }
 
+/** The prompt-only options: the offered tools, minus config when the profile withholds it. */
+export function promptToolOptions(
+  policy: TurnToolPolicy,
+  serverTools: TurnToolOptions | undefined,
+): TurnToolOptions {
+  const offered =
+    serverTools === undefined ? policy.toolOptions : offeredToolOptions(policy.toolOptions, serverTools);
+  if (
+    policy.profile !== undefined &&
+    !policy.profile.offer.some((entry) => entry === 'config' || entry.startsWith('config:'))
+  ) {
+    return { ...offered, extra: false };
+  }
+  return offered;
+}
+
 /**
  * What a turn actually offers: the server's per-turn policy narrowed by what the
  * adapter session can execute. Prompt planning and the adapter context both read this,

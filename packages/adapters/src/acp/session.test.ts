@@ -533,6 +533,95 @@ describe('ACP adapter session over an in-process fake agent', () => {
     ]);
   });
 
+  function webFetchScript(): FakeScript {
+    return {
+      advertiseAcpMcp: true,
+      mcp: [
+        {
+          method: 'tools/call',
+          params: {
+            name: 'web_fetch',
+            arguments: { url: 'https://example.com', max_chars: 1000 },
+          },
+        },
+      ],
+    };
+  }
+
+  it('runs a worker web_fetch in accept-edits without asking', async () => {
+    let calls = 0;
+    const deps: AdapterDeps = {
+      logger: createLogger(),
+      resolveCommand: async () => null,
+      env: {},
+      extraTool: async () => {
+        calls += 1;
+        return 'fetched';
+      },
+    };
+    const { session, observed } = await openFakeSession(
+      webFetchScript(),
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    const events = await collect(
+      session.send(
+        'hello',
+        turnContext({
+          threadId: 'thr_1',
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+      ),
+    );
+
+    const called = observed.mcpOutcomes[0] as {
+      result: { content: { type: string; text: string }[]; isError?: boolean };
+    };
+    expect(called.result.isError).toBeUndefined();
+    expect(called.result.content).toEqual([{ type: 'text', text: 'fetched' }]);
+    expect(calls).toBe(1);
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
+  it('denies a worker web_fetch in ask mode immediately without asking', async () => {
+    let calls = 0;
+    const deps: AdapterDeps = {
+      logger: createLogger(),
+      resolveCommand: async () => null,
+      env: {},
+      extraTool: async () => {
+        calls += 1;
+        return 'fetched';
+      },
+    };
+    const { session, observed } = await openFakeSession(
+      webFetchScript(),
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    const events = await collect(
+      session.send(
+        'hello',
+        turnContext({
+          threadId: 'thr_1',
+          permissionMode: 'ask',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+      ),
+    );
+
+    const called = observed.mcpOutcomes[0] as {
+      result: { content: { type: string; text: string }[]; isError?: boolean };
+    };
+    expect(called.result.isError).toBe(true);
+    const text = called.result.content[0]?.text ?? '';
+    expect(text).toContain('web_fetch');
+    expect(text).toContain('requires approval in ask mode');
+    expect(calls).toBe(0);
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
   it('sends the system prompt only when the agent advertises support', async () => {
     const supported = await openFakeSession({ advertiseSystemPrompt: true });
     await collect(

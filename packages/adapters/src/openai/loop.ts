@@ -30,6 +30,7 @@ import {
   PARALLEL_TOOL_LIMIT,
   profileAllows,
   RepeatedToolCallGuard,
+  resolveChildApproval,
   resolveToolOptions,
 } from '../tool-policy.js';
 import { isExtraToolName } from '../extra-tools.js';
@@ -253,6 +254,23 @@ function planToolCall(
       result: { output: 'tool is not allowed in ' + ctx.permissionMode + ' mode', isError: true },
       decision,
     };
+  }
+  // A child turn has no approval surface. Resolve an approval from the parent's
+  // mode: accept-edits and full-auto already grant it, ask fails closed with a name.
+  if (ctx.toolProfile !== undefined) {
+    const resolved = resolveChildApproval(decision, ctx.permissionMode, name);
+    decision = resolved.decision;
+    if (decision === 'deny') {
+      return {
+        args,
+        parseError,
+        result: {
+          output: resolved.reason ?? 'tool is not allowed in ' + ctx.permissionMode + ' mode',
+          isError: true,
+        },
+        decision,
+      };
+    }
   }
   return { args, parseError, result: null, decision };
 }

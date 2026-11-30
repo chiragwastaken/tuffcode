@@ -33,7 +33,7 @@ import { z } from 'zod';
 import { isExtraToolName } from '../extra-tools.js';
 import { classifyExtraTool, classifySubagentTool } from '../openai/tools.js';
 import { redactToolInput } from '../redact.js';
-import { profileAllows } from '../tool-policy.js';
+import { profileAllows, resolveChildApproval } from '../tool-policy.js';
 import {
   TUFFCODE_SERVER_NAME,
   type TuffcodeToolSpec,
@@ -285,12 +285,23 @@ class AcpSession implements AdapterSession {
         return this.toolError(verdict.reason);
       }
     }
-    const decision =
+    let decision =
       name === SUBAGENT_TOOL_NAME
         ? classifySubagentTool(ctx.permissionMode, args)
         : isExtraToolName(name)
           ? classifyExtraTool(name, args, ctx.permissionMode)
           : 'deny';
+    // A child has no approval surface. accept-edits and full-auto already grant the
+    // call, ask fails closed with the tool named, and read-only denied above.
+    if (ctx.toolProfile !== undefined) {
+      const resolved = resolveChildApproval(decision, ctx.permissionMode, name);
+      decision = resolved.decision;
+      if (decision === 'deny') {
+        return this.toolError(
+          resolved.reason ?? `tool is not allowed in ${ctx.permissionMode} mode`,
+        );
+      }
+    }
     if (decision === 'deny') {
       return this.toolError(`tool is not allowed in ${ctx.permissionMode} mode`);
     }

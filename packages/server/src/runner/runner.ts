@@ -29,6 +29,7 @@ import {
   buildHandoffDigest,
   handoffChildren,
   offeredToolOptions,
+  promptToolOptions,
   turnReasoningEffort,
   turnToolPolicyFor,
 } from './turn-options.js';
@@ -743,18 +744,13 @@ export function createRunner(deps: RunnerDeps): Runner {
       // can be planned against the tools this turn actually offers. A subagent profile
       // that withholds config also withholds the skill that tells the model to use it.
       const toolOptions = offeredToolOptions(policy.toolOptions, session.serverTools);
-      const promptToolOptions =
-        policy.profile !== undefined &&
-        !policy.profile.offer.some((entry) => entry === 'config' || entry.startsWith('config:'))
-          ? { ...toolOptions, extra: false }
-          : toolOptions;
       const { assembly, reviewCommentIds } = planPrompt(repos, {
         thread,
         project,
         message: text,
         settings,
         now,
-        toolOptions: promptToolOptions,
+        toolOptions: promptToolOptions(policy, session.serverTools),
         brain,
       });
       // Token counts only: prompt text can contain user content and never belongs in logs.

@@ -20,6 +20,7 @@ import {
   classifyTool,
   isDestructiveCommand,
   readOnlyCommandRefusal,
+  type PermissionDecision,
 } from './openai/tools.js';
 
 /** A file tool, the delegation tool, or a server-owned extra tool. */
@@ -274,6 +275,30 @@ export function profileAllows(
     }
   }
   return { allowed: true };
+}
+
+/**
+ * Resolve an approval for a child turn, which has no surface to ask a human. The
+ * parent's mode is the policy: accept-edits and full-auto already grant the call, ask
+ * cannot be satisfied from a child, and read-only never reaches here because the
+ * classifier denies first. Never returns approve, so a child can never block.
+ */
+export function resolveChildApproval(
+  decision: PermissionDecision,
+  mode: PermissionMode,
+  name: string,
+): { decision: PermissionDecision; reason: string | null } {
+  if (decision !== 'approve') return { decision, reason: null };
+  if (mode === 'ask') {
+    return {
+      decision: 'deny',
+      reason:
+        'tool "' +
+        name +
+        '" requires approval in ask mode, but a subagent turn has no approval surface',
+    };
+  }
+  return { decision: 'allow', reason: null };
 }
 
 /** True when settings disabled this tool, so a call must be answered with an error. */

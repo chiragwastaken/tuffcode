@@ -291,6 +291,50 @@ describe('prompt planning', () => {
     expect(skills?.text).toContain('`config` tool');
   });
 
+  it('previews the child profile config exclusion', () => {
+    const ctx = setup();
+    ctx.repos.threads.create({
+      id: 'thr_child',
+      projectId: 'prj_p',
+      parentThreadId: 'thr_p',
+      title: 'child thread',
+      providerId: 'prv_test',
+      modelId: 'model-x',
+      executionMode: 'work',
+      permissionMode: 'ask',
+      status: 'idle',
+      worktreePath: null,
+      branch: null,
+      baseBranch: 'main',
+      createdAt: ISO,
+      updatedAt: ISO,
+    });
+    ctx.repos.subagents.create({
+      childId: 'sub_1',
+      threadId: 'thr_p',
+      type: 'explorer',
+      providerId: 'prv_test',
+      model: 'model-x',
+      status: 'running',
+      task: 'map the code',
+      createdAt: ISO,
+    });
+    ctx.repos.subagents.setRunning('sub_1', 'thr_child', ISO);
+
+    const handler = createPromptHandlers({
+      repos: ctx.repos,
+      runner: { serverToolsFor: () => ALL_SERVER_TOOLS },
+    }).get('prompt.preview');
+    if (handler === undefined) throw new Error('prompt.preview is not registered');
+    const result = handler({
+      threadId: 'thr_child',
+      message: 'add this MCP server with this token',
+    }) as PreviewResult;
+
+    expect(result.sections.some((section) => section.name === 'skills')).toBe(false);
+    expect(result.sections.find((section) => section.name === 'available-skills')).toBeUndefined();
+  });
+
   it('reports the injected brain ids and their reasons', () => {
     const ctx = setup();
     const rule = ctx.repos.brain.upsert({
