@@ -17,6 +17,14 @@ import {
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
 
+const context = {
+  providerId: 'prov-test',
+  model: 'test-model',
+  turnId: 'turn_1',
+  threadId: 'thr_1',
+  requestKind: 'turn' as const,
+};
+
 function transport(code: string, name = 'TypeError'): Error {
   const error = new TypeError('fetch failed');
   error.name = name;
@@ -164,13 +172,40 @@ describe('status helpers', () => {
   it('names the status class', () => {
     expect(statusClass(401)).toBe('auth');
     expect(statusClass(403)).toBe('auth');
-    expect(statusClass(429)).toBe('rate-limit');
-    expect(statusClass(503)).toBe('server');
-    expect(statusClass(400)).toBe('client');
+    expect(statusClass(429)).toBe('rate_limit');
+    expect(statusClass(529)).toBe('overloaded');
+    expect(statusClass(503)).toBe('server_error');
+    expect(statusClass(400)).toBe('client_error');
   });
 });
 
 describe('runWithRetry', () => {
+  it('logs nothing when the first attempt succeeds', async () => {
+    const lines: { level: string; msg: string; fields: Record<string, unknown> }[] = [];
+    const recorder = {
+      debug() {},
+      info() {},
+      warn(msg: string, fields?: Record<string, unknown>) {
+        lines.push({ level: 'warn', msg, fields: fields ?? {} });
+      },
+      error(msg: string, fields?: Record<string, unknown>) {
+        lines.push({ level: 'error', msg, fields: fields ?? {} });
+      },
+    };
+    const value = await runWithRetry(
+      {
+        budget: new RetryBudget(),
+        sleep: async () => {},
+        logger: recorder,
+        label: 'test',
+        context,
+      },
+      async () => ({ ok: true, value: 'ok' }),
+    );
+    expect(value).toBe('ok');
+    expect(lines).toEqual([]);
+  });
+
   it('stops at ten attempts and names the count', async () => {
     const budget = new RetryBudget();
     let calls = 0;
@@ -181,7 +216,7 @@ describe('runWithRetry', () => {
     };
     await expect(
       runWithRetry(
-        { budget, sleep: async () => {}, logger, label: 'test', random: () => 0 },
+        { budget, sleep: async () => {}, logger, label: 'test', context, random: () => 0 },
         async () => {
           calls += 1;
           return { ok: false, failure };
@@ -195,7 +230,7 @@ describe('runWithRetry', () => {
     const budget = new RetryBudget();
     let calls = 0;
     await expect(
-      runWithRetry({ budget, sleep: async () => {}, logger, label: 'test' }, async () => {
+      runWithRetry({ budget, sleep: async () => {}, logger, label: 'test', context }, async () => {
         calls += 1;
         return {
           ok: false,
@@ -221,7 +256,7 @@ describe('runWithRetry', () => {
     };
     await expect(
       runWithRetry(
-        { budget, sleep: async () => {}, logger, label: 'test', random: () => 0 },
+        { budget, sleep: async () => {}, logger, label: 'test', context, random: () => 0 },
         async () => {
           calls += 1;
           return { ok: false, failure: failing };
@@ -243,7 +278,7 @@ describe('runWithRetry', () => {
       let calls = 0;
       await expect(
         runWithRetry(
-          { budget, sleep: async () => {}, logger, label: 'test', random: () => 0 },
+          { budget, sleep: async () => {}, logger, label: 'test', context, random: () => 0 },
           async () => {
             calls += 1;
             return { ok: false, failure: failing };
@@ -259,7 +294,7 @@ describe('runWithRetry', () => {
     // The pool is gone, but the floor is still there.
     await expect(
       runWithRetry(
-        { budget, sleep: async () => {}, logger, label: 'test', random: () => 0 },
+        { budget, sleep: async () => {}, logger, label: 'test', context, random: () => 0 },
         async () => {
           return { ok: false, failure: failing };
         },
@@ -278,7 +313,7 @@ describe('runWithRetry', () => {
     for (let step = 0; step < 60; step += 1) {
       await expect(
         runWithRetry(
-          { budget, sleep: async () => {}, logger, label: 'test', random: () => 0 },
+          { budget, sleep: async () => {}, logger, label: 'test', context, random: () => 0 },
           async () => {
             calls += 1;
             return { ok: false, failure: failing };
@@ -301,6 +336,7 @@ describe('runWithRetry', () => {
         },
         logger,
         label: 'test',
+        context,
         random: () => 0.999,
       },
       async () => {

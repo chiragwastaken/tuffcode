@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { AdapterUnavailableError, type ProviderConfig } from '@tuffcode/contracts';
+import {
+  AdapterUnavailableError,
+  type AdapterLogger,
+  type ProviderConfig,
+} from '@tuffcode/contracts';
 import {
   ANTHROPIC_VERSION,
   AnthropicClient,
@@ -17,6 +21,26 @@ const LF = String.fromCharCode(10);
 const CR = String.fromCharCode(13);
 
 const logger = { debug() {}, info() {}, warn() {}, error() {} };
+
+interface LogLine {
+  level: string;
+  msg: string;
+  fields: Record<string, unknown>;
+}
+
+function recordingLogger(lines: LogLine[]): AdapterLogger {
+  const record =
+    (level: string) =>
+    (msg: string, fields?: Record<string, unknown>): void => {
+      lines.push({ level, msg, fields: fields ?? {} });
+    };
+  return {
+    debug: record('debug'),
+    info: record('info'),
+    warn: record('warn'),
+    error: record('error'),
+  };
+}
 
 function provider(
   config: Record<string, unknown> = {},
@@ -406,9 +430,9 @@ describe('AnthropicClient', () => {
       },
     );
 
-    await expect(
-      client.stream(request, new AbortController().signal, budget),
-    ).rejects.toThrow('after 10 attempts');
+    await expect(client.stream(request, new AbortController().signal, budget)).rejects.toThrow(
+      'after 10 attempts',
+    );
     expect(calls).toBe(10);
     expect(budget.extraRetriesSpent).toBe(7);
 
@@ -430,6 +454,102 @@ describe('AnthropicClient', () => {
     ).rejects.toThrow('after 5 attempts');
     expect(restarted).toBe(5);
     expect(budget.extraRetriesSpent).toBe(9);
+  });
+
+  it('logs one structured line for a retried attempt', async () => {
+    const lines: LogLine[] = [];
+    let calls = 0;
+    const client = new AnthropicClient(
+      {
+        providerId: 'prov-anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        headers: {},
+        secret: 'sk-ant-secret-value',
+        maxTokens: 64,
+      },
+      {
+        fetchFn: async () => {
+          calls += 1;
+          return calls === 1
+            ? new Response('slow down', { status: 429, headers: { 'retry-after': '1' } })
+            : new Response(streamOf(''));
+        },
+        sleep: async () => {},
+        logger: recordingLogger(lines),
+      },
+    );
+
+    await client.stream(request, new AbortController().signal, new RetryBudget(3), {
+      turnId: 'turn_2',
+      threadId: 'thr_2',
+      requestKind: 'turn',
+    });
+
+    expect(lines).toHaveLength(1);
+    const line = lines[0];
+    expect(line?.level).toBe('warn');
+    expect(line?.msg).toBe('anthropic request attempt failed');
+    expect(line?.fields).toMatchObject({
+      providerId: 'prov-anthropic',
+      model: 'claude-test',
+      turnId: 'turn_2',
+      threadId: 'thr_2',
+      requestKind: 'turn',
+      attempt: 1,
+      maxAttempts: 3,
+      errorClass: 'rate_limit',
+      status: 429,
+      retryAfterMs: 1000,
+      delayMs: 1000,
+    });
+    expect(typeof line?.fields.elapsedMs).toBe('number');
+    expect(JSON.stringify(lines)).not.toContain('sk-ant-secret-value');
+  });
+
+  it('logs a terminal line naming the attempt count on a failed call', async () => {
+    const lines: LogLine[] = [];
+    const client = new AnthropicClient(
+      {
+        providerId: 'prov-anthropic',
+        baseUrl: 'https://api.anthropic.com',
+        headers: {},
+        secret: 'sk-ant-secret-value',
+        maxTokens: 64,
+      },
+      {
+        fetchFn: async () => new Response('overloaded', { status: 529 }),
+        sleep: async () => {},
+        logger: recordingLogger(lines),
+        random: () => 1,
+      },
+    );
+
+    await expect(
+      client.stream(request, new AbortController().signal, new RetryBudget(3), {
+        turnId: 'turn_2',
+        threadId: 'thr_2',
+        requestKind: 'turn',
+      }),
+    ).rejects.toMatchObject({ status: 529 });
+
+    const attempts = lines.filter((line) => line.msg === 'anthropic request attempt failed');
+    expect(attempts.map((line) => line.fields.attempt)).toEqual([1, 2, 3]);
+    expect(attempts.map((line) => line.fields.delayMs)).toEqual([500, 1000, null]);
+    const terminal = lines.at(-1);
+    expect(terminal?.level).toBe('error');
+    expect(terminal?.msg).toBe('anthropic request failed after 3 attempts');
+    expect(terminal?.fields).toMatchObject({
+      providerId: 'prov-anthropic',
+      model: 'claude-test',
+      turnId: 'turn_2',
+      threadId: 'thr_2',
+      requestKind: 'turn',
+      attempts: 3,
+      maxAttempts: 3,
+      errorClass: 'overloaded',
+      status: 529,
+    });
+    expect(JSON.stringify(lines)).not.toContain('sk-ant-secret-value');
   });
 
   it('maps 401 to a non-retryable error without retrying', async () => {
