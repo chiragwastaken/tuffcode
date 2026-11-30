@@ -1,4 +1,8 @@
+import type * as NodeChildProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { McpServer } from '@tuffcode/contracts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -85,6 +89,42 @@ function treeKillFake(): TreeKillFake {
     },
   };
   return fake;
+}
+
+// A real grandchild is reaped by the OS on the platform clock, so poll the real pid;
+// fake timers cannot drive another process.
+function delay(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+}
+
+async function readPid(path: string): Promise<number> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      const pid = Number.parseInt(readFileSync(path, 'utf8').trim(), 10);
+      if (Number.isInteger(pid)) return pid;
+    } catch {
+      // The shell has not written the pid yet.
+    }
+    if (Date.now() >= deadline) throw new Error(`no pid written to ${path}`);
+    await delay(25);
+  }
+}
+
+async function expectGone(pid: number): Promise<void> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      throw error;
+    }
+    if (Date.now() >= deadline) throw new Error(`process ${String(pid)} is still alive`);
+    await delay(25);
+  }
 }
 
 function respond(fake: FakeChild, message: Record<string, unknown>, result: unknown): void {
@@ -316,18 +356,24 @@ describe('MCP stdio client', () => {
     expect(spawnControl.calls).toContainEqual({
       command: 'taskkill',
       args: ['/pid', '4242', '/T', '/F'],
-      options: { windowsHide: true },
+      options: { windowsHide: true, stdio: 'ignore' },
     });
     expect(fake.killCalls).toBe(0);
     expect(treeKill.unrefs).toBe(1);
   });
 
-  it('falls back to a plain kill off win32 or without a pid', async () => {
+  it('kills the process group off win32 and falls back to a direct kill without a pid', async () => {
     const offWindows = fakeChild();
     offWindows.child.pid = 4242;
     spawnControl.child = offWindows.child;
-    const linuxClient = createMcpClient(server(), { platform: 'linux' });
-    await linuxClient.close();
+    const groupKill = vi.spyOn(process, 'kill').mockReturnValue(true);
+    try {
+      const linuxClient = createMcpClient(server(), { platform: 'linux' });
+      await linuxClient.close();
+      expect(groupKill).toHaveBeenCalledWith(-4242, 'SIGKILL');
+    } finally {
+      groupKill.mockRestore();
+    }
     expect(offWindows.fake.killCalls).toBe(1);
     expect(spawnControl.calls.some((call) => call.command === 'taskkill')).toBe(false);
 
@@ -337,5 +383,44 @@ describe('MCP stdio client', () => {
     await windowsClient.close();
     expect(noPid.fake.killCalls).toBe(1);
     expect(spawnControl.calls.some((call) => call.command === 'taskkill')).toBe(false);
+  });
+
+  it.runIf(process.platform !== 'win32')('kills a real server grandchild on close', async () => {
+    // The module mock above replaces spawn for the client, so reach the real one to
+    // start a stand-in server that leaves a background sleep behind.
+    const actual = await vi.importActual<typeof NodeChildProcess>('node:child_process');
+    const dir = mkdtempSync(join(tmpdir(), 'tuffcode-mcp-'));
+    const pidFile = join(dir, 'pid');
+    const children: NodeChildProcess.ChildProcess[] = [];
+    const client = createMcpClient(
+      server({
+        command: '/bin/sh',
+        args: ['-c', `sleep 300 & echo $! > ${JSON.stringify(pidFile)}; wait`],
+      }),
+      {
+        spawnFn: (command, args, options) => {
+          const child = actual.spawn(command, [...args], options);
+          child.stdin?.on('error', () => undefined);
+          children.push(child);
+          return child as unknown as McpChild;
+        },
+      },
+    );
+    try {
+      const grandchild = await readPid(pidFile);
+      await client.close();
+      await expectGone(grandchild);
+    } finally {
+      for (const child of children) {
+        if (child.exitCode === null && child.pid !== undefined) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

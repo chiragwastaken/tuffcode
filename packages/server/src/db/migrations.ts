@@ -495,6 +495,54 @@ CREATE TABLE remote_state (
 );
 `;
 
+/**
+ * Turn linkage: the turn that produced a message or a checkpoint. The column is
+ * nullable and never backfilled, so a row written before this migration keeps a null
+ * turn id instead of one guessed from its message id.
+ */
+const TURN_LINKAGE_SQL = `
+ALTER TABLE messages ADD COLUMN turn_id TEXT;
+ALTER TABLE checkpoints ADD COLUMN turn_id TEXT;
+`;
+
+const TURN_USAGE_SQL = `
+CREATE TABLE turn_usage (
+  turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  provider_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL,
+  cost_source TEXT NOT NULL CHECK (cost_source IN ('reported','estimated','unknown')),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_turn_usage_thread ON turn_usage(thread_id, created_at);
+`;
+
+/**
+ * A paired server, never the credential. `secret_ref` names an entry in the OS secret
+ * store; the session token that entry holds is never written to this database.
+ * `device_id` is the peer's stable id, confirmed over its socket before the row is
+ * written, and `base_url` is the origin the local server dials.
+ */
+const PEERS_SQL = `
+CREATE TABLE peers (
+  id TEXT PRIMARY KEY,
+  label TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  secret_ref TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX idx_peers_device ON peers(device_id);
+CREATE UNIQUE INDEX idx_peers_url ON peers(base_url);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -585,5 +633,20 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 18,
     name: 'remote-access',
     sql: REMOTE_ACCESS_SQL,
+  },
+  {
+    version: 19,
+    name: 'turn-linkage',
+    sql: TURN_LINKAGE_SQL,
+  },
+  {
+    version: 20,
+    name: 'turn-usage',
+    sql: TURN_USAGE_SQL,
+  },
+  {
+    version: 21,
+    name: 'peers',
+    sql: PEERS_SQL,
   },
 ];

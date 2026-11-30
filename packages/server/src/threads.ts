@@ -1,4 +1,5 @@
-import type { ExecutionMode, PermissionMode, Thread } from '@tuffcode/contracts';
+import type { ExecutionMode, PermissionMode, Thread, ThreadStatus } from '@tuffcode/contracts';
+import { isLiveThreadStatus } from '@tuffcode/contracts';
 import { newId, worktreesRoot } from '@tuffcode/shared';
 import { removeStoredAttachments } from './attachments/store.js';
 import type { Repos } from './db/repos/index.js';
@@ -190,7 +191,7 @@ export function updateThread(repos: Repos, request: UpdateThreadRequest): Thread
     const provider = repos.providers.get(request.providerId);
     if (provider === undefined) throw notFound('provider not found');
     if (!provider.enabled) throw new RpcError('provider-unavailable', 'provider is disabled');
-    if (existing.status === 'running' || existing.status === 'needs-approval') {
+    if (isLiveThreadStatus(existing.status)) {
       throw conflict('stop the running turn before switching providers');
     }
     // A model id belongs to its provider, so a move must name the model on the new one.
@@ -263,17 +264,30 @@ export interface ClearThreadResult {
 }
 
 /**
- * Empties a thread's transcript and event log. The caller drops the cached adapter
- * session first, so the model starts without the earlier conversation either.
+ * A live turn owns the adapter stream, so rewriting the transcript under it would let
+ * the turn settle into rows that were just deleted. The refusal names the status, so
+ * the caller knows whether to wait, approve, or stop.
+ */
+function refuseLiveTurn(status: ThreadStatus, action: 'clearing' | 'compacting'): void {
+  if (isLiveThreadStatus(status)) throw conflict(`stop the ${status} turn before ${action}`);
+}
+
+/**
+ * Empties a thread's transcript, event log, and turn history. The caller drops the
+ * cached adapter session first, so the model starts without the earlier conversation
+ * either. Turn rows go too: a cleared thread that keeps a finished turn reads as if
+ * the transcript it no longer has had one.
  */
 export async function clearThread(repos: Repos, threadId: string): Promise<ClearThreadResult> {
   const thread = getThread(repos, threadId);
-  if (thread.status === 'running') throw conflict('stop the running turn before clearing');
+  refuseLiveTurn(thread.status, 'clearing');
   const candidates = repos.messages.attachmentIdsOfThread(thread.id);
-  const result = repos.transaction(() => ({
-    messages: repos.messages.removeByThread(thread.id),
-    events: repos.events.removeByThread(thread.id),
-  }));
+  const result = repos.transaction(() => {
+    const messages = repos.messages.removeByThread(thread.id);
+    const events = repos.events.removeByThread(thread.id);
+    repos.turns.removeByThread(thread.id);
+    return { messages, events };
+  });
   await pruneAttachmentBytes(repos, candidates);
   return result;
 }
@@ -299,7 +313,7 @@ export async function compactThread(
   instructions = '',
 ): Promise<CompactThreadResult> {
   const thread = getThread(repos, threadId);
-  if (thread.status === 'running') throw conflict('stop the running turn before compacting');
+  refuseLiveTurn(thread.status, 'compacting');
   const messages = repos.messages.list(thread.id, 1000);
   if (messages.length <= COMPACT_KEEP_MESSAGES) {
     return { removed: 0, kept: messages.length };

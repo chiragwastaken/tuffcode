@@ -7,7 +7,7 @@ import type {
   ToolProfile,
   TurnToolOptions,
 } from '@tuffcode/contracts';
-import { estimateTokens } from '@tuffcode/prompt';
+import { SUBAGENT_TOOL_PROFILES, estimateTokens } from '@tuffcode/prompt';
 import type { Repos, SubagentRecord } from '../db/repos/index.js';
 
 /** Ancestors walked when deciding whether a thread belongs to a council goal. */
@@ -56,11 +56,28 @@ export function turnToolPolicy(input: {
   settings: Settings;
   council: boolean;
   profile?: ToolProfile;
+  /** Whether a search provider and key are configured for this process. */
+  search?: { available: boolean; provider: string | null };
 }): TurnToolPolicy {
   const { settings, profile } = input;
+  const searchAvailable = input.search?.available === true;
+  const searchProvider =
+    input.search?.provider === null || input.search?.provider === undefined
+      ? {}
+      : { webSearchProvider: input.search.provider };
   if (input.council) {
     return {
-      toolOptions: { subagent: true, extra: true, todo: true, skill: true, webFetch: true, mcp: true },
+      toolOptions: {
+        subagent: true,
+        extra: true,
+        todo: true,
+        skill: true,
+        webFetch: true,
+        webSearch: searchAvailable,
+        ...searchProvider,
+        mcp: true,
+        diagnostics: true,
+      },
       toolAllowlist: undefined,
       ...(profile === undefined ? {} : { profile }),
     };
@@ -73,10 +90,70 @@ export function turnToolPolicy(input: {
       todo: capabilities.todo,
       skill: capabilities.skills,
       webFetch: capabilities.webFetch,
+      webSearch: capabilities.webSearch && searchAvailable,
+      ...searchProvider,
       mcp: capabilities.connectors,
+      diagnostics: true,
     },
     toolAllowlist: settings.enabledTools,
     ...(profile === undefined ? {} : { profile }),
+  };
+}
+
+/** The per-turn tool policy for a thread, including its subagent profile. */
+export function turnToolPolicyFor(
+  repos: Repos,
+  thread: Thread,
+  settings: Settings,
+  search?: { available: boolean; provider: string | null },
+): TurnToolPolicy {
+  const subagentChild = subagentChildFor(repos, thread.id);
+  return turnToolPolicy({
+    settings,
+    council: isCouncilThread(repos, thread),
+    ...(search === undefined ? {} : { search }),
+    ...(subagentChild === undefined
+      ? {}
+      : { profile: SUBAGENT_TOOL_PROFILES[subagentChild.type] }),
+  });
+}
+
+/** The prompt-only options: the offered tools, minus config when the profile withholds it. */
+export function promptToolOptions(
+  policy: TurnToolPolicy,
+  serverTools: TurnToolOptions | undefined,
+): TurnToolOptions {
+  const offered =
+    serverTools === undefined ? policy.toolOptions : offeredToolOptions(policy.toolOptions, serverTools);
+  if (
+    policy.profile !== undefined &&
+    !policy.profile.offer.some((entry) => entry === 'config' || entry.startsWith('config:'))
+  ) {
+    return { ...offered, extra: false };
+  }
+  return offered;
+}
+
+/**
+ * What a turn actually offers: the server's per-turn policy narrowed by what the
+ * adapter session can execute. Prompt planning and the adapter context both read this,
+ * so a turn is never told about a tool its adapter cannot call.
+ */
+export function offeredToolOptions(
+  policy: TurnToolOptions,
+  server: TurnToolOptions,
+): TurnToolOptions {
+  return {
+    subagent: policy.subagent && server.subagent,
+    extra: policy.extra && server.extra,
+    todo: policy.todo && server.todo,
+    skill: policy.skill && server.skill,
+    webFetch: policy.webFetch && server.webFetch,
+    webSearch: policy.webSearch && server.webSearch,
+    ...(policy.webSearchProvider === undefined
+      ? {}
+      : { webSearchProvider: policy.webSearchProvider }),
+    mcp: policy.mcp && server.mcp,
   };
 }
 
@@ -119,7 +196,9 @@ export function handoffChildren(repos: Repos, threadId: string): HandoffChildLin
 
 function collapse(text: string): string {
   const flat = text.replace(/\s+/g, ' ').trim();
-  return flat.length <= HANDOFF_MESSAGE_CHARS ? flat : `${flat.slice(0, HANDOFF_MESSAGE_CHARS - 3)}...`;
+  return flat.length <= HANDOFF_MESSAGE_CHARS
+    ? flat
+    : `${flat.slice(0, HANDOFF_MESSAGE_CHARS - 3)}...`;
 }
 
 /**

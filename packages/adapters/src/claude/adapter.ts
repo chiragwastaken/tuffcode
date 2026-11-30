@@ -11,10 +11,18 @@ import {
   type ProviderConfig,
   type ToolProfile,
   type TurnContext,
+  type TurnToolOptions,
 } from '@tuffcode/contracts';
+import { TOOL_NAMES, type ToolName } from '@tuffcode/prompt';
 import { newId } from '@tuffcode/shared';
+import { approvalInputFor, classifyExtraTool, classifyTool } from '../openai/tools.js';
 import { redactToolInput } from '../redact.js';
-import { profileAllows, profileOffers } from '../tool-policy.js';
+import {
+  availableToolOptions,
+  profileAllows,
+  profileOffers,
+  resolveChildApproval,
+} from '../tool-policy.js';
 import { mapSdkMessage, type ClaudeMappingState } from './map.js';
 import { classifyTuffcodeTool, claudeHarnessToolName, tuffcodeServer } from './tuffcode-tools.js';
 
@@ -154,6 +162,7 @@ class ClaudeAdapter implements AdapterSession {
   readonly id: string;
   readonly providerId: string;
   readonly capabilities = { tools: true, approvals: true, resume: true, models: true };
+  readonly serverTools: TurnToolOptions;
 
   private readonly approvals = new Map<string, PendingApproval>();
   private readonly active = new Set<ActiveTurn>();
@@ -168,6 +177,7 @@ class ClaudeAdapter implements AdapterSession {
   ) {
     this.id = newId('sess');
     this.providerId = provider.id;
+    this.serverTools = availableToolOptions(deps);
   }
 
   async *send(text: string, ctx: TurnContext): AsyncIterable<AdapterEvent> {
@@ -235,21 +245,57 @@ class ClaudeAdapter implements AdapterSession {
           ...(ctx.permissionMode === 'full-auto' ? { allowDangerouslySkipPermissions: true } : {}),
           ...(disallowed.length > 0 ? { disallowedTools: disallowed } : {}),
           canUseTool: (toolName, input, options) => {
-            // A child's profile decides first: a refused call never reaches the approval
-            // path, and an allowed one runs, because nothing answers a child's approval.
-            if (ctx.toolProfile !== undefined) {
-              const mapped = claudeHarnessToolName(toolName);
-              if (mapped !== null) {
-                const verdict = profileAllows(mapped, input, ctx.toolProfile, ctx.cwd);
-                if (!verdict.allowed) {
-                  return Promise.resolve({ behavior: 'deny' as const, message: verdict.reason });
+            // A child's profile decides first, but it is not the whole ladder: a
+            // profile-allowed tool still follows the permission mode, so read-only
+            // refuses whatever the profile says.
+            const mapped = claudeHarnessToolName(toolName);
+            if (ctx.toolProfile !== undefined && mapped !== null) {
+              // WebSearch is a read-only search, so the profile sees it as read.
+              const profileName = mapped === 'web_search' ? 'read' : mapped;
+              const verdict = profileAllows(profileName, input, ctx.toolProfile, ctx.cwd);
+              if (!verdict.allowed) {
+                return Promise.resolve({ behavior: 'deny' as const, message: verdict.reason });
+              }
+            }
+            // Tuffcode's own tools use their classifier. A profile-checked vendor
+            // built-in uses the harness classifier, so Write, Edit, Bash, WebFetch and
+            // WebSearch follow the same mode ladder as the other runtimes.
+            let decision = classifyTuffcodeTool(toolName, input, ctx.permissionMode);
+            if (decision === null && ctx.toolProfile !== undefined && mapped !== null) {
+              if (mapped === 'web_search') {
+                // A search is a read, so a child may run it in every mode. Parent turns
+                // never reach this branch and still ask through requestApproval.
+                decision = 'allow';
+              } else if (mapped === 'web_fetch') {
+                decision = classifyExtraTool(mapped, input, ctx.permissionMode);
+              } else if ((TOOL_NAMES as readonly string[]).includes(mapped)) {
+                decision = classifyTool(mapped as ToolName, input, ctx.permissionMode);
+              }
+            }
+            if (decision === null) {
+              // An unmapped vendor tool has no Tuffcode classifier. A child never
+              // allows it in a restricting mode; only full-auto is unrestricted.
+              if (ctx.toolProfile !== undefined) {
+                if (ctx.permissionMode !== 'full-auto') {
+                  return Promise.resolve({
+                    behavior: 'deny' as const,
+                    message: `${toolName} is an unmapped vendor tool, so a subagent cannot run it in ${ctx.permissionMode} mode (see #535)`,
+                  });
                 }
                 return Promise.resolve({ behavior: 'allow' as const });
               }
+              return this.requestApproval(turn, queue, toolName, input, options);
             }
-            // Tuffcode's own tools follow the harness ladder: reads and the task list
-            // never ask, spawning and stopping children do in ask mode.
-            const decision = classifyTuffcodeTool(toolName, input, ctx.permissionMode);
+            if (ctx.toolProfile !== undefined) {
+              const resolved = resolveChildApproval(decision, ctx.permissionMode, toolName);
+              decision = resolved.decision;
+              if (decision === 'deny') {
+                return Promise.resolve({
+                  behavior: 'deny' as const,
+                  message: resolved.reason ?? `${toolName} is not allowed in ${ctx.permissionMode} mode`,
+                });
+              }
+            }
             if (decision === 'allow') return Promise.resolve({ behavior: 'allow' as const });
             if (decision === 'deny') {
               return Promise.resolve({
@@ -257,7 +303,7 @@ class ClaudeAdapter implements AdapterSession {
                 message: `${toolName} is not allowed in ${ctx.permissionMode} mode`,
               });
             }
-            return this.requestApproval(turn, queue, toolName, input, options);
+            return this.requestApproval(turn, queue, toolName, input, options, ctx.toolOptions);
           },
           ...claudeEffort(ctx.reasoningEffort),
           ...mcpServerOptions(vendorServers, tuffcodeServer(this.deps, ctx)),
@@ -368,6 +414,7 @@ class ClaudeAdapter implements AdapterSession {
     toolName: string,
     input: Record<string, unknown>,
     options: ClaudeCanUseToolOptions,
+    toolOptions?: TurnToolOptions,
   ): Promise<ClaudePermissionResult> {
     const approvalId = newId('apr');
     const toolCallId = options.toolUseID ?? approvalId;
@@ -396,7 +443,9 @@ class ClaudeAdapter implements AdapterSession {
       approvalId,
       toolCallId,
       name: toolName,
-      input: redactToolInput(input),
+      input: redactToolInput(
+        approvalInputFor(claudeHarnessToolName(toolName) ?? toolName, input, toolOptions ?? {}),
+      ),
     });
     this.deps.logger.debug('claude approval requested', { approvalId, toolName });
 

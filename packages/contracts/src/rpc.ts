@@ -12,6 +12,7 @@ import {
   ConnectorEntrySchema,
   DashboardThreadSchema,
   DiffFileSchema,
+  DiffFileStatusSchema,
   EscalationSchema,
   ExecutionModeSchema,
   GoalAutonomySchema,
@@ -46,6 +47,8 @@ import {
   TodoListSchema,
 } from './entities.js';
 import { ServerEventSchema, ThreadEventRowSchema, type ServerEvent } from './events.js';
+import { PeerSchema } from './peers.js';
+import { BindCandidateListSchema, PairingCodeSchema } from './remote.js';
 import { SettingsPatchSchema, SettingsSchema } from './settings.js';
 
 export const PROTOCOL_VERSION = 1;
@@ -151,6 +154,28 @@ const idParam = z.object({ id: IdSchema });
 const threadIdParam = z.object({ threadId: IdSchema });
 const projectIdParam = z.object({ projectId: IdSchema });
 
+/** One parsed hunk as the Changes panel shows it; the raw lines stay on the server. */
+export const HunkViewSchema = z.object({
+  id: z.string().min(1),
+  oldStart: z.number().int().nonnegative(),
+  oldLines: z.number().int().nonnegative(),
+  newStart: z.number().int().nonnegative(),
+  newLines: z.number().int().nonnegative(),
+  section: z.string(),
+});
+export type HunkView = z.infer<typeof HunkViewSchema>;
+
+export const DiffHunkFileSchema = z.object({
+  path: z.string().min(1),
+  oldPath: z.string().nullable(),
+  status: DiffFileStatusSchema,
+  binary: z.boolean(),
+  /** Blob hash the patch was built against; null for a file HEAD does not have. */
+  preImage: z.string().nullable(),
+  hunks: HunkViewSchema.array(),
+});
+export type DiffHunkFile = z.infer<typeof DiffHunkFileSchema>;
+
 /**
  * One task of the plan the council currently holds in memory. Task rows store the
  * brief but not the owned files, so a goal waiting for plan approval reads them here.
@@ -174,6 +199,13 @@ export const methods = {
       pid: z.number().int().positive(),
       uptimeMs: z.number().nonnegative(),
       dbPath: z.string(),
+      /**
+       * Stable id of this server's database. Optional so a frame from a build that
+       * predates it still parses; a peer link requires it to confirm the machine.
+       */
+      deviceId: z.string().optional(),
+      /** Node platform string, reported so a peer can label the link. */
+      platform: z.string().optional(),
     }),
   },
   'projects.list': {
@@ -194,6 +226,32 @@ export const methods = {
   'projects.refresh': {
     params: idParam,
     result: ProjectSchema,
+  },
+  /**
+   * Pair with another Tuffcode server by claiming a code it issued. The local server
+   * claims, opens the peer socket, confirms the peer's device id, then keeps only a
+   * secret-store reference in its own database.
+   */
+  'peers.add': {
+    params: z.object({
+      url: z.string().trim().min(1),
+      code: PairingCodeSchema,
+      label: z.string().trim().min(1).max(120).optional(),
+    }),
+    result: PeerSchema,
+  },
+  'peers.list': {
+    params: EmptyObjectSchema,
+    result: PeerSchema.array(),
+  },
+  'peers.remove': {
+    params: z.object({ id: IdSchema }),
+    result: EmptyObjectSchema,
+  },
+  /** The peer's own `threads.list` answer, relayed unchanged. */
+  'peers.threads': {
+    params: z.object({ id: IdSchema }),
+    result: ThreadSchema.array(),
   },
   'threads.list': {
     params: z.object({ projectId: IdSchema.optional() }),
@@ -311,6 +369,35 @@ export const methods = {
     params: threadIdParam,
     result: TodoListSchema,
   },
+  'usage.get': {
+    params: threadIdParam,
+    result: z.object({
+      turns: z.array(
+        z.object({
+          turnId: IdSchema,
+          threadId: IdSchema,
+          providerId: z.string(),
+          modelId: z.string(),
+          inputTokens: z.number().int().nonnegative(),
+          cachedInputTokens: z.number().int().nonnegative(),
+          cacheWriteInputTokens: z.number().int().nonnegative(),
+          outputTokens: z.number().int().nonnegative(),
+          reasoningOutputTokens: z.number().int().nonnegative(),
+          costUsd: z.number().nonnegative().nullable(),
+          costSource: z.enum(['reported', 'estimated', 'unknown']),
+          createdAt: z.string(),
+        }),
+      ),
+      total: z.object({
+        inputTokens: z.number().int().nonnegative(),
+        cachedInputTokens: z.number().int().nonnegative(),
+        cacheWriteInputTokens: z.number().int().nonnegative(),
+        outputTokens: z.number().int().nonnegative(),
+        reasoningOutputTokens: z.number().int().nonnegative(),
+        costUsd: z.number().nonnegative().nullable(),
+      }),
+    }),
+  },
   'files.tree': {
     params: threadIdParam,
     result: z.object({ paths: z.string().array(), truncated: z.boolean() }),
@@ -343,6 +430,22 @@ export const methods = {
     }),
     result: z.object({ files: DiffFileSchema.array() }),
   },
+  'diff.hunks': {
+    params: threadIdParam,
+    result: z.object({ files: DiffHunkFileSchema.array() }),
+  },
+  'diff.applyHunks': {
+    // A stale pre-image or an unknown id is a conflict; the server applies nothing then.
+    params: z.object({
+      threadId: IdSchema,
+      path: z.string().min(1),
+      hunkIds: z.string().min(1).array().min(1),
+      action: z.enum(['stage', 'discard']),
+      preImage: z.string().nullable(),
+      confirm: z.boolean().optional(),
+    }),
+    result: z.object({ checkpointId: IdSchema.nullable() }),
+  },
   'comments.list': {
     params: threadIdParam,
     result: ReviewCommentSchema.array(),
@@ -363,6 +466,21 @@ export const methods = {
       resolved: z.boolean(),
     }),
     result: ReviewCommentSchema,
+  },
+  'git.checks': {
+    params: threadIdParam,
+    result: z.object({
+      checks: z.array(
+        z.object({
+          name: z.string(),
+          state: z.string(),
+          bucket: z.string(),
+          link: z.string(),
+          description: z.string(),
+        }),
+      ),
+      warning: z.string().optional(),
+    }),
   },
   'git.commit': {
     params: z.object({ threadId: IdSchema, message: z.string() }),
@@ -387,7 +505,11 @@ export const methods = {
       cols: z.number().int().positive(),
       rows: z.number().int().positive(),
     }),
-    result: z.object({ terminalId: IdSchema }),
+    result: z.object({
+      terminalId: IdSchema,
+      /** The resolved shell's quoting family, so the renderer can build `cd` for it. */
+      shellFamily: z.enum(['posix', 'powershell', 'cmd']),
+    }),
   },
   'terminal.input': {
     params: z.object({ terminalId: IdSchema, data: z.string() }),
@@ -542,6 +664,10 @@ export const methods = {
   'settings.set': {
     params: z.object({ patch: SettingsPatchSchema }),
     result: SettingsSchema,
+  },
+  'remote.interfaces': {
+    params: EmptyObjectSchema,
+    result: BindCandidateListSchema,
   },
   'prompt.preview': {
     params: z.object({

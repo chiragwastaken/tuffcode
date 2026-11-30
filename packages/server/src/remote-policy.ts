@@ -56,6 +56,32 @@ export const REMOTE_ALLOWED_METHODS: Readonly<Record<string, true>> = {
 };
 
 /**
+ * Methods the phone surfaces can invoke, kept beside the allowlist so a control added
+ * to a phone panel is checked against what a paired device may call. Reads and turn
+ * controls only; no write method belongs here.
+ */
+export const PHONE_SURFACE_METHODS: readonly string[] = [
+  'app.health',
+  'checkpoints.list',
+  'commands.list',
+  'council.latest',
+  'council.status',
+  'diff.get',
+  'messages.list',
+  'models.list',
+  'providers.list',
+  'subagents.get',
+  'subagents.list',
+  'subagents.questions',
+  'threads.approve',
+  'threads.events',
+  'threads.get',
+  'threads.interrupt',
+  'threads.send',
+  'todos.get',
+];
+
+/**
  * Server events a paired device may receive. `terminal.data` carries a shell stream and
  * `provider.login.*` carries provider sign-in output, so both stay on the desktop.
  */
@@ -229,6 +255,22 @@ export function resolvePairingBase(
         'Set "Address phones use" to an address a phone can reach, or bind to a LAN or Tailscale address, before creating a pairing link',
     },
   };
+}
+
+/**
+ * The origin the server publishes for pairing, from the settings alone: the configured
+ * public address first, then a concrete bound address. The request origin is deliberately
+ * not consulted, so the host policy cannot be steered by the client's Host header, and it
+ * goes through `resolvePairingBase` so the link and the accepted host cannot drift.
+ */
+export function resolvePairingOrigin(remote: RemoteSettings): URL | undefined {
+  const base = resolvePairingBase(remote, undefined);
+  if (base.url === undefined) return undefined;
+  try {
+    return new URL(base.url);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
