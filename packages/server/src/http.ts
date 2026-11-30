@@ -8,6 +8,7 @@ import {
   REMOTE_SESSION_TTL_MS,
   RemoteSessionListSchema,
   RevokeSessionsRequestSchema,
+  type DeviceIdentity,
   type PairClaimResult,
   type PairCreateResult,
   type RemoteSessionView,
@@ -537,7 +538,9 @@ export function createHttpServer(options: HttpServerOptions): Server {
     }
     // The OS home path is not part of what a paired device needs, and it is the first
     // fact a shell would use to find the token and the provider keys. It stays out.
+    const identity: DeviceIdentity = { deviceId: options.sessions.ensureDeviceId() };
     writeJson(request, response, 200, {
+      ...identity,
       port: request.socket.localPort ?? 0,
       version: options.version,
       platform: process.platform,
@@ -642,7 +645,10 @@ export function createHttpServer(options: HttpServerOptions): Server {
       createdAt: now.toISOString(),
       expiresAt: new Date(now.getTime() + REMOTE_SESSION_TTL_MS).toISOString(),
     });
-    const result: PairClaimResult = { session: toView(session, options.sockets.connectedSessionIds()) };
+    const result: PairClaimResult = {
+      session: toView(session, options.sockets.connectedSessionIds()),
+      deviceId: options.sessions.ensureDeviceId(),
+    };
     writeJson(request, response, 201, result, {
       'set-cookie': sessionCookie(token, secure),
     });
