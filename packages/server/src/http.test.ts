@@ -849,11 +849,11 @@ describe('http surface', () => {
       remoteTransportAllowsCookie(false, false, { ...remote, allowInsecureLan: true }),
     ).toBe(true);
 
-    expect(resolvePairingBase(remote, undefined).url).toBe('https://box.ts.net');
+    expect(resolvePairingBase(remote, undefined, {}).url).toBe('https://box.ts.net');
     expect(
-      resolvePairingBase({ ...remote, publicUrl: '' }, 'https://proxy.example').url,
+      resolvePairingBase({ ...remote, publicUrl: '' }, 'https://proxy.example', {}).url,
     ).toBe('https://proxy.example');
-    expect(resolvePairingBase({ ...remote, publicUrl: '' }, 'http://127.0.0.1:9').error?.code).toBe(
+    expect(resolvePairingBase({ ...remote, publicUrl: '' }, 'http://127.0.0.1:9', {}).error?.code).toBe(
       'loopback-bind',
     );
 

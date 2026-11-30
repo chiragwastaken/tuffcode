@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { discoverInterfaces } from '../packages/server/src/interfaces.js';
@@ -54,9 +54,9 @@ interface WsClient {
  * lists. A host with neither cannot exercise the pairing link and the test skips.
  */
 function pairingHost(): { address: string; discovered: boolean } | undefined {
-  const discovered = discoverLanAddress();
+  const discovered = discoverLanAddress(networkInterfaces());
   if (discovered !== undefined) return { address: discovered, discovered: true };
-  const fallback = discoverInterfaces().find(
+  const fallback = discoverInterfaces(networkInterfaces()).find(
     (candidate) => candidate.family === 'IPv4' && candidate.class === 'lan',
   );
   return fallback === undefined

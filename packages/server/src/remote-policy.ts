@@ -1,4 +1,3 @@
-import { networkInterfaces } from 'node:os';
 import type { PermissionMode, RemoteSettings, Settings } from '@tuffcode/contracts';
 import { discoverInterfaces, type InterfaceMap } from './interfaces.js';
 
@@ -241,9 +240,7 @@ function compareIpv4(left: string, right: string): number {
  * should publish on its own, and link-local is never dialable. The sort makes the pick
  * stable across calls, so pressing Refresh cannot flip the link between two interfaces.
  */
-export function discoverLanAddress(
-  interfaces: InterfaceMap = networkInterfaces(),
-): string | undefined {
+export function discoverLanAddress(interfaces: InterfaceMap): string | undefined {
   const candidates = discoverInterfaces(interfaces)
     .filter(
       (candidate) =>
@@ -353,7 +350,7 @@ export function pairingBaseRefusal(
 export function resolvePairingBase(
   remote: RemoteSettings,
   requestOrigin: string | undefined,
-  interfaces: InterfaceMap = networkInterfaces(),
+  interfaces: InterfaceMap,
 ): PairingLinkResult {
   const publicUrl = remote.publicUrl.trim().replace(/\/+$/, '');
   if (publicUrl.length > 0) {
@@ -458,8 +455,11 @@ export function resolvePairingBase(
  * not consulted, so the host policy cannot be steered by the client's Host header, and it
  * goes through `resolvePairingBase` so the link and the accepted host cannot drift.
  */
-export function resolvePairingOrigin(remote: RemoteSettings): URL | undefined {
-  const base = resolvePairingBase(remote, undefined);
+export function resolvePairingOrigin(
+  remote: RemoteSettings,
+  interfaces: InterfaceMap,
+): URL | undefined {
+  const base = resolvePairingBase(remote, undefined, interfaces);
   if (base.url === undefined) return undefined;
   try {
     return new URL(base.url);

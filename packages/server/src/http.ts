@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { createReadStream, readFileSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { networkInterfaces } from 'node:os';
 import { extname, resolve, sep } from 'node:path';
 import {
   PairClaimRequestSchema,
@@ -183,7 +184,7 @@ export function isAllowedHost(
   const hostname = hostnameOf(host).toLowerCase();
   if (hostname === remote.bindHost.toLowerCase()) return true;
   if (isWildcardBind(remote.bindHost) && isIpLiteral(hostname)) return true;
-  const pairing = resolvePairingOrigin(remote);
+  const pairing = resolvePairingOrigin(remote, networkInterfaces());
   if (pairing !== undefined && sameAuthority(host, pairing)) return true;
   const origin = `http://${host.toLowerCase()}`;
   return remote.allowedOrigins.some((allowed) => normalizeOrigin(allowed) === origin);
@@ -218,7 +219,7 @@ export function isAllowedOrigin(
     const sameOrigin = `${scheme}://${host.toLowerCase()}`;
     if (requested === sameOrigin) return true;
   }
-  const pairing = resolvePairingOrigin(remote);
+  const pairing = resolvePairingOrigin(remote, networkInterfaces());
   if (pairing !== undefined && parsed.origin === pairing.origin) return true;
   return remote.allowedOrigins.some((allowed) => normalizeOrigin(allowed) === requested);
 }
@@ -619,7 +620,7 @@ export function createHttpServer(options: HttpServerOptions): Server {
       writeError(request, response, 429, 'rate-limited');
       return;
     }
-    const base = resolvePairingBase(remote, originOf(request));
+    const base = resolvePairingBase(remote, originOf(request), networkInterfaces());
     if (base.url === undefined) {
       writeErrorDetail(
         request,
