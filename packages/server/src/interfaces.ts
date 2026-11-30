@@ -1,4 +1,3 @@
-import { networkInterfaces } from 'node:os';
 import type { BindCandidate, BindInterfaceClass } from '@tuffcode/contracts';
 
 /** The fields this module reads from `os.networkInterfaces()`. */
@@ -85,9 +84,7 @@ function normalizeFamily(family: string): 'IPv4' | 'IPv6' | undefined {
  * can reach it. Link-local addresses are dropped: a phone on the network cannot route to
  * them, so offering one would only produce a pairing link that never opens.
  */
-export function discoverInterfaces(
-  interfaces: InterfaceMap = networkInterfaces(),
-): BindCandidate[] {
+export function discoverInterfaces(interfaces: InterfaceMap): BindCandidate[] {
   const candidates: BindCandidate[] = [];
   for (const [name, addresses] of Object.entries(interfaces)) {
     for (const entry of addresses ?? []) {

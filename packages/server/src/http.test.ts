@@ -692,8 +692,9 @@ describe('http surface', () => {
       });
       expect(response.status).toBe(400);
       const body = (await response.json()) as { error?: string; message?: string };
-      expect(body.error).toBe('no-public-url');
-      expect(body.message ?? '').toContain('Address phones use');
+      expect(body.error).toBe('loopback-bind');
+      expect(body.message ?? '').toContain('"Bind address"');
+      expect(body.message ?? '').toContain('"Address phones use"');
     } finally {
       await loopbackOnly.close();
     }
@@ -706,11 +707,28 @@ describe('http surface', () => {
         method: 'POST',
         headers: { authorization: `Bearer ${bound.token}` },
       });
+      // The link would be plain HTTP to a LAN peer, which the claim endpoint refuses.
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { error?: string; message?: string };
+      expect(body.error).toBe('insecure-transport');
+      expect(body.message ?? '').toContain('"Allow plain HTTP on a network address"');
+    } finally {
+      await bound.close();
+    }
+
+    const allowed = await startHarness({
+      remote: { enabled: true, bindHost: '192.168.1.20', publicUrl: '', allowInsecureLan: true },
+    });
+    try {
+      const response = await fetch(allowed.url('/pair/create'), {
+        method: 'POST',
+        headers: { authorization: `Bearer ${allowed.token}` },
+      });
       expect(response.status).toBe(201);
       const created = PairCreateResultSchema.parse(await response.json());
       expect(created.url.startsWith('http://192.168.1.20:4310/pair?code=')).toBe(true);
     } finally {
-      await bound.close();
+      await allowed.close();
     }
   });
 
@@ -831,12 +849,12 @@ describe('http surface', () => {
       remoteTransportAllowsCookie(false, false, { ...remote, allowInsecureLan: true }),
     ).toBe(true);
 
-    expect(resolvePairingBase(remote, undefined).url).toBe('https://box.ts.net');
+    expect(resolvePairingBase(remote, undefined, {}).url).toBe('https://box.ts.net');
     expect(
-      resolvePairingBase({ ...remote, publicUrl: '' }, 'https://proxy.example').url,
+      resolvePairingBase({ ...remote, publicUrl: '' }, 'https://proxy.example', {}).url,
     ).toBe('https://proxy.example');
-    expect(resolvePairingBase({ ...remote, publicUrl: '' }, 'http://127.0.0.1:9').error?.code).toBe(
-      'no-public-url',
+    expect(resolvePairingBase({ ...remote, publicUrl: '' }, 'http://127.0.0.1:9', {}).error?.code).toBe(
+      'loopback-bind',
     );
 
     expect(remoteAddressKey('2001:db8:1:2:aaaa::1')).toBe('2001:db8:1:2::/64');

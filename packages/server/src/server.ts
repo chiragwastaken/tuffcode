@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
@@ -148,7 +149,7 @@ function publicHostname(publicUrl: string): string | undefined {
  */
 function publicHostIsLocal(hostname: string): boolean {
   if (hostname === 'localhost' || hostname === '::1' || hostname.startsWith('127.')) return true;
-  return discoverInterfaces().some(
+  return discoverInterfaces(networkInterfaces()).some(
     (candidate) =>
       candidate.address.toLowerCase() === hostname || candidate.name.toLowerCase() === hostname,
   );

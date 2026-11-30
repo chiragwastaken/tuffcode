@@ -20,7 +20,7 @@ const port = Number(process.env.TUFFCODE_MOBILE_PORT ?? '4310');
 const bindHost = process.env.TUFFCODE_MOBILE_BIND ?? '127.0.0.1';
 const publicUrl = process.env.TUFFCODE_MOBILE_PUBLIC_URL ?? `http://127.0.0.1:${port}`;
 const allowInsecureLan = process.env.TUFFCODE_MOBILE_INSECURE === '1';
-const statePath = join(tmpdir(), 'tuffcode-mobile-e2e.json');
+const statePath = process.env.TUFFCODE_MOBILE_STATE ?? join(tmpdir(), 'tuffcode-mobile-e2e.json');
 /**
  * A second state file keyed by the checkout root. Two worktrees running this suite at
  * once share the temp directory, so the shared file above can be replaced mid-run; the

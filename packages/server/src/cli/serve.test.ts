@@ -124,7 +124,9 @@ describe('tuffcode serve', () => {
     expect(payload.remotePort).toBe(port);
     expect(payload.pairingUrl).toBeNull();
     expect(payload.code).toBeNull();
-    expect(payload.pairingError).toContain('no-public-url');
+    // A loopback bind is the reason no phone can reach the link, and the refusal names
+    // that setting instead of the generic "no public address" text.
+    expect(payload.pairingError).toContain('loopback-bind');
     expect(err).toContain('no pairing URL was minted');
 
     controller.abort();
