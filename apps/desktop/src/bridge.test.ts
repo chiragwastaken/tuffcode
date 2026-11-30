@@ -261,13 +261,8 @@ describe('handleChildMessage', () => {
   });
 
   it('refuses reads and writes when the secret backend is unavailable', async () => {
-    const unavailable =
-      'The secret backend is "basic_text", which does not protect secrets. Start and unlock a keyring (gnome-keyring or KWallet), then restart Tuffcode.';
     const { child, messages } = createChild();
-    const { store, values } = createStore(
-      { openai: 'sk-test' },
-      { available: false, backend: 'basic_text', unavailableError: unavailable },
-    );
+    const { store, values } = createStore({ openai: 'sk-test' }, { available: false });
 
     const getReply = await handleChildMessage(
       child,
@@ -294,11 +289,11 @@ describe('handleChildMessage', () => {
     expect(messages).toEqual([getReply, setReply]);
   });
 
-  it('refuses a set in env mode and writes nothing', () => {
+  it('refuses a set in env mode and writes nothing', async () => {
     const { child, messages } = createChild();
     const { store, values } = createStore({}, { mode: 'env' });
 
-    const reply = handleChildMessage(
+    const reply = await handleChildMessage(
       child,
       { id: 'r-env', type: 'secret.set', key: 'provider:prv_1', value: 'sk-env' },
       store,
@@ -310,7 +305,7 @@ describe('handleChildMessage', () => {
     expect(messages).toEqual([reply]);
   });
 
-  it('never puts a secret value in a reply or a log line', () => {
+  it('never puts a secret value in a reply or a log line', async () => {
     const secret = 'sk-super-secret-sentinel';
     const { child, messages } = createChild();
     const { store } = createStore({}, { failSet: new Error(secret) });
