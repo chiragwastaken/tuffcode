@@ -25,14 +25,26 @@ const RECONNECT_MAX_MS = 30_000;
 const PEER_SECRET_PREFIX = 'peer.session.';
 
 /**
- * Types a peer may not inject locally even though the peer's own allowlist lets it
- * send them. `settings.updated` drives the remote listener and `server.warning`
- * lands in diagnostics. The subscriber guards are the general defence; this keeps
- * those frames off the bus entirely.
+ * Event types a peer may drive here. This is an allowlist on purpose: a denylist
+ * fails open, and a new event type upstream would be proxied before anyone noticed
+ * it drives local state. A type is added only when a peer-scoped surface renders it.
+ *
+ * Included: a thread view's rows and transcript, turn lifecycle, its context meter,
+ * todo list and subagent activity. Everything else stays local, including every
+ * catalog, settings, warnings, terminals, approvals and provider login.
  */
-const PROXIED_EVENT_DENYLIST: ReadonlySet<string> = new Set([
-  'settings.updated',
-  'server.warning',
+const PROXIED_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'thread.updated',
+  'thread.event',
+  'context.updated',
+  'todo.updated',
+  'subagent.started',
+  'subagent.event',
+  'subagent.finished',
+  'subagent.telemetry',
+  'subagent.message',
+  'subagent.question',
+  'subagent.answered',
 ]);
 
 /** The slice of the peer's `app.health` this server uses to confirm identity. */
@@ -378,7 +390,7 @@ export function createPeersService(deps: PeersDeps): PeersService {
       // A frame that already carries a peer id came from another link. Re-tagging it
       // would bounce it between two paired servers without bound, so drop it.
       if (parsed.data.peerId !== undefined) return;
-      if (PROXIED_EVENT_DENYLIST.has(parsed.data.type)) return;
+      if (!PROXIED_EVENT_TYPES.has(parsed.data.type)) return;
       // A peer event is tagged additively; the local bus and every existing reader
       // see the same payload shape as a local event.
       const tagged: ServerEvent = { ...parsed.data, peerId: connection.target.id };

@@ -240,9 +240,13 @@ describe('peer transport', () => {
     // The peer's own effective settings, so its subscriber sees no change while the
     // local server would otherwise adopt the wildcard bind.
     const payload = { ...lab.peer.repos.settings.get(), remote: { ...lab.peer.remote } };
-    const barrier = nextPeerEvent(lab.local, added.id, 'commands.updated');
+    const barrier = nextPeerEvent(lab.local, added.id, 'todo.updated');
     lab.peer.bus.emit({ kind: 'event', type: 'settings.updated', payload });
-    lab.peer.bus.emit({ kind: 'event', type: 'commands.updated', payload: {} });
+    lab.peer.bus.emit({
+      kind: 'event',
+      type: 'todo.updated',
+      payload: { threadId: 'thr_peer', phases: [] },
+    });
     await barrier;
     unsubscribe();
 
@@ -250,6 +254,50 @@ describe('peer transport', () => {
     expect(lab.local.remote).toEqual(beforeRemote);
     expect(lab.local.remotePort).toBe(beforePort);
     expect(lab.local.httpServer.listening).toBe(true);
+  });
+
+  it('proxies only allowlisted event types, so an unknown one cannot leak', async () => {
+    lab = await startLab();
+    lab.local.repos.providers.upsert({
+      id: 'prv_local',
+      kind: 'claude',
+      label: 'Local',
+      config: {},
+    });
+    const added = await addPeer(lab.local, lab.peer);
+    if (lab.peer.remotePort === undefined) throw new Error('the peer listener is not open');
+    // A valid settings frame that matches the peer's own effective settings, so the
+    // peer does not reconfigure while the frame still reaches the local link.
+    lab.peer.remote.port = lab.peer.remotePort;
+    const settings = {
+      ...lab.peer.repos.settings.get(),
+      remote: { ...lab.peer.remote },
+    };
+    const thread = getThread(lab.peer.repos, 'thr_peer');
+    const seen: ServerEvent[] = [];
+    const unsubscribe = lab.local.bus.subscribe((event) => {
+      if (event.peerId === added.id) seen.push(event);
+    });
+    const barrier = nextPeerEvent(lab.local, added.id, 'thread.updated');
+    lab.peer.bus.emit({ kind: 'event', type: 'settings.updated', payload: settings });
+    lab.peer.bus.emit({ kind: 'event', type: 'server.warning', payload: { message: 'peer' } });
+    lab.peer.bus.emit({ kind: 'event', type: 'providers.updated', payload: [] });
+    // commands.updated is in neither the allowlist nor the old denylist, so it proves
+    // the filter fails closed instead of relying on three remembered entries.
+    lab.peer.bus.emit({ kind: 'event', type: 'commands.updated', payload: {} });
+    lab.peer.bus.emit({ kind: 'event', type: 'thread.updated', payload: thread });
+    await barrier;
+    unsubscribe();
+
+    const notProxied = [
+      'settings.updated',
+      'server.warning',
+      'providers.updated',
+      'commands.updated',
+    ];
+    expect(seen.some((event) => notProxied.includes(event.type))).toBe(false);
+    expect(seen.some((event) => event.type === 'thread.updated')).toBe(true);
+    expect(lab.local.repos.providers.list().map((provider) => provider.id)).toEqual(['prv_local']);
   });
 
   it('does not let a tagged settings.updated move the local listener to an address this host does not own', async () => {
@@ -272,9 +320,13 @@ describe('peer transport', () => {
     lab = await startLab();
     const added = await addPeer(lab.local, lab.peer);
     const marker = 'peer warning must not reach local diagnostics';
-    const barrier = nextPeerEvent(lab.local, added.id, 'commands.updated');
+    const barrier = nextPeerEvent(lab.local, added.id, 'todo.updated');
     lab.peer.bus.emit({ kind: 'event', type: 'server.warning', payload: { message: marker } });
-    lab.peer.bus.emit({ kind: 'event', type: 'commands.updated', payload: {} });
+    lab.peer.bus.emit({
+      kind: 'event',
+      type: 'todo.updated',
+      payload: { threadId: 'thr_peer', phases: [] },
+    });
     await barrier;
 
     const exported = await dispatch(lab.local.handlers, {
@@ -296,21 +348,25 @@ describe('peer transport', () => {
     const unsubscribe = lab.local.bus.subscribe((event) => {
       if (event.peerId !== undefined) seen.push(event);
     });
-    const barrier = nextPeerEvent(lab.local, added.id, 'commands.updated');
+    const barrier = nextPeerEvent(lab.local, added.id, 'todo.updated');
     lab.peer.bus.emit({
       kind: 'event',
       type: 'thread.updated',
       peerId: 'peer_foreign',
       payload: thread,
     });
-    lab.peer.bus.emit({ kind: 'event', type: 'commands.updated', payload: {} });
+    lab.peer.bus.emit({
+      kind: 'event',
+      type: 'todo.updated',
+      payload: { threadId: 'thr_peer', phases: [] },
+    });
     await barrier;
     unsubscribe();
 
     expect(seen.some((event) => event.type === 'thread.updated')).toBe(false);
     // The barrier still arrived, so the link is healthy and the tagged frame was
     // dropped rather than never delivered.
-    expect(seen.some((event) => event.type === 'commands.updated')).toBe(true);
+    expect(seen.some((event) => event.type === 'todo.updated')).toBe(true);
   });
 
   it('reports a dropped peer disconnected without breaking a concurrent local RPC', async () => {

@@ -102,9 +102,18 @@ export interface RpcClientOptions {
   probeAuth?: () => Promise<boolean>;
 }
 
+export interface EventListenerOptions {
+  /**
+   * Receive frames proxied from a paired server. Off by default: a peer-tagged
+   * frame never reaches a local surface, so a new event type cannot leak peer
+   * state into this machine's UI without an explicit opt-in here.
+   */
+  peerScoped?: boolean;
+}
+
 export interface RpcClient {
   request<M extends RpcMethod>(method: M, params: RpcParams<M>): Promise<RpcResult<M>>;
-  onEvent(callback: (event: ServerEvent) => void): () => void;
+  onEvent(callback: (event: ServerEvent) => void, options?: EventListenerOptions): () => void;
   onStatus(callback: (status: ConnectionStatus) => void): () => void;
   replay(threadId: string, sinceSeq?: number): Promise<{ hasMore: boolean }>;
   getStatus(): ConnectionStatus;
@@ -148,7 +157,10 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
   const protocols =
     token === undefined || token.length === 0 ? [] : [`tuffcode.bearer.${token}`];
 
-  const eventListeners = new Set<(event: ServerEvent) => void>();
+  const eventListeners = new Set<{
+    callback: (event: ServerEvent) => void;
+    peerScoped: boolean;
+  }>();
   const statusListeners = new Set<(status: ConnectionStatus) => void>();
   const pending = new Map<string, PendingRequest>();
 
@@ -331,8 +343,15 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
       signalProtocolError('Dropped an invalid server event.', frame);
       return;
     }
-    routeEvent(event.data);
-    for (const listener of eventListeners) listener(event.data);
+    // A peer-tagged frame is peer-scoped data. Local store routing and every local
+    // listener are skipped unless the listener opted in, so the default for a new
+    // event type is "not this machine".
+    const peerScoped = event.data.peerId !== undefined;
+    if (!peerScoped) routeEvent(event.data);
+    for (const listener of eventListeners) {
+      if (peerScoped && !listener.peerScoped) continue;
+      listener.callback(event.data);
+    }
   }
 
   function handleMessage(data: unknown): void {
@@ -533,9 +552,10 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
 
   return {
     request,
-    onEvent: (callback) => {
-      eventListeners.add(callback);
-      return () => eventListeners.delete(callback);
+    onEvent: (callback, listenerOptions) => {
+      const listener = { callback, peerScoped: listenerOptions?.peerScoped === true };
+      eventListeners.add(listener);
+      return () => eventListeners.delete(listener);
     },
     onStatus: (callback) => {
       statusListeners.add(callback);
