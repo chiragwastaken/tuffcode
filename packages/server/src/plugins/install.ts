@@ -102,7 +102,8 @@ export type GitRunner = (args: readonly string[], cwd: string) => Promise<string
 
 export function defaultGit(): GitRunner {
   return async (args, cwd) => {
-    const { stdout } = await execFileAsync('git', ['-c', 'core.longpaths=true', ...args], {
+    const longPaths = process.platform === 'win32' ? ['-c', 'core.longpaths=true'] : [];
+    const { stdout } = await execFileAsync('git', [...longPaths, ...args], {
       cwd,
       timeout: GIT_TIMEOUT_MS,
       windowsHide: true,

@@ -8,9 +8,11 @@ function envValue(name: string): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-/** User home directory, preferring the same variables Electron and shells use. */
+/** User home directory: USERPROFILE on win32, HOME elsewhere, matching shell behavior. */
 function homeDir(): string {
-  return envValue('USERPROFILE') ?? envValue('HOME') ?? homedir();
+  return process.platform === 'win32'
+    ? envValue('USERPROFILE') ?? envValue('HOME') ?? homedir()
+    : envValue('HOME') ?? envValue('USERPROFILE') ?? homedir();
 }
 
 /**
