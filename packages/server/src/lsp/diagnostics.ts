@@ -94,6 +94,8 @@ export interface DiagnosticStore {
    */
   set(uri: string, version: number | null, diagnostics: readonly LspDiagnostic[]): boolean;
   get(uri: string): readonly LspDiagnostic[];
+  /** Every URI with a stored publish, for the project summary. */
+  entries(): { uri: string; diagnostics: readonly LspDiagnostic[] }[];
   snapshot(uri: string): DiagnosticSnapshot | undefined;
   count(uri: string): { errors: number; warnings: number };
   clear(uri: string): void;
@@ -120,6 +122,13 @@ export function createDiagnosticStore(): DiagnosticStore {
 
     get(uri) {
       return files.get(uri)?.diagnostics ?? [];
+    },
+
+    entries() {
+      return [...files.entries()].map(([uri, snapshot]) => ({
+        uri,
+        diagnostics: snapshot.diagnostics,
+      }));
     },
 
     snapshot(uri) {

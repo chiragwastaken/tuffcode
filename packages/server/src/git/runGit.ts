@@ -16,11 +16,17 @@ export interface CommandResult {
 
 export type TryResult =
   | { ok: true; stdout: string }
-  | { ok: false; exitCode: number | null; spawnCode: string | null; stderr: string };
+  | {
+      ok: false;
+      exitCode: number | null;
+      spawnCode: string | null;
+      stdout: string;
+      stderr: string;
+    };
 
 /**
- * A failed `git` (or `gh`) invocation. Carries the argv and stderr for logs; handlers
- * translate it into a contract error before anything reaches the renderer.
+ * A failed `git` (or `gh`) invocation. Carries the argv, stdout and stderr for logs;
+ * handlers translate it into a contract error before anything reaches the renderer.
  */
 export class GitError extends Error {
   readonly file: string;
@@ -28,6 +34,7 @@ export class GitError extends Error {
   readonly cwd: string;
   readonly exitCode: number | null;
   readonly spawnCode: string | null;
+  readonly stdout: string;
   readonly stderr: string;
 
   constructor(input: {
@@ -36,6 +43,7 @@ export class GitError extends Error {
     cwd: string;
     exitCode: number | null;
     spawnCode: string | null;
+    stdout: string;
     stderr: string;
   }) {
     const status = input.exitCode === null ? 'no exit code' : `exit ${input.exitCode}`;
@@ -46,6 +54,7 @@ export class GitError extends Error {
     this.cwd = input.cwd;
     this.exitCode = input.exitCode;
     this.spawnCode = input.spawnCode;
+    this.stdout = input.stdout;
     this.stderr = input.stderr;
   }
 }
@@ -85,6 +94,7 @@ export function runExecutable(
               cwd,
               exitCode: typeof code === 'number' ? code : null,
               spawnCode: typeof code === 'string' ? code : null,
+              stdout,
               stderr,
             }),
           );
@@ -110,23 +120,36 @@ export async function runGit(
   return result.stdout;
 }
 
-/** Same as `runGit` but returns a discriminated failure instead of throwing. */
-export async function tryRunGit(
+/** Same as `runExecutable` but returns a discriminated failure instead of throwing. */
+export async function tryRunExecutable(
+  file: string,
   args: readonly string[],
   cwd: string,
   options: RunOptions = {},
 ): Promise<TryResult> {
   try {
-    return { ok: true, stdout: await runGit(args, cwd, options) };
+    const result = await runExecutable(file, args, cwd, options);
+    return { ok: true, stdout: result.stdout };
   } catch (error) {
     if (error instanceof GitError) {
       return {
         ok: false,
         exitCode: error.exitCode,
         spawnCode: error.spawnCode,
+        stdout: error.stdout,
         stderr: error.stderr,
       };
     }
     throw error;
   }
+}
+
+/** Same as `runGit` but returns a discriminated failure instead of throwing. */
+export async function tryRunGit(
+  args: readonly string[],
+  cwd: string,
+  options: RunOptions = {},
+): Promise<TryResult> {
+  const longPaths = process.platform === 'win32' ? ['-c', 'core.longpaths=true'] : [];
+  return tryRunExecutable('git', [...longPaths, ...args], cwd, options);
 }

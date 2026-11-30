@@ -4,10 +4,12 @@ import { fileURLToPath } from 'node:url';
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   nativeTheme,
   Notification,
+  powerMonitor,
   powerSaveBlocker,
   shell,
   type IpcMainInvokeEvent,
@@ -26,6 +28,8 @@ import {
   PICK_FILE_CHANNEL,
   PICK_FOLDER_CHANNEL,
   SET_THEME_CHANNEL,
+  TRAY_STATE_CHANNEL,
+  TRAY_STOP_ALL_CHANNEL,
   WINDOW_CLOSE_CHANNEL,
   WINDOW_MINIMIZE_CHANNEL,
   WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
@@ -36,6 +40,7 @@ import {
   isTheme,
   parseNotifyRequest,
   parsePickFileRequest,
+  parseTrayReport,
   type BootstrapInfo,
   type NotificationDelivery,
   type NotificationShowOutcome,
@@ -52,7 +57,8 @@ import {
   shouldRunCliInProcess,
   spawnCli,
 } from './cli';
-import { createApplicationMenu } from './menu';
+import { createShutdownController, installShutdownSources } from './lifecycle';
+import { createApplicationMenu, popupApplicationMenu } from './menu';
 import { createSecretStore, type SecretStatus } from './secrets';
 import {
   readServerConnection,
@@ -71,6 +77,7 @@ import {
 } from './theme';
 import { checkNow, checkUpdatesOnStart, setupUpdater } from './updater';
 import { resolveUserDataPath } from './user-data';
+import { EMPTY_TRAY_STATE, createTray, type TrayHandle, type TrayState } from './tray';
 
 const currentDir = fileURLToPath(new URL('.', import.meta.url));
 const logger = createMainLogger();
@@ -78,7 +85,22 @@ const logger = createMainLogger();
 let mainWindow: BrowserWindow | null = null;
 let server: RunningServer | null = null;
 let bootstrap: BootstrapInfo | null = null;
+
+// One shutdown path for a window close, a POSIX signal and a logind shutdown.
+const shutdown = createShutdownController({
+  getServer: () => server,
+  stopServer: (running) => stopServer(running, logger),
+  quit: () => app.quit(),
+  logger,
+});
+
+/** Set by before-quit so the window close is a real quit rather than a hide. */
 let isQuitting = false;
+let tray: TrayHandle | null = null;
+/** Last report from the renderer; the neutral default keeps the menu populated. */
+let trayState: TrayState = EMPTY_TRAY_STATE;
+/** What the renderer asked for through `setKeepAwake`, before the hidden-window force. */
+let requestedKeepAwake = false;
 
 app.setName('Tuffcode');
 // Linux associates the window with its .desktop entry through this name, which must
@@ -126,6 +148,9 @@ function createWindow(theme: ResolvedTheme): BrowserWindow {
     show: false,
     titleBarStyle: 'hidden',
     titleBarOverlay,
+    // A frameless Linux window cannot show a native menu bar, so keep it hidden and
+    // serve the menu through the Alt popup below.
+    autoHideMenuBar: process.platform === 'linux',
     webPreferences: {
       preload: join(currentDir, '../preload/preload.cjs'),
       sandbox: true,
@@ -141,10 +166,39 @@ function createWindow(theme: ResolvedTheme): BrowserWindow {
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null;
   });
+  // With the setting on, the close button hides the window and the server keeps running.
+  // Explicit Quit sets `isQuitting` in before-quit, so it is never intercepted.
+  window.on('close', (event) => {
+    logger.info('window close requested', { isQuitting, keepInTray: trayState.keepInTray });
+    if (isQuitting || !trayState.keepInTray) return;
+    event.preventDefault();
+    window.hide();
+    refreshKeepAwake();
+  });
+  window.on('show', refreshKeepAwake);
+  window.on('hide', refreshKeepAwake);
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', (event, url) => {
     if (url !== window.webContents.getURL()) event.preventDefault();
   });
+
+  if (process.platform === 'linux') {
+    // Electron cannot render a menu bar in a frameless window, so a lone Alt opens the
+    // application menu as a popup below the title strip. A chord such as Alt+Tab does
+    // not open it.
+    let altChord = false;
+    window.webContents.on('before-input-event', (event, input) => {
+      if (input.key === 'Alt') {
+        if (input.type === 'keyDown') altChord = false;
+        if (input.type === 'keyUp' && !altChord) {
+          event.preventDefault();
+          popupApplicationMenu(window);
+        }
+        return;
+      }
+      if (input.alt) altChord = true;
+    });
+  }
 
   return window;
 }
@@ -161,8 +215,19 @@ function setKeepAwake(on: boolean): void {
   }
 }
 
-/** A notification click restores the window and lets the renderer route itself. */
-function focusForNotification(route: string | undefined): void {
+/**
+ * The renderer's keep-awake request, plus a forced blocker while a turn runs and the
+ * window is hidden: a long run must not be suspended just because the UI is in the tray.
+ */
+function refreshKeepAwake(): void {
+  const window = mainWindow;
+  const hidden = window !== null && !window.isDestroyed() && !window.isVisible();
+  const forced = hidden && trayState.runningThreadIds.length > 0;
+  setKeepAwake(requestedKeepAwake || forced);
+}
+
+/** Shows a hidden, minimized or unfocused window; tray Open and a second launch use it. */
+function showMainWindow(): void {
   const window = mainWindow;
   if (window === null || window.isDestroyed()) return;
   // `restore()` is harmless when the window is not minimized, and it de-iconifies a
@@ -170,8 +235,80 @@ function focusForNotification(route: string | undefined): void {
   window.restore();
   window.show();
   window.focus();
-  if (route !== undefined) {
-    window.webContents.send(MENU_ACTION_CHANNEL, `${NAVIGATE_ACTION_PREFIX}${route}`);
+  refreshKeepAwake();
+}
+
+/** A notification click restores the window and lets the renderer route itself. */
+function focusForNotification(route: string | undefined): void {
+  showMainWindow();
+  const window = mainWindow;
+  if (window === null || window.isDestroyed() || route === undefined) return;
+  window.webContents.send(MENU_ACTION_CHANNEL, `${NAVIGATE_ACTION_PREFIX}${route}`);
+}
+
+/** The PNG the tray uses: the desktop resource, then the web icons in dev and packaged. */
+function trayIconPath(): string | null {
+  const candidates = [
+    join(currentDir, '../../resources/icon.png'),
+    resolve(app.getAppPath(), '../web/public/icons/icon-192.png'),
+    join(process.resourcesPath, 'web', 'icons', 'icon-192.png'),
+  ];
+  return candidates.find((path) => existsSync(path)) ?? null;
+}
+
+/**
+ * Creates a fresh pairing code through the same endpoint the settings screen uses and
+ * puts its URL on the clipboard. The tray never carries the URL itself.
+ */
+async function copyPairingLink(): Promise<void> {
+  const info = bootstrap;
+  if (info === null) return;
+  try {
+    const response = await fetch(`http://127.0.0.1:${info.port}/pair/create`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${info.token}`,
+        'content-type': 'application/json',
+      },
+    });
+    if (!response.ok) throw new Error(`pair/create answered HTTP ${response.status}`);
+    const payload: unknown = await response.json();
+    const url =
+      typeof payload === 'object' && payload !== null ? Reflect.get(payload, 'url') : undefined;
+    if (typeof url !== 'string' || url.length === 0) {
+      throw new Error('pair/create returned no url');
+    }
+    clipboard.writeText(url);
+  } catch (error) {
+    logger.warn('copy pairing link failed', {
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+function setupTray(): void {
+  const icon = trayIconPath();
+  if (icon === null) {
+    logger.warn('tray icon not found');
+    return;
+  }
+  try {
+    tray = createTray({
+      icon,
+      initial: trayState,
+      open: showMainWindow,
+      copyPairingLink: () => void copyPairingLink(),
+      stopAllRuns: (threadIds) => {
+        const window = mainWindow;
+        if (window === null || window.isDestroyed()) return;
+        window.webContents.send(TRAY_STOP_ALL_CHANNEL, [...threadIds]);
+      },
+      quit: () => app.quit(),
+    });
+  } catch (error) {
+    logger.warn('tray unavailable', {
+      reason: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 
@@ -289,7 +426,16 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.on(KEEP_AWAKE_CHANNEL, (_event, on: unknown) => {
-    setKeepAwake(on === true);
+    requestedKeepAwake = on === true;
+    refreshKeepAwake();
+  });
+
+  ipcMain.on(TRAY_STATE_CHANNEL, (_event, raw: unknown) => {
+    const report = parseTrayReport(raw);
+    if (report === null) return;
+    trayState = report;
+    tray?.update(report);
+    refreshKeepAwake();
   });
 
   ipcMain.on(OPEN_EXTERNAL_CHANNEL, (_event, url: unknown) => {
@@ -421,6 +567,20 @@ async function bootstrapApplication(): Promise<void> {
   const window = createWindow(readPersistedTheme(dbPath()));
   mainWindow = window;
   createApplicationMenu(window);
+  setupTray();
+
+  // Register after ready, because Electron installs its own POSIX handlers during
+  // startup, and with the window in hand, because Windows delivers a logoff or restart
+  // as a window session end. The installer registers only what this platform can
+  // deliver and logs the list once.
+  installShutdownSources({
+    platform: process.platform,
+    process,
+    powerMonitor,
+    window,
+    request: shutdown.request,
+    logger,
+  });
 
   const running = await starting;
   if (running === null) {
@@ -452,7 +612,7 @@ async function bootstrapApplication(): Promise<void> {
   }
 
   void running.exited.then((code) => {
-    if (isQuitting) return;
+    if (shutdown.isShuttingDown()) return;
     logger.warn('server exited unexpectedly', { code });
   });
 
@@ -586,29 +746,35 @@ if (cliArgv !== undefined) {
     app.quit();
   } else {
     app.on('second-instance', () => {
-      if (mainWindow === null) return;
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+      // A hidden tray window still holds the lock, so a second launch reopens it instead
+      // of starting a second server.
+      showMainWindow();
     });
 
     app.on('window-all-closed', () => {
-      if (process.platform !== 'darwin') app.quit();
+      if (process.platform === 'darwin') return;
+      // With keep-in-tray on, the close button only hides the window; the tray owns the
+      // app lifecycle and Quit is the only path that ends the server.
+      if (trayState.keepInTray) return;
+      app.quit();
     });
 
     app.on('before-quit', (event) => {
-      if (isQuitting || server === null) return;
-      event.preventDefault();
+      // Explicit Quit always stops the server, from the tray, a hidden window or the menu.
+      // The shared controller owns the drain; this flag only stops the close handler
+      // from hiding the window on the way out.
       isQuitting = true;
-      const running = server;
-      server = null;
-      void stopServer(running, logger).finally(() => {
-        app.quit();
-      });
+      if (shutdown.interceptQuit()) event.preventDefault();
+    });
+
+    app.on('will-quit', () => {
+      tray?.destroy();
+      tray = null;
     });
 
     void app
       .whenReady()
-      .then(bootstrapApplication)
+      .then(() => bootstrapApplication())
       .catch((error: unknown) => {
         showStartupError(
           'Tuffcode could not start',

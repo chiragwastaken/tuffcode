@@ -47,6 +47,7 @@ import {
   TodoListSchema,
 } from './entities.js';
 import { ServerEventSchema, ThreadEventRowSchema, type ServerEvent } from './events.js';
+import { BindCandidateListSchema } from './remote.js';
 import { SettingsPatchSchema, SettingsSchema } from './settings.js';
 
 export const PROTOCOL_VERSION = 1;
@@ -334,6 +335,35 @@ export const methods = {
     params: threadIdParam,
     result: TodoListSchema,
   },
+  'usage.get': {
+    params: threadIdParam,
+    result: z.object({
+      turns: z.array(
+        z.object({
+          turnId: IdSchema,
+          threadId: IdSchema,
+          providerId: z.string(),
+          modelId: z.string(),
+          inputTokens: z.number().int().nonnegative(),
+          cachedInputTokens: z.number().int().nonnegative(),
+          cacheWriteInputTokens: z.number().int().nonnegative(),
+          outputTokens: z.number().int().nonnegative(),
+          reasoningOutputTokens: z.number().int().nonnegative(),
+          costUsd: z.number().nonnegative().nullable(),
+          costSource: z.enum(['reported', 'estimated', 'unknown']),
+          createdAt: z.string(),
+        }),
+      ),
+      total: z.object({
+        inputTokens: z.number().int().nonnegative(),
+        cachedInputTokens: z.number().int().nonnegative(),
+        cacheWriteInputTokens: z.number().int().nonnegative(),
+        outputTokens: z.number().int().nonnegative(),
+        reasoningOutputTokens: z.number().int().nonnegative(),
+        costUsd: z.number().nonnegative().nullable(),
+      }),
+    }),
+  },
   'files.tree': {
     params: threadIdParam,
     result: z.object({ paths: z.string().array(), truncated: z.boolean() }),
@@ -403,6 +433,21 @@ export const methods = {
     }),
     result: ReviewCommentSchema,
   },
+  'git.checks': {
+    params: threadIdParam,
+    result: z.object({
+      checks: z.array(
+        z.object({
+          name: z.string(),
+          state: z.string(),
+          bucket: z.string(),
+          link: z.string(),
+          description: z.string(),
+        }),
+      ),
+      warning: z.string().optional(),
+    }),
+  },
   'git.commit': {
     params: z.object({ threadId: IdSchema, message: z.string() }),
     result: z.object({ sha: z.string() }),
@@ -426,7 +471,11 @@ export const methods = {
       cols: z.number().int().positive(),
       rows: z.number().int().positive(),
     }),
-    result: z.object({ terminalId: IdSchema }),
+    result: z.object({
+      terminalId: IdSchema,
+      /** The resolved shell's quoting family, so the renderer can build `cd` for it. */
+      shellFamily: z.enum(['posix', 'powershell', 'cmd']),
+    }),
   },
   'terminal.input': {
     params: z.object({ terminalId: IdSchema, data: z.string() }),
@@ -581,6 +630,10 @@ export const methods = {
   'settings.set': {
     params: z.object({ patch: SettingsPatchSchema }),
     result: SettingsSchema,
+  },
+  'remote.interfaces': {
+    params: EmptyObjectSchema,
+    result: BindCandidateListSchema,
   },
   'prompt.preview': {
     params: z.object({

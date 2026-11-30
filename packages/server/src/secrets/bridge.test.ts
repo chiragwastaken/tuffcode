@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createSecretBridge, type SecretPort } from './bridge.js';
 
 interface FakePort extends SecretPort {
@@ -155,6 +155,24 @@ describe('secret bridge', () => {
     bridges.push(bridge);
 
     await expect(bridge.get('provider:prv_a')).rejects.toThrow(/timed out/);
+  });
+
+  it('accepts a slow reply that arrives after the old five second timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      const port = createFakePort();
+      const bridge = createSecretBridge(port);
+      bridges.push(bridge);
+
+      const pending = bridge.set('provider:prv_a', 'sk-slow');
+      const request = lastRequest(port);
+      vi.advanceTimersByTime(6_000);
+      port.replyRaw({ id: request['id'], ok: true });
+
+      await expect(pending).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('rejects every pending request when the port closes', async () => {

@@ -1,11 +1,27 @@
 import { execFile } from 'node:child_process';
 import { statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { newId, normalizePath, toLongPath } from '@tuffcode/shared';
-import { spawn, type IPty } from 'node-pty';
+import type { IPty, spawn as spawnPty } from 'node-pty';
 import type { Repos } from '../db/repos/index.js';
-import { conflict, notFound } from '../errors.js';
+import { conflict, notFound, RpcError } from '../errors.js';
 import { scrubbedEnv } from '../git/runGit.js';
-import { resolveShell, type ShellExists } from './shell.js';
+import { resolveShell, shellFamily, type ShellExists } from './shell.js';
+
+type PtySpawn = typeof spawnPty;
+
+export type PtyLoader = () => PtySpawn;
+
+/** Keeps a failed load and its reason so later opens fail the same way without retrying. */
+type PtyBackend = { spawn: PtySpawn } | { failure: string };
+
+function loadPtyModule(): PtySpawn {
+  // The server bundle is ESM with node-pty kept external, so `require` comes from this
+  // module's URL and resolves the same node_modules a static import would have used.
+  const require = createRequire(import.meta.url);
+  const backend: { spawn: PtySpawn } = require('node-pty');
+  return backend.spawn;
+}
 
 /** One chunk of pty output, tagged so the caller can broadcast `terminal.data`. */
 export interface TerminalDataEvent {
@@ -27,6 +43,10 @@ export interface TerminalServiceOptions {
   repos: Repos;
   onData: TerminalDataSink;
   shellExists?: ShellExists;
+  /** Injected by tests to simulate a native backend that cannot load. */
+  loadPty?: PtyLoader;
+  /** Receives the one-time degradation warning; the server routes it to `server.warning`. */
+  onWarning?: (message: string) => void;
 }
 
 interface Session extends TerminalSessionInfo {
@@ -136,12 +156,17 @@ export class TerminalService {
   readonly #repos: Repos;
   readonly #onData: TerminalDataSink;
   readonly #shellExists: ShellExists | undefined;
+  readonly #loadPty: PtyLoader;
+  readonly #onWarning: (message: string) => void;
   readonly #sessions = new Map<string, Session>();
+  #ptyBackend: PtyBackend | undefined;
 
   constructor(options: TerminalServiceOptions) {
     this.#repos = options.repos;
     this.#onData = options.onData;
     this.#shellExists = options.shellExists;
+    this.#loadPty = options.loadPty ?? loadPtyModule;
+    this.#onWarning = options.onWarning ?? (() => undefined);
   }
 
   get size(): number {
@@ -160,12 +185,39 @@ export class TerminalService {
     };
   }
 
+  /**
+   * The native backend, loaded on first use. A load failure is kept so every later
+   * open fails the same way, and the warning is pushed once instead of per tab.
+   */
+  #backend(): PtySpawn {
+    const backend = (this.#ptyBackend ??= this.#loadBackend());
+    if ('failure' in backend) {
+      throw new RpcError('internal', `pty backend unavailable: ${backend.failure}`);
+    }
+    return backend.spawn;
+  }
+
+  #loadBackend(): PtyBackend {
+    try {
+      return { spawn: this.#loadPty() };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      this.#onWarning(`pty backend unavailable: ${reason}`);
+      return { failure: reason };
+    }
+  }
+
   /** Spawns a shell in the thread's checkout (or the project folder for folder threads). */
-  open(threadId: string, cols: number, rows: number): { terminalId: string } {
+  open(
+    threadId: string,
+    cols: number,
+    rows: number,
+  ): { terminalId: string; shellFamily: 'posix' | 'powershell' | 'cmd' } {
     const cwd = terminalCwd(this.#repos, threadId);
     const shell = resolveShell(this.#repos.settings.get().shell, this.#shellExists);
+    const spawnShell = this.#backend();
     const terminalId = newId('term');
-    const pty = spawn(shell, [], {
+    const pty = spawnShell(shell, [], {
       name: 'xterm-256color',
       cols,
       rows,
@@ -201,7 +253,7 @@ export class TerminalService {
       resolveExit();
       this.#sessions.delete(terminalId);
     });
-    return { terminalId };
+    return { terminalId, shellFamily: shellFamily(shell) };
   }
 
   input(terminalId: string, data: string): void {

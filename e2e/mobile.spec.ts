@@ -44,6 +44,17 @@ async function claimViaApi(code: string): Promise<{ status: number; cookie: stri
   return { status: response.status, cookie: cookie?.[1] ?? '' };
 }
 
+/**
+ * Moves the harness server clock past the pairing store's five minute lifetime plus
+ * TUFFCODE_MOBILE_PAIR_TTL_MS (1000 ms by default), so the next claim of a live code
+ * is rejected as expired. Test-only: the control lives on the mock provider's loopback
+ * port, never on the served origin.
+ */
+async function expirePairingCode(): Promise<void> {
+  const response = await fetch(state().controlUrl + '/__test/expire-pairing', { method: 'POST' });
+  expect(response.status, 'the harness must accept the pairing clock control').toBe(200);
+}
+
 async function statusOf(page: Page): Promise<string> {
   return (await page.getByTestId('connection-status').getAttribute('data-status')) ?? 'missing';
 }
@@ -168,6 +179,32 @@ test('shows why a turn failed', async ({ page }) => {
   await expect(page.getByTestId('composer-send')).toBeVisible({ timeout: 20_000 });
 });
 
+test('keeps the turn alive when the phone allows a tool', async ({ page }) => {
+  await openPaired(page);
+  await openThread(page);
+  const input = page.getByTestId('composer-input');
+  await expect(input).toBeEnabled({ timeout: 20_000 });
+  // Projects share one seeded thread and the timeline is virtualized, so other pending
+  // cards can be mounted. Target the approval block that follows this test's own prompt.
+  const prompt = 'run-bash allow ' + test.info().project.name;
+  await input.fill(prompt);
+  await page.getByTestId('composer-send').click();
+  const promptRow = page.locator('[data-block-key]').filter({ hasText: prompt }).last();
+  await expect(promptRow).toBeVisible({ timeout: 30_000 });
+  const card = promptRow
+    .locator("xpath=following-sibling::*[@data-block-key][.//*[@data-testid='approval-card']][1]")
+    .getByTestId('approval-card');
+  await expect(card).toBeVisible({ timeout: 30_000 });
+  await card.getByTestId('approval-allow').click();
+  await expect(card).toContainText('Allowed');
+  // The approval becomes a tool result and the turn keeps going, so the command's
+  // output arrives and the composer is usable again.
+  await expect(
+    page.getByTestId('assistant-message').filter({ hasText: 'The command ran successfully.' }).last(),
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(page.getByTestId('composer-send')).toBeVisible({ timeout: 20_000 });
+});
+
 test('keeps the turn alive when the phone denies a tool', async ({ page }) => {
   await openPaired(page);
   await openThread(page);
@@ -252,6 +289,32 @@ test('reconnects after the network drops', async ({ page, context, browserName }
   await expect
     .poll(async () => statusOf(page), { timeout: 45_000 })
     .toBe('open');
+});
+
+test('caps WebSocket reconnect attempts during a twenty second outage', async ({
+  page,
+  context,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'WebKit does not cut an open socket offline');
+  await openPaired(page);
+  // The socket that carries the open connection was created before this listener, so
+  // the count is only what the reconnect loop makes during the outage.
+  let created = 0;
+  page.on('websocket', () => {
+    created += 1;
+  });
+  await context.setOffline(true);
+  const outage = Promise.withResolvers<void>();
+  setTimeout(outage.resolve, 20_000);
+  await outage.promise;
+  await context.setOffline(false);
+  // Backoff is 500 ms, 1 s, 2 s, 4 s, 8 s, then 10 s. Even if the open socket dies at
+  // once, twenty seconds allows five attempts and never a tight loop.
+  expect(created, 'reconnect attempts must stay bounded while the network is gone').toBeLessThanOrEqual(
+    5,
+  );
+  await expect.poll(async () => statusOf(page), { timeout: 45_000 }).toBe('open');
 });
 
 test('shows signed out after a revoked session and stays there on reload', async ({ page }) => {
@@ -341,6 +404,17 @@ test('refuses a reused pairing code', async () => {
   const code = await createCode();
   expect((await claimViaApi(code)).status).toBe(201);
   expect((await claimViaApi(code)).status).toBe(401);
+});
+
+test('rejects a pairing code after the test TTL expires', async ({ page }) => {
+  const code = await createCode();
+  // The harness gives a code a test-only TTL. The control moves the server clock past
+  // the pairing store's five minute lifetime plus TUFFCODE_MOBILE_PAIR_TTL_MS, so this
+  // code is already expired by the time the phone claims it.
+  await expirePairingCode();
+  await page.goto(served('/pair?code=' + code), { waitUntil: 'domcontentloaded' });
+  await expect(page.getByText('Pairing failed', { exact: true })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText('HTTP 401')).toBeVisible();
 });
 
 test('disabling remote access cuts every paired device', async ({ browser }) => {

@@ -14,6 +14,9 @@ const safeStorageMock = vi.hoisted(() => ({
   getSelectedStorageBackend: vi.fn<() => string>(),
   encryptString: vi.fn<(value: string) => Buffer>(),
   decryptString: vi.fn<(value: Buffer) => string>(),
+  encryptStringAsync: vi.fn<(value: string) => Promise<Buffer>>(),
+  decryptStringAsync:
+    vi.fn<(value: Buffer) => Promise<{ shouldReEncrypt: boolean; result: string }>>(),
 }));
 
 vi.mock('electron', () => ({ safeStorage: safeStorageMock }));
@@ -39,6 +42,8 @@ function backendWith(name: string, available = true): TestBackend {
     getSelectedStorageBackend: () => name,
     encryptString: (value) => safeStorageMock.encryptString(value),
     decryptString: (value) => safeStorageMock.decryptString(value),
+    encryptStringAsync: (value) => safeStorageMock.encryptStringAsync(value),
+    decryptStringAsync: (value) => safeStorageMock.decryptStringAsync(value),
   };
 }
 
@@ -51,6 +56,13 @@ beforeEach(() => {
   safeStorageMock.decryptString.mockImplementation((value: Buffer) =>
     Buffer.from(value.toString('utf8').replace(/^encrypted:/, ''), 'base64').toString('utf8'),
   );
+  safeStorageMock.encryptStringAsync.mockImplementation(async (value: string) =>
+    safeStorageMock.encryptString(value),
+  );
+  safeStorageMock.decryptStringAsync.mockImplementation(async (value: Buffer) => ({
+    shouldReEncrypt: false,
+    result: safeStorageMock.decryptString(value),
+  }));
 });
 
 afterEach(() => {
@@ -144,6 +156,50 @@ describe('createSecretStore', () => {
     const onDisk = readFileSync(filePath, 'utf8');
     expect(onDisk).not.toContain('sk-test');
     expect(store.read()).toEqual({ openai: 'sk-test' });
+  });
+
+  it('uses the async encryption APIs for async reads and writes', async () => {
+    const filePath = temporaryStorePath();
+    const store = createSecretStore({ filePath });
+
+    await store.writeAsync({ openai: 'sk-test' });
+    expect(safeStorageMock.encryptStringAsync).toHaveBeenCalledTimes(1);
+    expect(existsSync(filePath)).toBe(true);
+
+    await expect(store.readAsync()).resolves.toEqual({ openai: 'sk-test' });
+    expect(safeStorageMock.decryptStringAsync).toHaveBeenCalledTimes(1);
+  });
+
+  it('serializes overlapping async sets so both keys persist', async () => {
+    const filePath = temporaryStorePath();
+    const store = createSecretStore({ filePath });
+    const gate = Promise.withResolvers<void>();
+    let writes = 0;
+    safeStorageMock.encryptStringAsync.mockImplementation(async (value: string) => {
+      writes += 1;
+      if (writes === 1) await gate.promise;
+      return safeStorageMock.encryptString(value);
+    });
+
+    const first = store.setAsync('openai', 'sk-a');
+    const second = store.setAsync('anthropic', 'sk-b');
+    await Promise.resolve();
+    gate.resolve();
+    await Promise.all([first, second]);
+
+    await expect(store.readAsync()).resolves.toEqual({
+      openai: 'sk-a',
+      anthropic: 'sk-b',
+    });
+  });
+
+  it('refuses an async write on basic_text without encrypting', async () => {
+    const filePath = temporaryStorePath();
+    const store = createSecretStore({ filePath, backend: backendWith('basic_text') });
+
+    await expect(store.writeAsync({ openai: 'sk-test' })).rejects.toThrow(/basic_text/);
+    expect(safeStorageMock.encryptStringAsync).not.toHaveBeenCalled();
+    expect(existsSync(filePath)).toBe(false);
   });
 
   it('returns an empty store when no file exists yet', () => {

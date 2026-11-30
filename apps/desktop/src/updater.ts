@@ -12,6 +12,9 @@ const { autoUpdater } = electronUpdater;
 
 export const DISABLE_UPDATES_ENV = 'TUFFCODE_DISABLE_UPDATES';
 
+/** Generic feed override used to test an N to N+1 update against a local server. */
+export const UPDATE_URL_ENV = 'TUFFCODE_UPDATE_URL';
+
 /** The release channel a build follows; mirrors the stored `updateChannel` setting. */
 export type UpdateChannel = 'stable' | 'beta' | 'nightly';
 
@@ -23,6 +26,12 @@ const LAUNCH_CHECK_DELAY_MS = 3000;
 
 const DISABLED_DETAIL = 'Updates are disabled in this build.';
 const BUSY_DETAIL = 'An update check is already in progress.';
+/**
+ * The Linux build that cannot replace itself is reported before the check by
+ * updaterDisabledDetail, so reaching the null result below means the updater is inactive
+ * for the one remaining reason: no app-update.yml in the packaged resources.
+ */
+const INACTIVE_CONFIG_DETAIL = 'This build cannot update itself: app-update.yml is missing.';
 
 export interface UpdaterOptions {
   env?: Record<string, string | undefined>;
@@ -174,6 +183,17 @@ export function applyUpdateChannel(channel: UpdateChannel): void {
   autoUpdater.allowDowngrade = mapping.allowDowngrade;
 }
 
+/**
+ * Points electron-updater at a generic feed before a check when TUFFCODE_UPDATE_URL is
+ * set. The packaged guard lives in updaterEnabled, so the variable cannot enable updates
+ * in a dev run; it only redirects a build that may already update.
+ */
+function applyFeedOverride(env: Record<string, string | undefined>): void {
+  const url = env[UPDATE_URL_ENV]?.trim();
+  if (url === undefined || url.length === 0) return;
+  autoUpdater.setFeedURL({ provider: 'generic', url });
+}
+
 async function promptRestart(version: string, window: BrowserWindow | null): Promise<void> {
   const options = {
     type: 'info' as const,
@@ -200,11 +220,15 @@ export async function checkNow(options: UpdaterOptions = {}): Promise<UpdateChec
   }
 
   try {
+    applyFeedOverride(options.env ?? process.env);
     const channel = resolveUpdateChannel(options);
     applyUpdateChannel(channel);
     const result = await autoUpdater.checkForUpdates();
     if (result === null) {
-      return { status: 'unavailable', version: null, detail: BUSY_DETAIL, checkedAt };
+      // electron-updater resolves null both for an inactive updater and for a check
+      // that is already running; only the second case is genuinely busy.
+      const detail = autoUpdater.isUpdaterActive() ? BUSY_DETAIL : INACTIVE_CONFIG_DETAIL;
+      return { status: 'unavailable', version: null, detail, checkedAt };
     }
     const version = result.updateInfo.version;
     const current = app.getVersion();
@@ -254,6 +278,7 @@ export function setupUpdater(logger: Logger, options: SetupUpdaterOptions = {}):
 
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
+  applyFeedOverride(options.env ?? process.env);
   // The channel must be set before the launch check reads the feed. A manual check
   // applies it again, so a settings change takes effect without a restart.
   applyUpdateChannel(resolveUpdateChannel(options));
