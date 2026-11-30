@@ -33,6 +33,7 @@ import { z } from 'zod';
 import { isExtraToolName } from '../extra-tools.js';
 import { classifyExtraTool, classifySubagentTool } from '../openai/tools.js';
 import { redactToolInput } from '../redact.js';
+import { profileAllows } from '../tool-policy.js';
 import {
   TUFFCODE_SERVER_NAME,
   type TuffcodeToolSpec,
@@ -276,16 +277,20 @@ class AcpSession implements AdapterSession {
       typeof raw === 'object' && raw !== null && !Array.isArray(raw)
         ? (raw as Record<string, unknown>)
         : {};
-    // The same ladder the native loops enforce: a child's profile is final, and every
-    // other call is classified by the turn's permission mode before it can run.
+    // Both rules apply, profile first: a profile that forbids a tool refuses whatever
+    // the permission mode says, and read-only refuses whatever the profile says.
+    if (ctx.toolProfile !== undefined) {
+      const verdict = profileAllows(name, args, ctx.toolProfile, ctx.cwd);
+      if (!verdict.allowed) {
+        return this.toolError(verdict.reason);
+      }
+    }
     const decision =
-      ctx.toolProfile !== undefined
-        ? 'allow'
-        : name === SUBAGENT_TOOL_NAME
-          ? classifySubagentTool(ctx.permissionMode, args)
-          : isExtraToolName(name)
-            ? classifyExtraTool(name, args, ctx.permissionMode)
-            : 'deny';
+      name === SUBAGENT_TOOL_NAME
+        ? classifySubagentTool(ctx.permissionMode, args)
+        : isExtraToolName(name)
+          ? classifyExtraTool(name, args, ctx.permissionMode)
+          : 'deny';
     if (decision === 'deny') {
       return this.toolError(`tool is not allowed in ${ctx.permissionMode} mode`);
     }

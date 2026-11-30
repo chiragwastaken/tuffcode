@@ -18,6 +18,7 @@ import type {
   ApprovalChoice,
   TurnContext,
 } from '@tuffcode/contracts';
+import { SUBAGENT_TOOL_PROFILES } from '@tuffcode/prompt';
 import { tuffcodeToolSpecs } from '../tuffcode-tool-specs.js';
 import { openAcpSession, type AcpSessionOptions } from './session.js';
 
@@ -399,6 +400,137 @@ describe('ACP adapter session over an in-process fake agent', () => {
     expect(called.result.isError).toBe(true);
     expect(called.result.content).toEqual([{ type: 'text', text: 'denied by user' }]);
     expect(calls).toEqual([]);
+  });
+
+  function memoryAddScript(): FakeScript {
+    return {
+      advertiseAcpMcp: true,
+      mcp: [
+        {
+          method: 'tools/call',
+          params: {
+            name: 'memory',
+            arguments: { action: 'add', kind: 'fact', text: 'profile probe' },
+          },
+        },
+      ],
+    };
+  }
+
+  it('refuses a profile-forbidden memory add under read-only without calling the runner', async () => {
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
+    const deps = configToolDeps(calls);
+    const { session, observed } = await openFakeSession(
+      memoryAddScript(),
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    const events = await collect(
+      session.send(
+        'hello',
+        turnContext({
+          threadId: 'thr_1',
+          permissionMode: 'read-only',
+          toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
+        }),
+      ),
+    );
+
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+    const called = observed.mcpOutcomes[0] as {
+      result: { content: { type: string; text: string }[]; isError?: boolean };
+    };
+    expect(called.result.isError).toBe(true);
+    expect(called.result.content[0]?.text).toContain('memory only offers these actions: search');
+    expect(calls).toEqual([]);
+  });
+
+  it('refuses a profile-forbidden memory add under full-auto without calling the runner', async () => {
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
+    const deps = configToolDeps(calls);
+    const { session, observed } = await openFakeSession(
+      memoryAddScript(),
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    await collect(
+      session.send(
+        'hello',
+        turnContext({
+          threadId: 'thr_1',
+          permissionMode: 'full-auto',
+          toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
+        }),
+      ),
+    );
+
+    const called = observed.mcpOutcomes[0] as {
+      result: { content: { type: string; text: string }[]; isError?: boolean };
+    };
+    expect(called.result.isError).toBe(true);
+    expect(called.result.content[0]?.text).toContain('memory only offers these actions: search');
+    expect(calls).toEqual([]);
+  });
+
+  it('refuses a profile-allowed memory add under read-only without calling the runner', async () => {
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
+    const deps = configToolDeps(calls);
+    const { session, observed } = await openFakeSession(
+      memoryAddScript(),
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    await collect(
+      session.send(
+        'hello',
+        turnContext({
+          threadId: 'thr_1',
+          permissionMode: 'read-only',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+      ),
+    );
+
+    const called = observed.mcpOutcomes[0] as {
+      result: { content: { type: string; text: string }[]; isError?: boolean };
+    };
+    expect(called.result.isError).toBe(true);
+    expect(called.result.content).toEqual([
+      { type: 'text', text: 'tool is not allowed in read-only mode' },
+    ]);
+    expect(calls).toEqual([]);
+  });
+
+  it('runs a profile-allowed memory add under full-auto', async () => {
+    const calls: { name: string; args: Record<string, unknown> }[] = [];
+    const deps = configToolDeps(calls);
+    const { session, observed } = await openFakeSession(
+      memoryAddScript(),
+      (ctx) => tuffcodeToolSpecs(deps, ctx),
+    );
+
+    await collect(
+      session.send(
+        'hello',
+        turnContext({
+          threadId: 'thr_1',
+          permissionMode: 'full-auto',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+      ),
+    );
+
+    const called = observed.mcpOutcomes[0] as {
+      result: { content: { type: string; text: string }[]; isError?: boolean };
+    };
+    expect(called.result.isError).toBeUndefined();
+    expect(called.result.content).toEqual([{ type: 'text', text: 'configured add' }]);
+    expect(calls).toEqual([
+      {
+        name: 'memory',
+        args: { action: 'add', kind: 'fact', text: 'profile probe' },
+      },
+    ]);
   });
 
   it('sends the system prompt only when the agent advertises support', async () => {
