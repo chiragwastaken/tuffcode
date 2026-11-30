@@ -8,6 +8,7 @@ import {
   ipcMain,
   nativeTheme,
   Notification,
+  powerMonitor,
   powerSaveBlocker,
   shell,
   type IpcMainInvokeEvent,
@@ -52,6 +53,7 @@ import {
   shouldRunCliInProcess,
   spawnCli,
 } from './cli';
+import { createShutdownController, installShutdownSources } from './lifecycle';
 import { createApplicationMenu } from './menu';
 import { createSecretStore, type SecretStatus } from './secrets';
 import {
@@ -78,7 +80,14 @@ const logger = createMainLogger();
 let mainWindow: BrowserWindow | null = null;
 let server: RunningServer | null = null;
 let bootstrap: BootstrapInfo | null = null;
-let isQuitting = false;
+
+// One shutdown path for a window close, a POSIX signal and a logind shutdown.
+const shutdown = createShutdownController({
+  getServer: () => server,
+  stopServer: (running) => stopServer(running, logger),
+  quit: () => app.quit(),
+  logger,
+});
 
 app.setName('Tuffcode');
 // Linux associates the window with its .desktop entry through this name, which must
@@ -422,6 +431,19 @@ async function bootstrapApplication(): Promise<void> {
   mainWindow = window;
   createApplicationMenu(window);
 
+  // Register after ready, because Electron installs its own POSIX handlers during
+  // startup, and with the window in hand, because Windows delivers a logoff or restart
+  // as a window session end. The installer registers only what this platform can
+  // deliver and logs the list once.
+  installShutdownSources({
+    platform: process.platform,
+    process,
+    powerMonitor,
+    window,
+    request: shutdown.request,
+    logger,
+  });
+
   const running = await starting;
   if (running === null) {
     app.quit();
@@ -452,7 +474,7 @@ async function bootstrapApplication(): Promise<void> {
   }
 
   void running.exited.then((code) => {
-    if (isQuitting) return;
+    if (shutdown.isShuttingDown()) return;
     logger.warn('server exited unexpectedly', { code });
   });
 
@@ -596,19 +618,12 @@ if (cliArgv !== undefined) {
     });
 
     app.on('before-quit', (event) => {
-      if (isQuitting || server === null) return;
-      event.preventDefault();
-      isQuitting = true;
-      const running = server;
-      server = null;
-      void stopServer(running, logger).finally(() => {
-        app.quit();
-      });
+      if (shutdown.interceptQuit()) event.preventDefault();
     });
 
     void app
       .whenReady()
-      .then(bootstrapApplication)
+      .then(() => bootstrapApplication())
       .catch((error: unknown) => {
         showStartupError(
           'Tuffcode could not start',

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { glob as fsGlob, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, matchesGlob, relative, resolve } from 'node:path';
@@ -18,7 +18,15 @@ import {
   isSubagentType,
   type ToolName,
 } from '@tuffcode/prompt';
-import { applyEol, dominantEol, normalizeEol, resolveWithin, type Eol } from '@tuffcode/shared';
+import {
+  applyEol,
+  dominantEol,
+  killProcessTree,
+  normalizeEol,
+  processTreeSpawnOptions,
+  resolveWithin,
+  type Eol,
+} from '@tuffcode/shared';
 import { isExtraToolName } from '../extra-tools.js';
 import { scanShellCommand, shellFamiliesFor, type ShellFamily } from './readonly-shell.js';
 
@@ -195,12 +203,14 @@ const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
+  diagnostics: [],
 };
 
 /** Tools without an `action` argument; their key argument names what they do. */
 const ACTIONLESS_EXTRA_TOOLS: Partial<Record<ExtraToolName, true>> = {
   skill: true,
   web_fetch: true,
+  diagnostics: true,
 };
 
 /**
@@ -221,6 +231,8 @@ export function classifyExtraTool(
     return EXTRA_TOOL_ACTIONS.todo.includes(op) ? 'allow' : 'deny';
   }
   if (name === 'skill') return 'allow';
+  // Reading diagnostics touches nothing in the repository or the network.
+  if (name === 'diagnostics') return 'allow';
   if (name === 'web_fetch') {
     // A fetch reaches the network and leaves the repository, so ask until full-auto.
     if (mode === 'read-only') return 'deny';
@@ -973,22 +985,6 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   return { promise, resolve: settle };
 }
 
-function killTree(child: ChildProcess): void {
-  if (child.pid === undefined) return;
-  if (process.platform === 'win32') {
-    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
-      windowsHide: true,
-      stdio: 'ignore',
-    });
-    return;
-  }
-  try {
-    child.kill('SIGKILL');
-  } catch {
-    // The process already exited.
-  }
-}
-
 interface ProcessOutcome {
   output: string;
   code: number | null;
@@ -1012,7 +1008,12 @@ function runProcess(
   },
 ): Promise<ProcessOutcome> {
   const { promise, resolve } = deferred<ProcessOutcome>();
-  const child = spawn(command, args, { cwd: options.cwd, env: options.env, windowsHide: true });
+  const child = spawn(command, args, {
+    cwd: options.cwd,
+    env: options.env,
+    windowsHide: true,
+    ...processTreeSpawnOptions(),
+  });
   let output = '';
   let outputBytes = 0;
   let dropped = false;
@@ -1055,7 +1056,7 @@ function runProcess(
       idleTimer = null;
       if (settled || timedOut || aborted) return;
       failedToRun = 'no-output';
-      killTree(child);
+      killProcessTree(child);
       setTimeout(() => finish(null, null), 250);
     }, idleTimeoutMs);
   };
@@ -1076,14 +1077,14 @@ function runProcess(
   const onAbort = (): void => {
     if (settled || timedOut || failedToRun !== null) return;
     aborted = true;
-    killTree(child);
+    killProcessTree(child);
     setTimeout(() => finish(null, null), 250);
   };
 
   timer = setTimeout(() => {
     if (settled || failedToRun !== null || aborted) return;
     timedOut = true;
-    killTree(child);
+    killProcessTree(child);
     setTimeout(() => finish(null, null), 250);
   }, options.timeoutMs);
 

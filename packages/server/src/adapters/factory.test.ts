@@ -1,3 +1,6 @@
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type {
   AdapterDeps,
   AdapterSession,
@@ -7,6 +10,7 @@ import type {
 import { AdapterUnavailableError } from '@tuffcode/contracts';
 import { describe, expect, it, vi } from 'vitest';
 import type { ProviderRecord } from '../db/repos/index.js';
+import { commandExists } from '../pty/shell.js';
 import { silentLogger } from '../test-support.js';
 import {
   createAdapterDeps,
@@ -193,17 +197,53 @@ describe('resolveCommand', () => {
     expect(probe).toHaveBeenCalledWith('where', ['tool']);
   });
 
-  it('uses which elsewhere and returns null for a missing binary', async () => {
+  it('falls back from which to sh on posix', async () => {
+    const calls: string[] = [];
     const probe = vi.fn(async (file: string, args: string[]) => {
-      if (args[0] === 'present') return '/usr/local/bin/present\n';
-      throw new Error('not found');
+      calls.push(`${file} ${args.join(' ')}`);
+      if (file === 'which') throw new Error('spawn which ENOENT');
+      if (file === 'sh') return '/opt/tool/bin/tool\n';
+      throw new Error(`unexpected probe ${file}`);
     });
-    const resolve = createResolveCommand({ platform: 'linux', probe });
+    const resolve = createResolveCommand({ platform: 'linux', probe, pathEnv: '' });
 
-    await expect(resolve('present')).resolves.toBe('/usr/local/bin/present');
-    await expect(resolve('absent')).resolves.toBeNull();
-    await expect(resolve('absent')).resolves.toBeNull();
-    expect(probe).toHaveBeenCalledWith('which', ['present']);
-    expect(probe).toHaveBeenCalledTimes(2);
+    await expect(resolve('tool')).resolves.toBe('/opt/tool/bin/tool');
+    expect(calls).toEqual(['which tool', 'sh -c command -v "$1" sh tool']);
+  });
+
+  it('uses a PATH scan when which and sh both fail, and caches hits and misses', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tuffcode-path-'));
+    const executable = join(dir, 'scanned');
+    writeFileSync(executable, '#!/bin/sh\n');
+    chmodSync(executable, 0o755);
+    try {
+      const probe = vi.fn(async (file: string, args: string[]) => {
+        if (file === 'which' && args[0] === 'present') return '/usr/local/bin/present\n';
+        throw new Error('not found');
+      });
+      const resolve = createResolveCommand({ platform: 'linux', probe, pathEnv: dir });
+
+      await expect(resolve('present')).resolves.toBe('/usr/local/bin/present');
+      await expect(resolve('scanned')).resolves.toBe(executable);
+      await expect(resolve('absent')).resolves.toBeNull();
+      await expect(resolve('absent')).resolves.toBeNull();
+      expect(probe).toHaveBeenCalledWith('which', ['present']);
+      expect(probe).toHaveBeenCalledWith('sh', ['-c', 'command -v "$1"', 'sh', 'scanned']);
+      expect(probe).toHaveBeenCalledTimes(5);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('resolves real tools on this host', async () => {
+    const resolve = createResolveCommand();
+    for (const name of ['bash', 'git']) {
+      await expect(resolve(name)).resolves.not.toBeNull();
+    }
+    // This host runs rg as a harness builtin rather than a PATH binary; assert it
+    // only where a real binary exists.
+    if (commandExists('rg')) {
+      await expect(resolve('rg')).resolves.not.toBeNull();
+    }
   });
 });

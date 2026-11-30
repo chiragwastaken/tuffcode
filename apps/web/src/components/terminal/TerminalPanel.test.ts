@@ -39,7 +39,7 @@ function harness() {
   const states: TerminalOpenState[] = [];
   const opened: string[] = [];
   const closed: string[] = [];
-  const pending = deferred<{ terminalId: string }>();
+  const pending = deferred<{ terminalId: string; shellFamily: 'posix' }>();
   let opens = 0;
   const opener = createTerminalOpener({
     open: () => {
@@ -65,7 +65,7 @@ describe('createTerminalOpener', () => {
     expect(h.opens()).toBe(1);
     expect(h.states).toEqual([{ status: 'opening' }]);
 
-    h.pending.resolve({ terminalId: 'term_1' });
+    h.pending.resolve({ terminalId: 'term_1', shellFamily: 'posix' });
     await expect(requested).resolves.toBe('term_1');
     await expect(mounted).resolves.toBe('term_1');
     expect(h.opened).toEqual(['term_1']);
@@ -78,7 +78,7 @@ describe('createTerminalOpener', () => {
     const first = h.opener.spawn();
     h.opener.reset();
 
-    h.pending.resolve({ terminalId: 'term_old' });
+    h.pending.resolve({ terminalId: 'term_old', shellFamily: 'posix' });
     await expect(first).resolves.toBeNull();
     expect(h.closed).toEqual(['term_old']);
     expect(h.opened).toEqual([]);
@@ -100,7 +100,7 @@ describe('createTerminalOpener', () => {
     const h = harness();
     const spawn = h.opener.spawn();
     h.opener.dispose();
-    h.pending.resolve({ terminalId: 'term_gone' });
+    h.pending.resolve({ terminalId: 'term_gone', shellFamily: 'posix' });
 
     await expect(spawn).resolves.toBeNull();
     expect(h.closed).toEqual(['term_gone']);

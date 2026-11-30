@@ -19,6 +19,7 @@ import {
   subscribeTerminalRequests,
   takeTerminalRequest,
   terminalCdCommand,
+  type TerminalShellFamily,
 } from './terminal-requests';
 import { initialTerminalTabs, terminalTabsReducer } from './terminal-tabs';
 
@@ -35,7 +36,7 @@ const IDLE: OpenState = { status: 'idle' };
 
 export interface TerminalOpenerHooks {
   /** Opens one pty for the current thread. */
-  open(): Promise<{ terminalId: string }>;
+  open(): Promise<{ terminalId: string; shellFamily: TerminalShellFamily }>;
   /** Closes a pty whose result arrived after the panel moved on. */
   close(terminalId: string): void;
   /** Adopts a pty that is still wanted. */
@@ -122,6 +123,8 @@ export function TerminalPanel({ threadId, className }: TerminalPanelProps) {
   const ownedRef = useRef<Set<string>>(new Set<string>());
   const mountedRef = useRef(true);
   const pendingCdRef = useRef<string | null>(null);
+  // The server resolves the shell (settings, $SHELL, fallbacks); quote for what it reports.
+  const shellFamilyRef = useRef<TerminalShellFamily | undefined>(undefined);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -133,7 +136,7 @@ export function TerminalPanel({ threadId, className }: TerminalPanelProps) {
   const sendCd = useCallback(
     (terminalId: string, path: string): void => {
       void rpc
-        .request('terminal.input', { terminalId, data: terminalCdCommand(path) })
+        .request('terminal.input', { terminalId, data: terminalCdCommand(path, shellFamilyRef.current) })
         .catch((cause: unknown) => toast.error(terminalErrorMessage(cause)));
     },
     [rpc],
@@ -148,13 +151,15 @@ export function TerminalPanel({ threadId, className }: TerminalPanelProps) {
   const openerRef = useRef<TerminalOpener | null>(null);
   if (openerRef.current === null) {
     openerRef.current = createTerminalOpener({
-      open: () => {
+      open: async () => {
         const size = measureTerminalSize(bodyRef.current, fontSizeRef.current);
-        return rpcRef.current.request('terminal.open', {
+        const result = await rpcRef.current.request('terminal.open', {
           threadId: threadIdRef.current,
           cols: size.cols,
           rows: size.rows,
         });
+        shellFamilyRef.current = result.shellFamily;
+        return result;
       },
       close: (terminalId) => {
         void rpcRef.current.request('terminal.close', { terminalId }).catch(() => {});

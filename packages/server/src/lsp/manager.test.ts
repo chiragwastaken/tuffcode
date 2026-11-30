@@ -655,6 +655,54 @@ describe('createLspManager', () => {
     await manager.dispose();
   });
 
+  it('reports ESLint even when no language server or tsc exists', async () => {
+    const root = await tempWorktree();
+    const filePath = join(await realpath(root), 'b.js');
+    const stdout = JSON.stringify([
+      {
+        filePath: 'b.js',
+        messages: [
+          {
+            ruleId: 'no-debugger',
+            severity: 2,
+            message: "Unexpected 'debugger' statement.",
+            line: 1,
+            column: 1,
+          },
+        ],
+      },
+    ]);
+    const runCommand = vi.fn(async () => stdout);
+    const resolveCommand = async (name: string): Promise<string | null> =>
+      name === 'eslint' ? '/usr/bin/eslint' : null;
+    const { spawn, spawned } = createSpawn(defaultScript);
+    const manager = createLspManager({
+      resolveCommand,
+      spawn,
+      eslintRunCommand: runCommand,
+      exitGraceMs: 0,
+    });
+
+    const diagnostics = await manager.diagnosticsFor({
+      worktree: root,
+      filePath,
+      text: 'debugger;\n',
+    });
+
+    expect(diagnostics).toEqual([
+      {
+        severity: 1,
+        line: 1,
+        column: 1,
+        message: "Unexpected 'debugger' statement.",
+        source: 'eslint',
+        code: 'no-debugger',
+      },
+    ]);
+    expect(spawned).toHaveLength(0);
+    await manager.dispose();
+  });
+
   it('disposes every server and stops answering after dispose', async () => {
     const root = await tempWorktree();
     const filePath = join(root, 'a.ts');

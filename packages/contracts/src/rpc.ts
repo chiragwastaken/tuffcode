@@ -47,6 +47,7 @@ import {
   TodoListSchema,
 } from './entities.js';
 import { ServerEventSchema, ThreadEventRowSchema, type ServerEvent } from './events.js';
+import { BindCandidateListSchema } from './remote.js';
 import { SettingsPatchSchema, SettingsSchema } from './settings.js';
 
 export const PROTOCOL_VERSION = 1;
@@ -426,7 +427,11 @@ export const methods = {
       cols: z.number().int().positive(),
       rows: z.number().int().positive(),
     }),
-    result: z.object({ terminalId: IdSchema }),
+    result: z.object({
+      terminalId: IdSchema,
+      /** The resolved shell's quoting family, so the renderer can build `cd` for it. */
+      shellFamily: z.enum(['posix', 'powershell', 'cmd']),
+    }),
   },
   'terminal.input': {
     params: z.object({ terminalId: IdSchema, data: z.string() }),
@@ -581,6 +586,10 @@ export const methods = {
   'settings.set': {
     params: z.object({ patch: SettingsPatchSchema }),
     result: SettingsSchema,
+  },
+  'remote.interfaces': {
+    params: EmptyObjectSchema,
+    result: BindCandidateListSchema,
   },
   'prompt.preview': {
     params: z.object({

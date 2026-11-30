@@ -60,6 +60,7 @@ const updaterMock = vi.hoisted(() => {
         vi.fn<
           () => Promise<{ isUpdateAvailable: boolean; updateInfo: { version: string } } | null>
         >(),
+      isUpdaterActive: vi.fn<() => boolean>(),
       quitAndInstall: vi.fn<() => void>(),
     },
   };
@@ -142,6 +143,8 @@ beforeEach(() => {
   updaterMock.autoUpdater.allowPrerelease = false;
   updaterMock.autoUpdater.allowDowngrade = false;
   updaterMock.autoUpdater.checkForUpdates.mockReset();
+  updaterMock.autoUpdater.isUpdaterActive.mockReset();
+  updaterMock.autoUpdater.isUpdaterActive.mockReturnValue(true);
   updaterMock.autoUpdater.quitAndInstall.mockReset();
   appMock.getVersion.mockReset();
   appMock.getVersion.mockReturnValue('0.1.3');
@@ -477,7 +480,7 @@ describe('checkNow', () => {
     });
     const dbFile = settingsDb([['updateChannel', '"nightly"']]);
 
-    await checkNow({ env: {}, packaged: true, dbFile });
+    await checkNow({ env: {}, packaged: true, platform: 'win32', dbFile });
 
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(true);
     expect(updaterMock.autoUpdater.channel).toBe('nightly');
@@ -494,7 +497,7 @@ describe('checkNow', () => {
     updaterMock.autoUpdater.channel = 'nightly';
     const dbFile = settingsDb([['updateChannel', '"stable"']]);
 
-    await checkNow({ env: {}, packaged: true, dbFile });
+    await checkNow({ env: {}, packaged: true, platform: 'win32', dbFile });
 
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(false);
     expect(updaterMock.autoUpdater.allowDowngrade).toBe(false);
@@ -593,6 +596,29 @@ describe('checkNow', () => {
     expect(updaterMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
   });
 
+  it('names the missing update configuration when the updater is inactive elsewhere', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue(null);
+    updaterMock.autoUpdater.isUpdaterActive.mockReturnValue(false);
+
+    const outcome = await checkNow({ env: {}, packaged: true, platform: 'win32' });
+
+    expect(outcome.status).toBe('unavailable');
+    expect(outcome.detail).toBe('This build cannot update itself: app-update.yml is missing.');
+  });
+
+  it('names the missing update configuration when a Linux AppImage has no feed file', async () => {
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue(null);
+    updaterMock.autoUpdater.isUpdaterActive.mockReturnValue(false);
+
+    const outcome = await checkNow({
+      env: { APPIMAGE: '/tmp/Tuffcode.AppImage' },
+      packaged: true,
+      platform: 'linux',
+    });
+
+    expect(outcome.detail).toBe('This build cannot update itself: app-update.yml is missing.');
+  });
+
   it('names the package type in the unavailable detail', async () => {
     const outcome = await checkNow({
       env: {},
@@ -622,7 +648,7 @@ describe('checkNow', () => {
   });
 
   it('checks for a Linux deb package', async () => {
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ isUpdateAvailable: false, updateInfo: { version: '0.1.3' } });
 
     const outcome = await checkNow({
       env: {},
@@ -637,7 +663,7 @@ describe('checkNow', () => {
   });
 
   it('checks for a Linux AppImage', async () => {
-    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ updateInfo: { version: '0.1.3' } });
+    updaterMock.autoUpdater.checkForUpdates.mockResolvedValue({ isUpdateAvailable: false, updateInfo: { version: '0.1.3' } });
 
     const outcome = await checkNow({
       env: { APPIMAGE: '/tmp/Tuffcode.AppImage' },
@@ -797,7 +823,7 @@ describe('setupUpdater', () => {
   it('sets the stored nightly channel before the launch check runs', () => {
     const { logger } = createLogger();
     const dbFile = settingsDb([['updateChannel', '"nightly"']]);
-    setupUpdater(logger, { env: {}, packaged: true, dbFile });
+    setupUpdater(logger, { env: {}, packaged: true, platform: 'win32', dbFile });
 
     expect(updaterMock.autoUpdater.allowPrerelease).toBe(true);
     expect(updaterMock.autoUpdater.channel).toBe('nightly');
