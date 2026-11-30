@@ -85,6 +85,7 @@ const thread: Thread = {
 const checkpoint: Checkpoint = {
   id: 'c1',
   threadId: 't1',
+  turnId: 'turn-1',
   ref: 'refs/tuffcode/checkpoints/c1',
   label: 'before review fixes',
   commitSha: 'abc123',
@@ -335,6 +336,7 @@ const threadEventRow: ThreadEventRow = {
 const message: Message = {
   id: 'm1',
   threadId: 't1',
+  turnId: 'turn-1',
   role: 'user',
   content: 'hello',
   createdAt: at,
@@ -451,6 +453,35 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
       updatedAt: at,
     },
   },
+  'usage.get': {
+    params: { threadId: 't1' },
+    result: {
+      turns: [
+        {
+          turnId: 'turn-1',
+          threadId: 't1',
+          providerId: 'prv_test',
+          modelId: 'model-x',
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          cacheWriteInputTokens: 1,
+          outputTokens: 3,
+          reasoningOutputTokens: 1,
+          costUsd: 0.01,
+          costSource: 'reported',
+          createdAt: at,
+        },
+      ],
+      total: {
+        inputTokens: 10,
+        cachedInputTokens: 2,
+        cacheWriteInputTokens: 1,
+        outputTokens: 3,
+        reasoningOutputTokens: 1,
+        costUsd: 0.01,
+      },
+    },
+  },
   'files.tree': { params: { threadId: 't1' }, result: { paths: ['src/a.ts'], truncated: false } },
   'files.read': {
     params: { threadId: 't1', path: 'src/a.ts' },
@@ -498,6 +529,33 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     result: {},
   },
   'diff.get': { params: { threadId: 't1', checkpointId: 'c1' }, result: { files: [diffFile] } },
+  'diff.hunks': {
+    params: { threadId: 't1' },
+    result: {
+      files: [
+        {
+          path: 'src/a.ts',
+          oldPath: null,
+          status: 'modified',
+          binary: false,
+          preImage: '0'.repeat(40),
+          hunks: [
+            { id: 'h1', oldStart: 1, oldLines: 2, newStart: 1, newLines: 3, section: 'function a()' },
+          ],
+        },
+      ],
+    },
+  },
+  'diff.applyHunks': {
+    params: {
+      threadId: 't1',
+      path: 'src/a.ts',
+      hunkIds: ['h1'],
+      action: 'stage',
+      preImage: '0'.repeat(40),
+    },
+    result: { checkpointId: null },
+  },
   'comments.list': { params: { threadId: 't1' }, result: [reviewComment] },
   'comments.add': {
     params: {
@@ -510,6 +568,20 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     result: reviewComment,
   },
   'comments.resolve': { params: { id: 'rc1', resolved: true }, result: reviewComment },
+  'git.checks': {
+    params: { threadId: 't1' },
+    result: {
+      checks: [
+        {
+          name: 'build',
+          state: 'SUCCESS',
+          bucket: 'pass',
+          link: 'https://github.com/tuffcode-net/tuffcode/actions/runs/1',
+          description: '',
+        },
+      ],
+    },
+  },
   'git.commit': {
     params: { threadId: 't1', message: 'feat: contracts' },
     result: { sha: 'abc123' },
@@ -524,7 +596,7 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   },
   'terminal.open': {
     params: { threadId: 't1', cols: 120, rows: 30 },
-    result: { terminalId: 'term1' },
+    result: { terminalId: 'term1', shellFamily: 'posix' },
   },
   'terminal.input': { params: { terminalId: 'term1', data: 'ls\r' }, result: {} },
   'terminal.resize': { params: { terminalId: 'term1', cols: 100, rows: 40 }, result: {} },
@@ -596,6 +668,15 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   'providers.models': {
     params: { providerId: 'prov-claude', refresh: true },
     result: { models: [model], source: 'sdk' },
+  },
+  'remote.interfaces': {
+    params: {},
+    result: {
+      candidates: [
+        { name: 'eth0', address: '208.99.4.40', family: 'IPv4', class: 'lan' },
+        { name: 'docker0', address: '172.17.0.1', family: 'IPv4', class: 'virtual' },
+      ],
+    },
   },
   'settings.get': { params: {}, result: DEFAULT_SETTINGS },
   'settings.set': {
@@ -809,9 +890,12 @@ const expectedMethods: RpcMethod[] = [
   'council.start',
   'council.status',
   'diagnostics.export',
+  'diff.applyHunks',
   'diff.get',
+  'diff.hunks',
   'files.read',
   'files.tree',
+  'git.checks',
   'git.commit',
   'git.pr',
   'git.push',
@@ -846,6 +930,7 @@ const expectedMethods: RpcMethod[] = [
   'providers.remove',
   'providers.test',
   'providers.upsert',
+  'remote.interfaces',
   'settings.get',
   'settings.set',
   'skills.list',
@@ -877,6 +962,7 @@ const expectedMethods: RpcMethod[] = [
   'threads.send',
   'threads.update',
   'todos.get',
+  'usage.get',
 ];
 
 describe('protocol envelope', () => {
@@ -955,8 +1041,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 94 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(94);
+  it('exposes exactly 98 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(98);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);
@@ -1662,6 +1748,8 @@ describe('settings', () => {
         onlyWhenUnfocused: true,
       },
       keepAwake: false,
+      lsp: { postEdit: true },
+      keepInTray: true,
       remote: {
         enabled: false,
         bindHost: '127.0.0.1',

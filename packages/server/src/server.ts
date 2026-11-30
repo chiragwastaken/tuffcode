@@ -19,7 +19,13 @@ import {
   type AdapterFactoryOverrides,
 } from './adapters/factory.js';
 import { createResolveCommand } from './adapters/resolveCommand.js';
-import { createSessionAuth, createPairingStore, ensureToken, hashSecret, verifyToken } from './auth.js';
+import {
+  createSessionAuth,
+  createPairingStore,
+  ensureToken,
+  hashSecret,
+  verifyToken,
+} from './auth.js';
 import { searchMemory } from './brain/search.js';
 import { createBrainStore } from './brain/store.js';
 import { createRunningBudget } from './budget.js';
@@ -31,6 +37,9 @@ import { createRepos, type Repos } from './db/repos/index.js';
 import { createWarningLog, type DiagnosticsInput } from './diagnostics.js';
 import { createEventBus, type EventBus } from './events.js';
 import { createHttpServer as createHttpSurface } from './http.js';
+import { createDiagnosticsTool } from './lsp/diagnostics-tool.js';
+import { createLspManager } from './lsp/manager.js';
+import { createPostEditDiagnostics } from './lsp/post-edit.js';
 import { createMcpService, type McpService } from './mcp/service.js';
 import { createProvidersService, type ProvidersService } from './providers/service.js';
 import { createTerminalHandlers } from './pty/handlers.js';
@@ -59,6 +68,8 @@ export interface ServerJson {
   token: string;
   pid: number;
   startedAt: number;
+  /** The remote listener's port while remote access is on, otherwise null. */
+  remotePort: number | null;
 }
 
 export interface StartServerOptions {
@@ -168,6 +179,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const adapterLogger = createLogger({ dir: logsDir(), channel: 'adapter' });
   const secrets = createSecretBridge(options.parentPort);
   const resolveCommand = createResolveCommand();
+  // Servers stay lazy: nothing spawns until the diagnostics slice asks for a file.
+  const lsp = createLspManager({ resolveCommand, logger });
+  // Read the setting per edit so turning it off takes effect without a restart.
+  const postEditDiagnostics = createPostEditDiagnostics({
+    manager: lsp,
+    enabled: () => repos.settings.get().lsp.postEdit,
+  });
   const warnings = createWarningLog();
   bus.subscribe((event) => {
     if (event.type === 'server.warning') warnings.push(event.payload.message);
@@ -213,6 +231,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       },
     },
     webFetch: createWebFetch(),
+    diagnostics: createDiagnosticsTool({ manager: lsp }),
     emit: (event) => bus.emit(event),
   });
   // The runner needs adapter deps and the subagent service needs the runner, so the
@@ -225,6 +244,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     resolveCommand,
     extraTool: extraTools.run,
     mcpServers: () => mcp.launchMap(),
+    diagnostics: postEditDiagnostics,
     subagentControl: async (request) => {
       if (subagentsRef === undefined) throw new Error('subagent service is not ready');
       return subagentsRef.control(request);
@@ -300,6 +320,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     repos,
     onData: ({ threadId, terminalId, data }) => {
       bus.emit({ kind: 'event', type: 'terminal.data', threadId, payload: { terminalId, data } });
+    },
+    onWarning: (message) => {
+      bus.emit({ kind: 'event', type: 'server.warning', payload: { message, code: 'pty' } });
     },
   });
 
@@ -455,6 +478,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     mcp.dispose();
     secrets.dispose();
     await terminals.disposeAll();
+    await lsp.dispose();
     await closeRemoteListener();
     await ws.close();
     httpServer.closeIdleConnections();
@@ -482,7 +506,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
   if (options.writeServerJson !== false) {
     try {
-      writeServerJson({ port, token, pid: process.pid, startedAt });
+      writeServerJson({ port, token, pid: process.pid, startedAt, remotePort: remotePort ?? null });
     } catch (error) {
       await close();
       throw error;

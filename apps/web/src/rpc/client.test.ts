@@ -230,6 +230,62 @@ describe('rpc client', () => {
     client.close();
   });
 
+  it('stops for good when the session probe reports a revoked device', async () => {
+    vi.useFakeTimers();
+    const onSignedOut = vi.fn();
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: async () => false,
+    });
+    client.onSignedOut(onSignedOut);
+
+    const socket = lastSocket();
+    socket.open();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(client.isSignedOut()).toBe(true);
+    expect(onSignedOut).toHaveBeenCalledTimes(1);
+    expect(client.getStatus()).toBe('closed');
+
+    // A terminal state must never dial again, no matter how long the page stays open.
+    const created = FakeSocket.instances.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.instances).toHaveLength(created);
+    client.close();
+  });
+
+  it('keeps the backoff retry when the session probe cannot reach the server', async () => {
+    vi.useFakeTimers();
+    const client = createRpcClient({
+      url: 'ws://127.0.0.1:9999/ws',
+      token: 'test-token',
+      socketFactory: (url, protocols) => new FakeSocket(url, protocols),
+      requestTimeoutMs: 1000,
+      jitter: () => 0,
+      logger: { warn: vi.fn() },
+      probeAuth: async () => {
+        throw new Error('offline');
+      },
+    });
+
+    const socket = lastSocket();
+    socket.open();
+    socket.serverClose();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(client.isSignedOut()).toBe(false);
+    expect(FakeSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(FakeSocket.instances).toHaveLength(2);
+    client.close();
+  });
+
   it('drops an invalid event frame and signals a protocol error', () => {
     const statuses: string[] = [];
     const client = createClient();

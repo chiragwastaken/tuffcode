@@ -495,6 +495,34 @@ CREATE TABLE remote_state (
 );
 `;
 
+/**
+ * Turn linkage: the turn that produced a message or a checkpoint. The column is
+ * nullable and never backfilled, so a row written before this migration keeps a null
+ * turn id instead of one guessed from its message id.
+ */
+const TURN_LINKAGE_SQL = `
+ALTER TABLE messages ADD COLUMN turn_id TEXT;
+ALTER TABLE checkpoints ADD COLUMN turn_id TEXT;
+`;
+
+const TURN_USAGE_SQL = `
+CREATE TABLE turn_usage (
+  turn_id TEXT PRIMARY KEY REFERENCES turns(id) ON DELETE CASCADE,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  provider_id TEXT NOT NULL,
+  model_id TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_write_input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL,
+  cost_source TEXT NOT NULL CHECK (cost_source IN ('reported','estimated','unknown')),
+  created_at TEXT NOT NULL
+);
+CREATE INDEX idx_turn_usage_thread ON turn_usage(thread_id, created_at);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -585,5 +613,15 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 18,
     name: 'remote-access',
     sql: REMOTE_ACCESS_SQL,
+  },
+  {
+    version: 19,
+    name: 'turn-linkage',
+    sql: TURN_LINKAGE_SQL,
+  },
+  {
+    version: 20,
+    name: 'turn-usage',
+    sql: TURN_USAGE_SQL,
   },
 ];

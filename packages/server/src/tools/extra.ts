@@ -8,6 +8,7 @@ import {
   type BrainEntry,
   type McpServer,
   type ModelCapabilities,
+  type ProviderView,
   type ServerEvent,
   type Settings,
 } from '@tuffcode/contracts';
@@ -43,6 +44,19 @@ export const SETTINGS_ALLOWLIST = [
 
 type AllowedSettingKey = (typeof SETTINGS_ALLOWLIST)[number];
 
+/**
+ * Every action the `config` tool understands. `list` reads only, so it never asks; the
+ * other four write and follow the permission ladder. An unknown action reports this
+ * list instead of a permission error, so the model does not hunt for the wrong cause.
+ */
+export const CONFIG_ACTIONS = [
+  'list',
+  'provider.add',
+  'provider.model.add',
+  'mcp.add',
+  'settings.set',
+] as const;
+
 export interface ExtraToolBrain {
   search(input: MemorySearchInput): MemorySearchResult;
   add(input: UpsertBrainInput): BrainEntry;
@@ -60,6 +74,8 @@ export interface ExtraToolDeps {
   skills?: { read(projectId: string, name: string): string };
   /** Fetches one URL as readable text for `web_fetch`. */
   webFetch?: (url: string, maxChars: number) => Promise<string>;
+  /** Reads language server diagnostics for `diagnostics`; absent leaves it unavailable. */
+  diagnostics?: (input: { cwd: string; path?: string }) => Promise<string>;
   /** Broadcasts a server event after a config write; absent keeps writes silent. */
   emit?: (event: ServerEvent) => void;
 }
@@ -447,9 +463,80 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
     return key;
   }
 
+  /** Compact model list: stored rows first, then config seeds; never a credential. */
+  function providerModels(provider: ProviderView): string {
+    const entries: { id: string; isDefault: boolean }[] = [];
+    const seen = new Set<string>();
+    for (const model of deps.repos.providers.listModels(provider.id)) {
+      seen.add(model.modelId);
+      entries.push({ id: model.modelId, isDefault: model.isDefault });
+    }
+    const configured = provider.config['models'];
+    if (Array.isArray(configured)) {
+      for (const entry of configured) {
+        const parsed = ConfigModelSchema.safeParse(entry);
+        if (!parsed.success) continue;
+        const id = parsed.data['id'];
+        if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+        seen.add(id);
+        entries.push({ id, isDefault: parsed.data['isDefault'] === true });
+      }
+    }
+    if (entries.length === 0) {
+      const single = provider.config['model'];
+      if (typeof single === 'string' && single.length > 0) {
+        entries.push({ id: single, isDefault: true });
+      }
+    }
+    if (entries.length === 0) return 'none';
+    return entries
+      .map((entry) => (entry.isDefault ? `${entry.id} (default)` : entry.id))
+      .join(', ');
+  }
+
+  /**
+   * What exists before a write. Only ids, labels, kinds, transports, enabled state and
+   * model ids are printed: config can hold a base URL and env can hold plain values, so
+   * neither is echoed, and a stored secret never leaves the bridge.
+   */
+  function configList(): string {
+    const providers = deps.repos.providers.list();
+    const servers = deps.repos.mcp.list();
+    const lines: string[] = [];
+    if (providers.length === 0) {
+      lines.push('No providers configured.');
+    } else {
+      lines.push('Providers:');
+      for (const provider of providers) {
+        const state = provider.enabled ? '' : ', disabled';
+        lines.push(
+          `  ${provider.id}: ${provider.label} [${provider.kind}]${state} models: ${providerModels(provider)}`,
+        );
+      }
+    }
+    if (servers.length === 0) {
+      lines.push('No MCP servers configured.');
+    } else {
+      lines.push('MCP servers:');
+      for (const server of servers) {
+        lines.push(
+          `  ${server.id}: ${server.label} [${server.transport}] ${server.enabled ? 'enabled' : 'disabled'}`,
+        );
+      }
+    }
+    return lines.join('\n');
+  }
+
   async function configAction(args: Record<string, unknown>): Promise<string> {
     const action = requireString(args, 'action');
+    if (!(CONFIG_ACTIONS as readonly string[]).includes(action)) {
+      throw new Error(
+        `unknown config action: ${action} (valid actions: ${CONFIG_ACTIONS.join(', ')})`,
+      );
+    }
     switch (action) {
+      case 'list':
+        return configList();
       case 'provider.add':
         return providerAdd(args);
       case 'provider.model.add':
@@ -459,7 +546,9 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
       case 'settings.set':
         return settingsSet(args);
       default:
-        throw new Error(`unknown config action: ${action}`);
+        throw new Error(
+          `unknown config action: ${action} (valid actions: ${CONFIG_ACTIONS.join(', ')})`,
+        );
     }
   }
 
@@ -481,8 +570,8 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
           }
           case 'config': {
             const result = await configAction(args);
-            // A config write can change what the palette lists; re-list on the next open.
-            emitDiscovery();
+            // A config write can change what the palette lists; a read must stay quiet.
+            if (String(args['action'] ?? '').trim() !== 'list') emitDiscovery();
             return result;
           }
           case 'todo': {
@@ -497,6 +586,19 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
             const scope = resolveScope(ctx.cwd, ctx.threadId);
             if (scope.projectId === undefined) throw new Error('no project owns this turn');
             return deps.skills.read(scope.projectId, name);
+          }
+          case 'diagnostics': {
+            if (deps.diagnostics === undefined) {
+              throw new Error('the diagnostics tool is unavailable');
+            }
+            const requested = args['path'];
+            if (requested !== undefined && typeof requested !== 'string') {
+              throw new Error('path must be a string');
+            }
+            return await deps.diagnostics({
+              cwd: ctx.cwd,
+              ...(requested === undefined ? {} : { path: requested }),
+            });
           }
           case 'web_fetch': {
             if (deps.webFetch === undefined) throw new Error('web_fetch is unavailable');
