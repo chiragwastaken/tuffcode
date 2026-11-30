@@ -37,6 +37,7 @@ import {
   type McpTool,
   type Message,
   type Model,
+  type PeerView,
   type Project,
   type ProviderView,
   type Review,
@@ -80,6 +81,15 @@ const thread: Thread = {
   lastSeq: 12,
   createdAt: at,
   updatedAt: at,
+};
+
+const peer: PeerView = {
+  id: 'peer-1',
+  label: 'Studio',
+  url: 'http://192.168.1.20:4310',
+  deviceId: 'dev_0123456789abcdef',
+  platform: 'linux',
+  connected: true,
 };
 
 const checkpoint: Checkpoint = {
@@ -400,6 +410,13 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   'projects.add': { params: { path: 'C:/work/tuffcode' }, result: project },
   'projects.remove': { params: { id: 'p1', deleteWorktrees: true }, result: {} },
   'projects.refresh': { params: { id: 'p1' }, result: project },
+  'peers.add': {
+    params: { url: 'http://192.168.1.20:4310', code: 'ABCDEFGH', label: 'Studio' },
+    result: peer,
+  },
+  'peers.list': { params: {}, result: [peer] },
+  'peers.remove': { params: { id: 'peer-1' }, result: {} },
+  'peers.threads': { params: { id: 'peer-1' }, result: [thread] },
   'threads.list': { params: { projectId: 'p1' }, result: [thread] },
   'threads.create': {
     params: {
@@ -909,6 +926,10 @@ const expectedMethods: RpcMethod[] = [
   'memory.search',
   'messages.list',
   'models.list',
+  'peers.add',
+  'peers.list',
+  'peers.remove',
+  'peers.threads',
   'plugins.addMarketplace',
   'plugins.catalog',
   'plugins.install',
@@ -1041,8 +1062,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 99 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(99);
+  it('exposes exactly 103 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(103);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);

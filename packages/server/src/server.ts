@@ -41,6 +41,7 @@ import { createDiagnosticsTool } from './lsp/diagnostics-tool.js';
 import { createLspManager } from './lsp/manager.js';
 import { createPostEditDiagnostics } from './lsp/post-edit.js';
 import { createMcpService, type McpService } from './mcp/service.js';
+import { createPeersService } from './peers/service.js';
 import { createProvidersService, type ProvidersService } from './providers/service.js';
 import { createTerminalHandlers } from './pty/handlers.js';
 import { TerminalService } from './pty/service.js';
@@ -190,6 +191,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   bus.subscribe((event) => {
     if (event.type === 'server.warning') warnings.push(event.payload.message);
   });
+  const peers = createPeersService({ repos, bus, secrets, logger });
 
   const providers = createProvidersService({
     repos,
@@ -353,6 +355,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     council,
     subagents,
     mcp,
+    peers,
     featureHandlers: [
       createTerminalHandlers(terminals),
       createTodoHandlers({ todos }),
@@ -472,6 +475,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    peers.dispose();
     await council.dispose();
     await subagents.dispose();
     await runner.disposeAll();
@@ -503,6 +507,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   }
   const port = (address as AddressInfo).port;
   await openRemoteListener();
+  // Persisted links open after both listeners are up, so a reconnect never races a
+  // half-started server. Each link is independent; a peer that is down is reported
+  // disconnected and retried without blocking startup or local RPC.
+  peers.start();
 
   if (options.writeServerJson !== false) {
     try {

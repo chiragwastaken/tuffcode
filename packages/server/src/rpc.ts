@@ -44,6 +44,8 @@ import { parsePullRequestNumber, readChecks } from './git/checks.js';
 import { discoverInterfaces } from './interfaces.js';
 import { registerMcpRpc } from './mcp/rpc.js';
 import type { McpService } from './mcp/service.js';
+import { createPeerHandlers } from './peers/rpc.js';
+import type { PeersService } from './peers/service.js';
 import { addProject, listProjects, refreshProject, removeProject } from './projects.js';
 import { createPromptHandlers } from './prompt/rpc.js';
 import { createProviderHandlers } from './providers/rpc.js';
@@ -83,6 +85,8 @@ export interface RpcDeps {
   subagents?: Subagents;
   /** Present once the MCP slice is wired; absent leaves its methods unregistered. */
   mcp?: McpService;
+  /** Present once the peer slice is wired; absent leaves its methods unregistered. */
+  peers?: PeersService;
   featureHandlers: readonly RpcHandlers[];
 }
 
@@ -138,6 +142,10 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     pid: process.pid,
     uptimeMs: Date.now() - deps.startedAt,
     dbPath: deps.dbPath,
+    // A peer compares this with the id its claim reported, so the two ends agree on
+    // which machine the link reaches before any thread is relayed.
+    deviceId: deps.repos.remoteSessions.ensureDeviceId(),
+    platform: process.platform,
   }));
 
   define('projects.list', () => listProjects(deps.repos));
@@ -264,6 +272,7 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     register(createSubagentHandlers({ subagents: deps.subagents }));
   }
   if (deps.mcp !== undefined) registerMcpRpc(register, deps.mcp);
+  if (deps.peers !== undefined) register(createPeerHandlers(deps.peers));
   for (const feature of deps.featureHandlers) register(feature);
 
   return handlers;
