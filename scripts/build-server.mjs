@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Bundles the Node-side server for the Electron utility process and for packaging
-// (spec section 12): packages/server/dist/server.js plus packages/server/dist/chunks.
+// Bundles the Node-side server for the Electron utility process and the CLI for the
+// desktop argv mode and packaging: packages/server/dist/server.js, cli.js, and chunks.
 //
 // The entry stays small because the vendor adapters are imported on first use
 // (`await import('@tuffcode/adapters/claude')` and friends): esbuild splitting turns
@@ -25,9 +25,14 @@ rmSync(new URL('../packages/server/dist/chunks/', import.meta.url), {
 try {
   await build({
     absWorkingDir: root,
-    entryPoints: ['packages/server/src/index.ts'],
+    // `server` is the Electron utility process bundle; `cli` is the terminal entry
+    // point the desktop argv mode spawns and that `node dist/cli.js` runs directly.
+    entryPoints: {
+      server: 'packages/server/src/index.ts',
+      cli: 'packages/server/src/cli/entry.ts',
+    },
     outdir: 'packages/server/dist',
-    entryNames: 'server',
+    entryNames: '[name]',
     chunkNames: 'chunks/[name]-[hash]',
     bundle: true,
     splitting: true,

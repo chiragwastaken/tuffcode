@@ -114,6 +114,34 @@ describe('tool profile', () => {
     expect(profileAllows('write', { path: '../x.md' }, explorer, 'C:/wt').allowed).toBe(false);
   });
 
+  it('checks every path-like key, so no spelling can bypass the globs', () => {
+    const worker = SUBAGENT_TOOL_PROFILES.worker;
+    const first = profileAllows(
+      'edit',
+      { path: 'src/a.ts', file_path: '/etc/passwd' },
+      worker,
+      'C:/wt',
+    );
+    expect(first.allowed).toBe(false);
+    expect(first.allowed === false ? first.reason : '').toContain('/etc/passwd');
+
+    const second = profileAllows(
+      'edit',
+      { path: '/etc/passwd', file_path: 'src/a.ts' },
+      worker,
+      'C:/wt',
+    );
+    expect(second.allowed).toBe(false);
+    expect(second.allowed === false ? second.reason : '').toContain('/etc/passwd');
+
+    expect(profileAllows('edit', { file_path: 'src/a.ts' }, worker, 'C:/wt')).toEqual({
+      allowed: true,
+    });
+    expect(
+      profileAllows('edit', { filePaths: ['src/a.ts', '/etc/passwd'] }, worker, 'C:/wt').allowed,
+    ).toBe(false);
+  });
+
   it('judges bash by the profile rule, not the permission mode', () => {
     const worker = SUBAGENT_TOOL_PROFILES.worker;
     expect(profileAllows('bash', { command: 'rm -rf /' }, worker, 'C:/wt').allowed).toBe(false);

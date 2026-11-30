@@ -983,6 +983,10 @@ describe('classifyExtraTool', () => {
     expect(decisions('mcp', { action: 'list' })).toEqual(['deny', 'allow', 'allow', 'allow']);
   });
 
+  it('allows a config listing in every mode because it only reads rows', () => {
+    expect(decisions('config', { action: 'list' })).toEqual(['allow', 'allow', 'allow', 'allow']);
+  });
+
   it('classifies the write actions across the four modes', () => {
     expect(decisions('memory', { action: 'add' })).toEqual(['deny', 'approve', 'allow', 'allow']);
     expect(decisions('mcp', { action: 'call' })).toEqual(['deny', 'approve', 'approve', 'allow']);
@@ -1030,12 +1034,20 @@ describe('classifyExtraTool', () => {
     expect(classifyExtraTool('mcp', { action: 'call' }, 'accept-edits')).toBe('approve');
   });
 
-  it('denies an unknown or missing action in every mode', () => {
+  it('denies an unknown or missing action for every extra tool', () => {
     for (const mode of MODES) {
       expect(classifyExtraTool('mcp', { action: 'destroy' }, mode)).toBe('deny');
       expect(classifyExtraTool('memory', {}, mode)).toBe('deny');
       expect(classifyExtraTool('config', { action: 'provider.delete' }, mode)).toBe('deny');
+      expect(classifyExtraTool('config', { action: 'Provider.Add' }, mode)).toBe('deny');
     }
+  });
+
+  it('trims a config action before classifying it', () => {
+    expect(classifyExtraTool('config', { action: 'provider.add ' }, 'read-only')).toBe('deny');
+    expect(classifyExtraTool('config', { action: 'provider.add' }, 'read-only')).toBe('deny');
+    expect(classifyExtraTool('config', { action: 'provider.add ' }, 'full-auto')).toBe('approve');
+    expect(classifyExtraTool('config', { action: 'provider.add' }, 'full-auto')).toBe('approve');
   });
 });
 
