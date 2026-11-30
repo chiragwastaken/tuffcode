@@ -77,7 +77,12 @@ export function childForThread(
 }
 
 export function isRunningSubagent(child: SubagentChild): boolean {
-  return !isTerminalSubagentStatus(child.status);
+  return isLiveSubagentStatus(child.status);
+}
+
+/** Queued and running are live; done, failed and cancelled are settled. */
+export function isLiveSubagentStatus(status: SubagentStatus): boolean {
+  return !isTerminalSubagentStatus(status);
 }
 
 export function runningSubagentCount(children: readonly SubagentChild[]): number {

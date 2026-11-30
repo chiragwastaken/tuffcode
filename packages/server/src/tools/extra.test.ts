@@ -1,18 +1,26 @@
 import {
   DEFAULT_SETTINGS,
   ProviderConfigSchema,
+  type ExtraToolName,
+  type ExtraToolResult,
   type McpTool,
   type ProviderView,
   type ServerEvent,
   type Settings,
 } from '@tuffcode/contracts';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { MemorySearchInput, MemorySearchResult } from '../brain/search.js';
 import type { UpsertBrainInput } from '../db/repos/index.js';
+import { createDiagnosticsTool } from '../lsp/diagnostics-tool.js';
+import { McpTransportError } from '../mcp/client.js';
 import type { McpService, UpsertMcpWithSecretInput } from '../mcp/service.js';
 import type { ProvidersService, ProvidersUpsertInput } from '../providers/service.js';
 import { createTestContext, type TestContext } from '../test-support.js';
-import { createExtraTools, type ExtraToolBrain } from './extra.js';
+import { CONFIG_ACTIONS, createExtraTools, type ExtraToolBrain } from './extra.js';
 
 const ISO = '2026-11-24T10:00:00.000Z';
 
@@ -21,12 +29,24 @@ interface HarnessOptions {
   searchEntries?: MemorySearchResult['entries'];
   mcpTools?: McpTool[];
   callResult?: string;
+  /** The search runner behind web_search; absent keeps the tool unavailable. */
+  webSearch?: (input: { query: string; limit: number }) => Promise<string>;
+  callError?: boolean;
+  /** Makes every `mcp call` fail the way a dead child does. */
+  callThrows?: Error;
   /** Makes both secret bridges fail the way a locked or missing keychain does. */
   secretStorageDown?: boolean;
+  /** The `diagnostics` tool implementation under test. */
+  diagnostics?: (input: { cwd: string; path?: string }) => Promise<string>;
 }
 
 interface Harness {
   run(name: string, args: Record<string, unknown>, cwd?: string): Promise<string>;
+  runResult(
+    name: ExtraToolName,
+    args: Record<string, unknown>,
+    cwd?: string,
+  ): Promise<ExtraToolResult>;
   providerCalls: ProvidersUpsertInput[];
   mcpSaves: UpsertMcpWithSecretInput[];
   brainAdds: UpsertBrainInput[];
@@ -62,21 +82,22 @@ describe('extra tools', () => {
         if (options.secretStorageDown === true && input.secret !== undefined) {
           throw new Error('secret storage unavailable');
         }
-        return {
-          id: input.id ?? 'prv_new',
+        const id = input.id ?? 'prv_new';
+        return ctx.repos.providers.upsert({
+          id,
           kind: input.kind,
           label: input.label,
           config: ProviderConfigSchema.parse(input.config),
-          enabled: true,
-          hasSecret: input.secret !== undefined && input.secret.length > 0,
-          createdAt: ISO,
-          updatedAt: ISO,
-        };
+          ...(input.secret === undefined || input.secret.length === 0
+            ? {}
+            : { secretRef: `provider:${id}` }),
+        });
       },
       remove: async () => undefined,
       test: async () => ({ ok: false, detail: 'not implemented' }),
       listModels: () => [],
       models: async () => ({ models: [], source: 'manual' }),
+      addModel: () => [],
       login: async () => ({ loginId: 'login' }),
       cancelLogin: async () => undefined,
     };
@@ -109,9 +130,13 @@ describe('extra tools', () => {
       listTools: async () => options.mcpTools ?? [],
       callTool: async (id, tool, args) => {
         callCalls.push({ id, tool, args });
-        return options.callResult ?? 'called';
+        if (options.callThrows !== undefined) throw options.callThrows;
+        return { text: options.callResult ?? 'called', isError: options.callError === true };
       },
-      oauthStart: async () => ({ flowId: 'flow', authorizeUrl: 'https://auth.example.com/authorize' }),
+      oauthStart: async () => ({
+        flowId: 'flow',
+        authorizeUrl: 'https://auth.example.com/authorize',
+      }),
       oauthStatus: async () => ({
         connected: false,
         needsAuth: false,
@@ -139,10 +164,14 @@ describe('extra tools', () => {
       providers,
       mcp,
       brain,
+      ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
+      ...(options.webSearch === undefined ? {} : { webSearch: options.webSearch }),
       emit: (event) => events.push(event),
     });
     return {
-      run: (name, args, cwd = 'C:/work') => tools.run(name, args, { cwd }),
+      run: async (name: ExtraToolName, args: Record<string, unknown>, cwd = 'C:/work') =>
+        (await tools.run(name, args, { cwd })).output,
+      runResult: (name, args, cwd = 'C:/work') => tools.run(name, args, { cwd }),
       providerCalls,
       mcpSaves,
       brainAdds,
@@ -151,6 +180,69 @@ describe('extra tools', () => {
       events,
     };
   }
+
+  it('runs the diagnostics tool through the extra runner and reports a missing server', async () => {
+    const LF = String.fromCharCode(10);
+    const root = await mkdtemp(join(tmpdir(), 'tuffcode-diag-tool-'));
+    try {
+      await writeFile(join(root, 'a.ts'), 'const a: string = 1;' + LF);
+      const withServer = harness({
+        diagnostics: createDiagnosticsTool({
+          manager: {
+            diagnosticsFor: async () => [
+              {
+                severity: 1,
+                line: 1,
+                column: 7,
+                message: "Type 'number' is not assignable to type 'string'.",
+                source: 'ts',
+                code: 'TS2322',
+              },
+              { severity: 2, line: 1, column: 1, message: 'unused', code: 'TS6133' },
+              { severity: 3, line: 1, column: 1, message: 'informational only' },
+            ],
+            cached: () => [],
+          },
+        }),
+      });
+
+      expect(await withServer.run('diagnostics', { path: 'a.ts' }, root)).toBe(
+        [
+          'diagnostics: a.ts: 1 error, 1 warning',
+          "a.ts:1:7 error Type 'number' is not assignable to type 'string'. [TS2322]",
+          'a.ts:1:1 warning unused [TS6133]',
+        ].join(LF),
+      );
+
+      const noServer = harness({
+        diagnostics: createDiagnosticsTool({
+          manager: { diagnosticsFor: async () => null, cached: () => [] },
+        }),
+      });
+      expect(await noServer.run('diagnostics', { path: 'a.ts' }, root)).toBe(
+        'diagnostics: no server for a.ts',
+      );
+
+      const summary = harness({
+        diagnostics: createDiagnosticsTool({
+          manager: {
+            diagnosticsFor: async () => null,
+            cached: () => [
+              {
+                uri: pathToFileURL(join(root, 'a.ts')).toString(),
+                diagnostics: [{ severity: 1, line: 1, column: 1, message: 'boom' }],
+              },
+            ],
+          },
+        }),
+      });
+      const project = await summary.run('diagnostics', {}, root);
+      expect(project).toContain('diagnostics: 1 file with problems');
+      expect(project).toContain('a.ts:1:1 error boom');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it('lists enabled servers with one-line tool descriptions and notes disabled ones', async () => {
     ctx.repos.mcp.upsert({ label: 'files', command: 'fake-mcp' });
@@ -163,15 +255,16 @@ describe('extra tools', () => {
 
     const text = await h.run('mcp', { action: 'list' }, 'C:/work');
 
-    expect(text).toContain('files (');
+    expect(text).toContain('files [mcp_');
     expect(text).toContain('  read_file: Read a file');
     expect(text).toContain('  list_dir');
     expect(text).not.toContain('second line');
-    expect(text).toContain('legacy (');
+    expect(text).toContain('legacy [mcp_');
     expect(text).toContain('disabled');
   });
 
   it('parses JSON tool arguments for mcp call', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
     const h = harness({ callResult: 'file body' });
 
     const text = await h.run(
@@ -184,7 +277,97 @@ describe('extra tools', () => {
     expect(h.callCalls).toEqual([{ id: 'mcp_1', tool: 'read_file', args: { path: 'src' } }]);
   });
 
+  it('accepts a unique server label in place of the id', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'Files', command: 'fake-mcp' });
+    const h = harness({ callResult: 'file body' });
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'files', tool: 'read_file', arguments: '{"path":"src"}' },
+      'C:/work',
+    );
+
+    expect(result).toEqual({ output: 'file body', isError: false });
+    expect(h.callCalls).toEqual([{ id: 'mcp_1', tool: 'read_file', args: { path: 'src' } }]);
+  });
+
+  it('refuses an ambiguous label and names the ids to use', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    ctx.repos.mcp.upsert({ id: 'mcp_2', label: 'files', command: 'fake-mcp' });
+    const h = harness();
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'files', tool: 'read_file' },
+      'C:/work',
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('ambiguous');
+    expect(result.output).toContain('mcp_1');
+    expect(result.output).toContain('mcp_2');
+    expect(h.callCalls).toEqual([]);
+  });
+
+  it('reports an unknown server as a failed result that lists the known ids', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    const h = harness();
+
+    const result = await h.runResult('mcp', { action: 'call', server: 'nope', tool: 'x' });
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('MCP server not found: nope');
+    expect(result.output).toContain('mcp_1');
+    expect(result.retryable).toBeUndefined();
+  });
+
+  it('passes a server-side tool failure through as isError', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    const h = harness({ callResult: 'permission denied by server', callError: true });
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'mcp_1', tool: 'write_file' },
+      'C:/work',
+    );
+
+    expect(result).toEqual({ output: 'permission denied by server', isError: true });
+  });
+
+  it('marks a transport failure retryable so the harness tries again', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    const h = harness({ callThrows: new McpTransportError('MCP server exited with code 1') });
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'mcp_1', tool: 'read_file' },
+      'C:/work',
+    );
+
+    expect(result).toEqual({
+      output: 'MCP server exited with code 1',
+      isError: true,
+      retryable: true,
+    });
+  });
+
+  it('does not mark a validation failure retryable', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
+    const h = harness();
+
+    const result = await h.runResult(
+      'mcp',
+      { action: 'call', server: 'mcp_1', tool: 'read_file', arguments: '{oops' },
+      'C:/work',
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain('arguments must be valid JSON');
+    expect(result.retryable).toBeUndefined();
+  });
+
   it('returns an error string for malformed tool arguments', async () => {
+    ctx.repos.mcp.upsert({ id: 'mcp_1', label: 'files', command: 'fake-mcp' });
     const h = harness();
 
     const text = await h.run(
@@ -376,6 +559,49 @@ describe('extra tools', () => {
 
     expect(h.providerCalls[0]?.secret).toBe('sk-ant-alias');
     expect(JSON.stringify(h.providerCalls[0]?.config)).not.toContain('sk-ant-alias');
+  });
+
+  it('trims a config action before dispatch and rejects a case variant', async () => {
+    const h = harness();
+
+    await h.run(
+      'config',
+      { action: 'provider.add ', kind: 'anthropic', label: 'Spaced' },
+      'C:/work',
+    );
+    expect(h.providerCalls).toHaveLength(1);
+
+    const text = await h.run(
+      'config',
+      { action: 'Provider.Add', kind: 'anthropic', label: 'Cased' },
+      'C:/work',
+    );
+    expect(text).toContain('unknown config action: Provider.Add');
+    expect(h.providerCalls).toHaveLength(1);
+  });
+
+  it('lists the provider that provider.add just created without its secret', async () => {
+    const h = harness();
+
+    const id = await h.run(
+      'config',
+      {
+        action: 'provider.add',
+        kind: 'openai-compatible',
+        label: 'Remote',
+        baseUrl: 'https://api.example.test/v1',
+        model: 'm1',
+        secret: 'sk-created',
+      },
+      'C:/work',
+    );
+
+    const text = await h.run('config', { action: 'list' }, 'C:/work');
+
+    expect(text).toContain(`${id}: Remote [openai-compatible] models: m1 (default)`);
+    expect(text).not.toContain('sk-created');
+    expect(text).not.toContain('provider:prv_new');
+    expect(text).not.toContain('api.example.test');
   });
 
   it('points at Settings when secret storage is unavailable and never echoes the key', async () => {
@@ -663,15 +889,80 @@ describe('extra tools', () => {
     expect(ctx.repos.settings.get().maxOutputTokens).toBe(DEFAULT_SETTINGS.maxOutputTokens);
   });
 
+  it('lists providers with ids, labels and models and MCP servers without secrets', async () => {
+    ctx.repos.providers.upsert({
+      id: 'prv_a',
+      kind: 'openai-compatible',
+      label: 'Local',
+      config: {
+        baseUrl: 'http://localhost:1234/v1',
+        model: 'm1',
+        models: [
+          { id: 'm1', label: 'm1', isDefault: true },
+          { id: 'm2', label: 'm2' },
+        ],
+      },
+      secretRef: 'provider:prv_a',
+    });
+    ctx.repos.providers.upsert({ id: 'prv_b', kind: 'claude', label: 'Claude', config: {} });
+    ctx.repos.mcp.upsert({ label: 'files', command: 'fake-mcp' });
+    const h = harness();
+
+    const text = await h.run('config', { action: 'list' }, 'C:/work');
+
+    expect(text).toContain('prv_a: Local [openai-compatible]');
+    expect(text).toContain('models: m1 (default), m2');
+    expect(text).toContain('prv_b: Claude [claude] models: none');
+    expect(text).toContain('files [stdio] enabled');
+    expect(text).not.toContain('provider:prv_a');
+    expect(text).not.toContain('localhost');
+    expect(h.events).toEqual([]);
+  });
+
+  it('reports an unknown action with the valid actions', async () => {
+    const h = harness();
+
+    const text = await h.run('config', { action: 'provider.delete' }, 'C:/work');
+
+    expect(text).toContain('unknown config action: provider.delete');
+    expect(text).toContain('valid actions:');
+    for (const action of CONFIG_ACTIONS) expect(text).toContain(action);
+    expect(text).not.toContain('not allowed');
+  });
+
   it('returns an error string for an unknown tool or action', async () => {
     const h = harness();
 
     await expect(h.run('nope', {}, 'C:/work')).resolves.toBe('unknown tool: nope');
     await expect(h.run('mcp', { action: 'nope' }, 'C:/work')).resolves.toBe(
-      'unknown mcp action: nope',
+      'unknown mcp action: nope (use list or call)',
     );
-    await expect(h.run('config', { action: 'nope' }, 'C:/work')).resolves.toBe(
-      'unknown config action: nope',
+  });
+
+  it('says web_search is unavailable when no provider or key is configured', async () => {
+    const h = harness();
+
+    await expect(h.run('web_search', { query: 'tuffcode' }, 'C:/work')).resolves.toBe(
+      'web_search is unavailable',
+    );
+  });
+
+  it('parses and clamps web_search arguments before the provider call', async () => {
+    const inputs: { query: string; limit: number }[] = [];
+    const h = harness({
+      webSearch: async (input) => {
+        inputs.push(input);
+        return '1. hit';
+      },
+    });
+
+    await expect(
+      h.run('web_search', { query: '  tuffcode  ', limit: 99, freshness: 'week' }, 'C:/work'),
+    ).resolves.toBe('1. hit');
+    expect(inputs).toEqual([{ query: 'tuffcode', limit: 10, freshness: 'week' }]);
+    await expect(h.run('web_search', { query: ' ' }, 'C:/work')).resolves.toBe('query is required');
+    await expect(h.run('web_search', { query: 'q'.repeat(401) }, 'C:/work')).resolves.toBe(
+      'query must be 400 characters or fewer',
     );
   });
 });

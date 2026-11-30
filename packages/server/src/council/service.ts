@@ -406,6 +406,7 @@ export function createCouncil(deps: CouncilDeps): Council {
   ): Promise<{ result: TurnResult; detail: string | null }> {
     let detail: string | null = null;
     const unsubscribe = bus.subscribe((event) => {
+      if (event.peerId !== undefined) return;
       if (event.type !== 'thread.event' || event.threadId !== threadId) return;
       if (event.payload.type !== 'error') return;
       detail = event.payload.message;

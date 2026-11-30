@@ -26,6 +26,8 @@ export interface TurnsRepo {
   setStatus(id: string, status: TurnStatus): TurnRecord | undefined;
   finish(id: string, status: TurnStatus, finishedAt: string): TurnRecord | undefined;
   listActive(): TurnRecord[];
+  /** Drops a thread's turn history when its transcript is cleared. */
+  removeByThread(threadId: string): number;
 }
 
 const TURN_COLUMNS = 'id, thread_id, status, injected_ids, created_at, finished_at';
@@ -56,6 +58,7 @@ export function createTurnsRepo(db: DatabaseSync): TurnsRepo {
   const selectActive = db.prepare(
     `SELECT ${TURN_COLUMNS} FROM turns WHERE status IN ('running','needs-approval') ORDER BY created_at ASC, rowid ASC`,
   );
+  const deleteByThread = db.prepare('DELETE FROM turns WHERE thread_id = ?');
 
   function get(id: string): TurnRecord | undefined {
     const row = selectOne.get(id);
@@ -85,5 +88,6 @@ export function createTurnsRepo(db: DatabaseSync): TurnsRepo {
       return get(id);
     },
     listActive: () => selectActive.all().map((row) => mapTurn(asRow(row))),
+    removeByThread: (threadId) => Number(deleteByThread.run(threadId).changes),
   };
 }

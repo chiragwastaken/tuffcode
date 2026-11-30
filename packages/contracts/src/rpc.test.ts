@@ -37,6 +37,7 @@ import {
   type McpTool,
   type Message,
   type Model,
+  type PeerView,
   type Project,
   type ProviderView,
   type Review,
@@ -82,9 +83,19 @@ const thread: Thread = {
   updatedAt: at,
 };
 
+const peer: PeerView = {
+  id: 'peer-1',
+  label: 'Studio',
+  url: 'http://192.168.1.20:4310',
+  deviceId: 'dev_0123456789abcdef',
+  platform: 'linux',
+  connected: true,
+};
+
 const checkpoint: Checkpoint = {
   id: 'c1',
   threadId: 't1',
+  turnId: 'turn-1',
   ref: 'refs/tuffcode/checkpoints/c1',
   label: 'before review fixes',
   commitSha: 'abc123',
@@ -335,6 +346,7 @@ const threadEventRow: ThreadEventRow = {
 const message: Message = {
   id: 'm1',
   threadId: 't1',
+  turnId: 'turn-1',
   role: 'user',
   content: 'hello',
   createdAt: at,
@@ -374,6 +386,8 @@ const adapterEvents: AdapterEvent[] = [
     input: { path: 'a.txt' },
   },
   { type: 'usage', turnId: 'turn-1', inputTokens: 100, outputTokens: 20, costUsd: 0.01 },
+  { type: 'steer.accepted', turnId: 'turn-1', steerId: 'str-1', text: 'focus on tests' },
+  { type: 'steer.cancelled', turnId: 'turn-1', steerId: 'str-1' },
   { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' },
   { type: 'error', message: 'rate limited', retryable: true },
   { type: 'session.ended', reason: 'disposed' },
@@ -398,6 +412,13 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   'projects.add': { params: { path: 'C:/work/tuffcode' }, result: project },
   'projects.remove': { params: { id: 'p1', deleteWorktrees: true }, result: {} },
   'projects.refresh': { params: { id: 'p1' }, result: project },
+  'peers.add': {
+    params: { url: 'http://192.168.1.20:4310', code: 'ABCDEFGH', label: 'Studio' },
+    result: peer,
+  },
+  'peers.list': { params: {}, result: [peer] },
+  'peers.remove': { params: { id: 'peer-1' }, result: {} },
+  'peers.threads': { params: { id: 'peer-1' }, result: [thread] },
   'threads.list': { params: { projectId: 'p1' }, result: [thread] },
   'threads.create': {
     params: {
@@ -440,7 +461,13 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   'threads.search': {
     params: { query: 'login', limit: 10 },
     result: [
-      { threadId: 't1', projectId: 'p1', title: 'Contracts', snippet: 'fix login', matchedIn: 'message' },
+      {
+        threadId: 't1',
+        projectId: 'p1',
+        title: 'Contracts',
+        snippet: 'fix login',
+        matchedIn: 'message',
+      },
     ],
   },
   'todos.get': {
@@ -449,6 +476,38 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
       threadId: 't1',
       phases: [{ name: 'Tasks', tasks: [{ content: 'write tests', status: 'in_progress' }] }],
       updatedAt: at,
+    },
+  },
+  'usage.get': {
+    params: { threadId: 't1' },
+    result: {
+      turns: [
+        {
+          turnId: 'turn-1',
+          threadId: 't1',
+          providerId: 'prv_test',
+          modelId: 'model-x',
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          cacheWriteInputTokens: 1,
+          outputTokens: 3,
+          reasoningOutputTokens: 1,
+          costUsd: 0.01,
+          costSource: 'reported',
+          cacheSavingsUsd: null,
+          createdAt: at,
+        },
+      ],
+      total: {
+        inputTokens: 10,
+        cachedInputTokens: 2,
+        cacheWriteInputTokens: 1,
+        outputTokens: 3,
+        reasoningOutputTokens: 1,
+        costUsd: 0.01,
+        cacheSavingsUsd: null,
+      },
+      today: { usd: 0.01, tokens: 14, turns: 1 },
     },
   },
   'files.tree': { params: { threadId: 't1' }, result: { paths: ['src/a.ts'], truncated: false } },
@@ -464,7 +523,17 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     },
     result: { turnId: 'turn-1' },
   },
+  'threads.sendNow': { params: { id: 't1' }, result: { turnId: 'turn-1' } },
   'threads.interrupt': { params: { id: 't1' }, result: {} },
+  'threads.steer': {
+    params: { id: 't1', turnId: 'turn-1', text: 'also check the docs' },
+    result: { accepted: true, turnId: 'turn-1', steerId: 'str-1' },
+  },
+  'threads.steerCancel': {
+    params: { id: 't1', turnId: 'turn-1', steerId: 'str-1' },
+    result: {},
+  },
+  'threads.active': { params: { threadId: 't1' }, result: { turnId: 'turn-1' } },
   'threads.approve': {
     params: { threadId: 't1', approvalId: 'ap1', decision: 'allow-thread' },
     result: {},
@@ -498,6 +567,33 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     result: {},
   },
   'diff.get': { params: { threadId: 't1', checkpointId: 'c1' }, result: { files: [diffFile] } },
+  'diff.hunks': {
+    params: { threadId: 't1' },
+    result: {
+      files: [
+        {
+          path: 'src/a.ts',
+          oldPath: null,
+          status: 'modified',
+          binary: false,
+          preImage: '0'.repeat(40),
+          hunks: [
+            { id: 'h1', oldStart: 1, oldLines: 2, newStart: 1, newLines: 3, section: 'function a()' },
+          ],
+        },
+      ],
+    },
+  },
+  'diff.applyHunks': {
+    params: {
+      threadId: 't1',
+      path: 'src/a.ts',
+      hunkIds: ['h1'],
+      action: 'stage',
+      preImage: '0'.repeat(40),
+    },
+    result: { checkpointId: null },
+  },
   'comments.list': { params: { threadId: 't1' }, result: [reviewComment] },
   'comments.add': {
     params: {
@@ -510,6 +606,20 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     result: reviewComment,
   },
   'comments.resolve': { params: { id: 'rc1', resolved: true }, result: reviewComment },
+  'git.checks': {
+    params: { threadId: 't1' },
+    result: {
+      checks: [
+        {
+          name: 'build',
+          state: 'SUCCESS',
+          bucket: 'pass',
+          link: 'https://github.com/tuffcode-net/tuffcode/actions/runs/1',
+          description: '',
+        },
+      ],
+    },
+  },
   'git.commit': {
     params: { threadId: 't1', message: 'feat: contracts' },
     result: { sha: 'abc123' },
@@ -524,7 +634,7 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   },
   'terminal.open': {
     params: { threadId: 't1', cols: 120, rows: 30 },
-    result: { terminalId: 'term1' },
+    result: { terminalId: 'term1', shellFamily: 'posix' },
   },
   'terminal.input': { params: { terminalId: 'term1', data: 'ls\r' }, result: {} },
   'terminal.resize': { params: { terminalId: 'term1', cols: 100, rows: 40 }, result: {} },
@@ -596,6 +706,35 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   'providers.models': {
     params: { providerId: 'prov-claude', refresh: true },
     result: { models: [model], source: 'sdk' },
+  },
+  'remote.interfaces': {
+    params: {},
+    result: {
+      candidates: [
+        { name: 'eth0', address: '208.99.4.40', family: 'IPv4', class: 'lan' },
+        { name: 'docker0', address: '172.17.0.1', family: 'IPv4', class: 'virtual' },
+      ],
+    },
+  },
+  'providers.modelAdd': {
+    params: { providerId: 'prov-claude', modelId: 'claude-opus-9' },
+    result: [model],
+  },
+  'search.status': {
+    params: {},
+    result: { provider: 'brave', keyConfigured: true, source: 'stored' },
+  },
+  'search.setKey': {
+    params: { provider: 'brave', key: 'brave-key' },
+    result: { provider: 'brave', keyConfigured: true, source: 'stored' },
+  },
+  'search.clearKey': {
+    params: { provider: 'brave' },
+    result: { provider: 'brave', keyConfigured: false, source: null },
+  },
+  'search.test': {
+    params: {},
+    result: { ok: true, hits: 3, detail: '3 hits from brave.' },
   },
   'settings.get': { params: {}, result: DEFAULT_SETTINGS },
   'settings.set': {
@@ -771,7 +910,10 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
   'plugins.upload': { params: { path: 'C:/Downloads/deploy.skill' }, result: installedPlugin },
   'plugins.setEnabled': { params: { id: 'plg-1', enabled: false }, result: installedPlugin },
   'plugins.remove': { params: { id: 'plg-1' }, result: {} },
-  'connectors.search': { params: { query: 'weather' }, result: { entries: [connectorEntry], error: null } },
+  'connectors.search': {
+    params: { query: 'weather' },
+    result: { entries: [connectorEntry], error: null },
+  },
   'connectors.install': {
     params: { entry: connectorEntry },
     result: { ...mcpServer, transport: 'http', command: '', url: 'https://mcp.example.com/mcp' },
@@ -809,9 +951,12 @@ const expectedMethods: RpcMethod[] = [
   'council.start',
   'council.status',
   'diagnostics.export',
+  'diff.applyHunks',
   'diff.get',
+  'diff.hunks',
   'files.read',
   'files.tree',
+  'git.checks',
   'git.commit',
   'git.pr',
   'git.push',
@@ -825,6 +970,10 @@ const expectedMethods: RpcMethod[] = [
   'memory.search',
   'messages.list',
   'models.list',
+  'peers.add',
+  'peers.list',
+  'peers.remove',
+  'peers.threads',
   'plugins.addMarketplace',
   'plugins.catalog',
   'plugins.install',
@@ -842,10 +991,16 @@ const expectedMethods: RpcMethod[] = [
   'providers.list',
   'providers.login',
   'providers.loginCancel',
+  'providers.modelAdd',
   'providers.models',
   'providers.remove',
   'providers.test',
   'providers.upsert',
+  'remote.interfaces',
+  'search.clearKey',
+  'search.setKey',
+  'search.status',
+  'search.test',
   'settings.get',
   'settings.set',
   'skills.list',
@@ -864,6 +1019,7 @@ const expectedMethods: RpcMethod[] = [
   'terminal.input',
   'terminal.open',
   'terminal.resize',
+  'threads.active',
   'threads.approve',
   'threads.context',
   'threads.create',
@@ -875,8 +1031,12 @@ const expectedMethods: RpcMethod[] = [
   'threads.list',
   'threads.search',
   'threads.send',
+  'threads.sendNow',
+  'threads.steer',
+  'threads.steerCancel',
   'threads.update',
   'todos.get',
+  'usage.get',
 ];
 
 describe('protocol envelope', () => {
@@ -937,7 +1097,7 @@ describe('protocol envelope', () => {
     );
   });
 
-  it('exposes exactly the seven error codes', () => {
+  it('exposes exactly the eleven error codes', () => {
     expect(RpcErrorCodeSchema.options).toEqual([
       'unauthorized',
       'bad-request',
@@ -946,6 +1106,10 @@ describe('protocol envelope', () => {
       'provider-unavailable',
       'permission-denied',
       'internal',
+      'no-active-turn',
+      'turn-mismatch',
+      'not-steerable',
+      'steer-limit',
     ]);
   });
 });
@@ -955,8 +1119,7 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 94 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(94);
+  it('exposes exactly the documented methods, and nothing else', () => {
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);
@@ -1046,7 +1209,8 @@ describe('rpc methods', () => {
       methods['mcp.upsert'].params.safeParse({ id: 'mcp-1', label: 'fs', command: 'npx' }).success,
     ).toBe(true);
     expect(
-      methods['mcp.test'].result.safeParse({ ok: false, detail: 'spawn failed', tools: [] }).success,
+      methods['mcp.test'].result.safeParse({ ok: false, detail: 'spawn failed', tools: [] })
+        .success,
     ).toBe(true);
     expect(methods['subagents.listAll'].result.safeParse([]).success).toBe(true);
     expect(
@@ -1170,11 +1334,7 @@ describe('rpc methods', () => {
       ],
       ['comments.resolve', 'params', { id: 'rc1' }],
       ['checkpoints.revert', 'params', { threadId: 't1', checkpointId: 'c1' }],
-      [
-        'checkpoints.revert',
-        'params',
-        { threadId: 't1', checkpointId: 'c1', confirm: false },
-      ],
+      ['checkpoints.revert', 'params', { threadId: 't1', checkpointId: 'c1', confirm: false }],
       ['comments.list', 'result', [{ ...reviewComment, line: -1 }]],
       ['providers.test', 'result', { ok: true, detail: 'x', signedIn: 'yes' }],
       ['providers.test', 'result', { ok: true, detail: 'x', models: 'claude-opus-4-5' }],
@@ -1184,6 +1344,8 @@ describe('rpc methods', () => {
       ['messages.list', 'result', [{ ...message, role: 'bot' }]],
       ['providers.models', 'params', { providerId: '' }],
       ['providers.models', 'result', { models: [], source: 'guess' }],
+      ['providers.modelAdd', 'params', { providerId: 'prov-claude', modelId: '' }],
+      ['providers.modelAdd', 'params', { providerId: 'prov-claude', modelId: 'bad id' }],
       ['providers.models', 'result', { models: [{ ...model, contextWindow: 0 }], source: 'cache' }],
       [
         'providers.models',
@@ -1242,11 +1404,7 @@ describe('rpc methods', () => {
       ],
       ['prompt.preview', 'result', { sections: [], total: 1.5 }],
       ['prompt.preview', 'result', { sections: [], total: 0, injectedIds: [''] }],
-      [
-        'prompt.preview',
-        'result',
-        { sections: [], total: 0, injectionReasons: { b1: 2 } },
-      ],
+      ['prompt.preview', 'result', { sections: [], total: 0, injectionReasons: { b1: 2 } }],
       ['subagents.spawn', 'params', { threadId: 't1', spec: { type: 'janitor', task: 'x' } }],
       ['subagents.spawn', 'params', { threadId: 't1', spec: { type: 'worker', task: '' } }],
       [
@@ -1297,6 +1455,11 @@ describe('rpc methods', () => {
         'result',
         { usedTokens: 1, maxTokens: 200000, percent: 0.5, limitSource: 'guess', segments: [] },
       ],
+      ['threads.steer', 'params', { id: 't1', text: 'missing turn' }],
+      ['threads.steer', 'params', { id: 't1', turnId: 'turn-1', text: '' }],
+      ['threads.steer', 'result', { accepted: false, turnId: 'turn-1', steerId: 'str-1' }],
+      ['threads.steerCancel', 'params', { id: 't1', steerId: 'str-1' }],
+      ['threads.active', 'result', { turnId: 7 }],
     ];
 
     for (const [method, side, value] of cases) {
@@ -1306,6 +1469,20 @@ describe('rpc methods', () => {
 
   it('keeps params and results typed for callers', () => {
     const sendParams: RpcParams<'threads.send'> = { id: 't1', text: 'hello' };
+    const steerParams: RpcParams<'threads.steer'> = {
+      id: 't1',
+      turnId: 'turn-1',
+      text: 'also check the docs',
+    };
+    const steerResult: RpcResult<'threads.steer'> = {
+      accepted: true,
+      turnId: 'turn-1',
+      steerId: 'str-1',
+    };
+    const active: RpcResult<'threads.active'> = { turnId: null };
+    expect(steerParams.turnId).toBe('turn-1');
+    expect(steerResult.accepted).toBe(true);
+    expect(active.turnId).toBeNull();
     const health: RpcResult<'app.health'> = {
       version: '0.0.0',
       pid: 1,
@@ -1462,13 +1639,35 @@ describe('server events', () => {
           compacted: false,
         },
       },
-      { kind: 'event', type: 'server.warning', payload: { message: 'disk low', code: 'disk' } },
+      { kind: 'event', type: 'server.warning', payload: { message: 'disk low', code: 'disk', replayed: false } },
     ];
 
     expect(frames).toHaveLength(16);
     for (const frame of frames) {
       expect(ServerEventSchema.safeParse(frame).success, frame.type).toBe(true);
     }
+  });
+
+  it('marks a replayed warning and accepts a live one without the marker', () => {
+    const live = { kind: 'event', type: 'server.warning', payload: { message: 'disk low' } };
+    const replay = {
+      kind: 'event',
+      type: 'server.warning',
+      payload: {
+        message: 'disk low',
+        code: 'remote-bind-failed',
+        replayed: true,
+        instance: '6f1c2a',
+      },
+    };
+    expect(ServerEventSchema.safeParse(live).success).toBe(true);
+    expect(ServerEventSchema.safeParse(replay).success).toBe(true);
+    expect(
+      ServerEventSchema.safeParse({ ...live, payload: { message: 'x', replayed: 'yes' } }).success,
+    ).toBe(false);
+    expect(
+      ServerEventSchema.safeParse({ ...live, payload: { message: 'x', instance: 7 } }).success,
+    ).toBe(false);
   });
 
   it('reads a context.updated frame without a limit source as the model window', () => {
@@ -1638,6 +1837,7 @@ describe('settings', () => {
       },
       subagentConcurrency: 4,
       contextWarningThreshold: 0.8,
+      spend: { warnUsdPerThread: 0, warnUsdPerDay: 0 },
       autoCompact: true,
       maxOutputTokens: 8192,
       showContextMeter: true,
@@ -1651,8 +1851,10 @@ describe('settings', () => {
         todo: true,
         worktrees: true,
         webFetch: true,
+        webSearch: true,
         browser: true,
       },
+      searchProvider: 'brave',
       notifications: {
         turnFinished: true,
         approvalNeeded: true,
@@ -1662,6 +1864,8 @@ describe('settings', () => {
         onlyWhenUnfocused: true,
       },
       keepAwake: false,
+      lsp: { postEdit: true },
+      keepInTray: true,
       remote: {
         enabled: false,
         bindHost: '127.0.0.1',
@@ -1784,9 +1988,7 @@ describe('settings', () => {
     ).toHaveLength(16000);
     expect(SettingsSchema.parse({ subagentConcurrency: 1 }).subagentConcurrency).toBe(1);
     expect(SettingsSchema.parse({ subagentConcurrency: 8 }).subagentConcurrency).toBe(8);
-    expect(SettingsSchema.safeParse({ customInstructions: 'x'.repeat(16001) }).success).toBe(
-      false,
-    );
+    expect(SettingsSchema.safeParse({ customInstructions: 'x'.repeat(16001) }).success).toBe(false);
     expect(SettingsSchema.safeParse({ customInstructions: 12 }).success).toBe(false);
     expect(SettingsSchema.safeParse({ subagentConcurrency: 0 }).success).toBe(false);
     expect(SettingsSchema.safeParse({ subagentConcurrency: 9 }).success).toBe(false);
@@ -1902,7 +2104,12 @@ describe('entity schemas', () => {
   });
 
   it('accepts an http MCP server only with a url', () => {
-    const http = { ...mcpServer, transport: 'http', command: '', url: 'https://mcp.example.com/mcp' };
+    const http = {
+      ...mcpServer,
+      transport: 'http',
+      command: '',
+      url: 'https://mcp.example.com/mcp',
+    };
     expect(McpServerSchema.parse(http)).toEqual(http);
     expect(McpServerSchema.safeParse({ ...http, url: null }).success).toBe(false);
     expect(McpServerSchema.safeParse({ ...http, transport: 'ws' }).success).toBe(false);

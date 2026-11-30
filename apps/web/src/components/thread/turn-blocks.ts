@@ -2,6 +2,8 @@ import {
   toolSummary,
   type ApprovalItem,
   type NoticeItem,
+  type SubagentItem,
+  type SummaryItem,
   type TimelineItem,
   type ToolItem,
   type UserItem,
@@ -62,6 +64,28 @@ export interface NoticeBlock {
   item: NoticeItem;
 }
 
+/** One settled child, rendered where the parent spawned it. */
+export interface SubagentBlock {
+  kind: 'subagent';
+  key: string;
+  turnId: string | null;
+  item: SubagentItem;
+}
+
+/** Every live child behind one disclosure row. */
+export interface SubagentGroupBlock {
+  kind: 'subagent-group';
+  key: string;
+  children: SubagentItem[];
+}
+
+/** The digest a compact wrote, rendered above the rows it kept. */
+export interface SummaryBlock {
+  kind: 'summary';
+  key: string;
+  item: SummaryItem;
+}
+
 /**
  * The pre-answer work of one finished turn: every reasoning, prose and tool block
  * that came before the answer, folded under one disclosure row. Only those kinds
@@ -86,6 +110,9 @@ export type TimelineBlock =
   | FinalBlock
   | ApprovalBlock
   | NoticeBlock
+  | SubagentBlock
+  | SubagentGroupBlock
+  | SummaryBlock
   | StepsBlock;
 
 /** Milliseconds between two ISO timestamps, or null when either is unusable. */
@@ -151,6 +178,8 @@ const VERBS: Record<string, string> = {
   fetch: 'Fetched',
   web_fetch: 'Fetched',
   webfetch: 'Fetched',
+  web_search: 'Searched the web',
+  websearch: 'Searched the web',
 };
 
 /** The leading word of a tool row: "Read", "Ran", "Searched". */
@@ -162,7 +191,15 @@ export function toolVerb(name: string): string {
 }
 
 const COMMAND_KEYS = ['command', 'cmd', 'script', 'shell'] as const;
-const PATH_KEYS = ['path', 'file_path', 'filePath', 'filename', 'file', 'dir', 'directory'] as const;
+const PATH_KEYS = [
+  'path',
+  'file_path',
+  'filePath',
+  'filename',
+  'file',
+  'dir',
+  'directory',
+] as const;
 const PATTERN_KEYS = ['pattern', 'query', 'regex'] as const;
 
 function firstLine(value: string): string {
@@ -170,10 +207,7 @@ function firstLine(value: string): string {
   return line.trim();
 }
 
-function firstString(
-  record: Record<string, unknown>,
-  keys: readonly string[],
-): string | null {
+function firstString(record: Record<string, unknown>, keys: readonly string[]): string | null {
   for (const key of keys) {
     const value = record[key];
     if (typeof value === 'string' && value.trim().length > 0) return value;
@@ -416,6 +450,18 @@ export function groupTurnBlocks(items: readonly TimelineItem[]): TimelineBlock[]
       }
       case 'notice': {
         blocks.push({ kind: 'notice', key: item.key, item });
+        break;
+      }
+      case 'subagent': {
+        blocks.push({ kind: 'subagent', key: item.key, turnId: item.turnId, item });
+        break;
+      }
+      case 'subagent-group': {
+        blocks.push({ kind: 'subagent-group', key: item.key, children: item.children });
+        break;
+      }
+      case 'summary': {
+        blocks.push({ kind: 'summary', key: item.key, item });
         break;
       }
     }

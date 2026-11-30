@@ -160,6 +160,11 @@ export function ModelMenu({ thread, disabled = false, open, onOpenChange, onAppl
                             {Math.round(model.contextWindow / 1000)}k
                           </span>
                         ) : null}
+                        {model.stale ? (
+                          <span className="shrink-0 text-2xs text-muted-foreground">
+                            not reported
+                          </span>
+                        ) : null}
                         {active ? <Check className="size-3.5 shrink-0 text-primary" strokeWidth={2} /> : null}
                       </button>
                     );

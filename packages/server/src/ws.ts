@@ -5,13 +5,14 @@ import {
   REMOTE_SESSION_COOKIE,
   ServerResponseSchema,
   type RemoteSettings,
+  type ServerEvent,
   type ServerResponse,
   type Settings,
 } from '@tuffcode/contracts';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import { readCookie, type SessionAuth } from './auth.js';
 import type { EventBus } from './events.js';
-import { isAllowedHost, isAllowedOrigin } from './http.js';
+import { isAllowedHost, isAllowedOrigin, requestScheme } from './http.js';
 import { isRemoteEventAllowed, type RemotePrincipal } from './remote-policy.js';
 import type { RemoteSockets } from './remote-sockets.js';
 import { dispatch, type RpcHandlers } from './rpc.js';
@@ -20,6 +21,13 @@ const WS_PATH = '/ws';
 const BEARER_PROTOCOL_PREFIX = 'tuffcode.bearer.';
 /** How often a paired device socket is re-checked against its row and the token file. */
 const DEFAULT_SESSION_SWEEP_MS = 15_000;
+
+/** Warnings about the desktop's own listener; a paired phone never acts on them. */
+const DESKTOP_ONLY_WARNING_CODES: Readonly<Record<string, true>> = {
+  'remote-bind-failed': true,
+  'remote-reconfigure-failed': true,
+  'remote-firewall-hint': true,
+};
 
 export interface WebSocketDeps {
   handlers: RpcHandlers;
@@ -35,6 +43,11 @@ export interface WebSocketDeps {
    * listener remote access opened, so turning the feature off closes that door.
    */
   allowSessionAuth: boolean;
+  /**
+   * Bounded recent `server.warning` events, replayed to each new socket. A bind failure
+   * at boot happens before any renderer connects, so live delivery alone would lose it.
+   */
+  getRecentWarnings?: () => readonly ServerEvent[];
   sessionSweepMs?: number;
 }
 
@@ -169,9 +182,17 @@ export function attachWebSocket(server: Server, deps: WebSocketDeps): AttachedWe
   const unsubscribe = deps.bus.subscribe((event) => {
     const frame = JSON.stringify(event);
     const remoteAllowed = isRemoteEventAllowed(event.type);
+    // The same desktop-only filter the replay applies: a live bind or firewall warning
+    // names the desktop's own address and layout, which a phone cannot act on.
+    const desktopOnlyWarning =
+      event.type === 'server.warning' &&
+      DESKTOP_ONLY_WARNING_CODES[event.payload.code ?? ''] === true;
     for (const [client, who] of auth) {
       if (client.readyState !== WebSocket.OPEN) continue;
-      if (who.principal === 'remote' && !remoteAllowed) continue;
+      if (who.principal === 'remote') {
+        if (!remoteAllowed) continue;
+        if (desktopOnlyWarning) continue;
+      }
       client.send(frame);
     }
   });
@@ -213,7 +234,7 @@ export function attachWebSocket(server: Server, deps: WebSocketDeps): AttachedWe
       origin === undefined || origin === 'null' || origin.startsWith('file://');
     if (
       !(fileToken && desktopOrigin) &&
-      !isAllowedOrigin(origin, request.headers.host, remote)
+      !isAllowedOrigin(origin, request.headers.host, remote, requestScheme(request, remote))
     ) {
       rejectUpgrade(socket, 403, 'Forbidden');
       return;
@@ -242,6 +263,27 @@ export function attachWebSocket(server: Server, deps: WebSocketDeps): AttachedWe
           sessionId: resolved.sessionId,
           sessionToken: resolved.sessionToken,
         });
+        // Replay once per connection: a warning emitted before this socket existed
+        // would otherwise be invisible, and a later live frame must not repeat it.
+        for (const warning of deps.getRecentWarnings?.() ?? []) {
+          if (resolved.principal === 'remote') {
+            if (!isRemoteEventAllowed(warning.type)) continue;
+            // The desktop's bind and firewall warnings name its own address and layout.
+            // A paired phone cannot act on them, so it never receives them as history.
+            if (
+              warning.type === 'server.warning' &&
+              DESKTOP_ONLY_WARNING_CODES[warning.payload.code ?? ''] === true
+            ) {
+              continue;
+            }
+          }
+          // Mark history: the renderer suppresses a duplicate only when it is a replay.
+          const frame =
+            warning.type === 'server.warning'
+              ? { ...warning, payload: { ...warning.payload, replayed: true } }
+              : warning;
+          client.send(JSON.stringify(frame));
+        }
         client.on('close', () => {
           auth.delete(client);
           deps.sockets.unregister(client);

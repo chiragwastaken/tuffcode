@@ -17,6 +17,7 @@ import {
 import type { ResolveCommand } from '../adapters/resolveCommand.js';
 import { configuredCommand, resolveCliPath, windowsInvocation } from './command.js';
 import { DEFAULT_ANTHROPIC_BASE_URL } from './config.js';
+import { fetchWithRetry, type RetrySeams } from './fetch-retry.js';
 import { enrichModels } from './models-dev.js';
 
 /** Contract `providers.models.source`; `cache` only ever comes from a cache hit. */
@@ -46,6 +47,8 @@ export interface ModelDiscoveryDeps {
   /** Clock seam for the 24h cache window. */
   now?: () => number;
   timeoutMs?: number;
+  /** Timing seams for the HTTP discovery probes; production uses real waits. */
+  retry?: RetrySeams;
   /** Where the models.dev index is cached; unset skips that enrichment step. */
   cacheDir?: string;
   /** True on a user-pressed refresh: permits the weekly models.dev download. */
@@ -485,27 +488,73 @@ async function discoverCodex(
     : { models: [], source: 'sdk', error: 'codex app-server reported no models' };
 }
 
+interface ModelRequestAttempt {
+  result: DiscoveryResult;
+  /** The HTTP status, or `null` when the request never reached the endpoint. */
+  status: number | null;
+}
+
 async function requestModels(
   url: string,
   headers: Record<string, string>,
   deps: ModelDiscoveryDeps,
   source: ModelSource,
-): Promise<DiscoveryResult> {
+): Promise<ModelRequestAttempt> {
   const fetchFn = deps.fetchFn ?? fetch;
-  const timeoutMs = deps.timeoutMs ?? DISCOVERY_TIMEOUT_MS;
-  try {
-    const response = await fetchFn(url, {
-      headers,
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!response.ok) {
-      return { models: [], source, error: `endpoint returned HTTP ${response.status}` };
-    }
-    const body: unknown = await response.json().catch(() => null);
-    return { models: normalize(body), source };
-  } catch (error) {
-    return { models: [], source, error: failure(error) };
+  const outcome = await fetchWithRetry({
+    url,
+    headers,
+    fetchFn,
+    attemptMs: deps.timeoutMs ?? DISCOVERY_TIMEOUT_MS,
+    ...(deps.retry === undefined ? {} : { retry: deps.retry }),
+  });
+  if (outcome.response === null) {
+    return {
+      result: { models: [], source, error: outcome.error ?? 'request failed' },
+      status: outcome.status,
+    };
   }
+  const body: unknown = await outcome.response.json().catch(() => null);
+  return { result: { models: normalize(body), source }, status: outcome.status };
+}
+
+/**
+ * The model list URLs to try for one base URL. OpenAI-compatible servers disagree
+ * about whether the base URL includes `/v1`: a bare origin needs `/v1/models`, while
+ * a gateway or a deployment path serves `/models` directly. Try the literal path
+ * first, then the versioned one only when the path names no version at all. A host
+ * like `v1.gateway.example` is not a versioned path.
+ */
+export function openAiModelsUrls(baseUrl: string): string[] {
+  const trimmed = baseUrl.replace(/\/+$/, '');
+  const urls = [`${trimmed}/models`];
+  if (!pathHasVersionSegment(trimmed)) urls.push(`${trimmed}/v1/models`);
+  return urls;
+}
+
+function pathHasVersionSegment(baseUrl: string): boolean {
+  let path = baseUrl;
+  try {
+    path = new URL(baseUrl).pathname;
+  } catch {
+    // A bare host without a scheme is not a URL; segment-check the raw value.
+  }
+  return path.split('/').some((segment) => /^v\d+[a-z]*$/i.test(segment));
+}
+
+/** Requests the first candidate that answers, retrying a 404 on the versioned path. */
+async function requestFirstModels(
+  urls: readonly string[],
+  headers: Record<string, string>,
+  deps: ModelDiscoveryDeps,
+): Promise<DiscoveryResult> {
+  let first: DiscoveryResult | undefined;
+  for (const url of urls) {
+    const attempt = await requestModels(url, headers, deps, 'api');
+    if (attempt.result.models.length > 0 || attempt.status !== 404) return attempt.result;
+    first ??= attempt.result;
+  }
+  return first ?? { models: [], source: 'api', error: 'no models endpoint to try' };
 }
 
 async function discoverAnthropic(
@@ -524,7 +573,7 @@ async function discoverAnthropic(
     'x-api-key': deps.secret,
     ...stringHeaders(provider.config['headers']),
   };
-  return requestModels(url, headers, deps, 'api');
+  return (await requestModels(url, headers, deps, 'api')).result;
 }
 
 async function discoverOpenAi(
@@ -540,7 +589,7 @@ async function discoverOpenAi(
     ...(deps.secret === null ? {} : { authorization: `Bearer ${deps.secret}` }),
     ...stringHeaders(provider.config['headers']),
   };
-  return requestModels(`${baseUrl.replace(/\/+$/, '')}/models`, headers, deps, 'api');
+  return requestFirstModels(openAiModelsUrls(baseUrl), headers, deps);
 }
 
 /**
@@ -586,18 +635,35 @@ export async function discoverModels(
 }
 
 /**
- * Replaces the stored set while keeping the provider default and every model an existing
- * thread already points at, so a refresh never rewrites a thread's model underneath it.
- * `source` records which discovery path wrote the fresh rows; it stays `null` for a row
- * that was carried over, whose provenance the stored columns no longer carry.
+ * Replaces the stored set while keeping every hand-typed row, the provider default,
+ * and every model an existing thread already points at, so a refresh never rewrites a
+ * thread's model underneath it. A row kept only because a thread or the default points
+ * at it is marked `stale` when discovery no longer reports it. `source` records which
+ * discovery path wrote the fresh rows; it stays `null` for a carried-over row, whose
+ * provenance the stored columns no longer carry.
  */
 export function mergeModels(
   existing: readonly Model[],
   discovered: readonly DiscoveredModel[],
   referenced: ReadonlySet<string>,
   source: ModelSource | null = null,
+  manual: readonly Model[] = [],
 ): ReplaceModelInput[] {
   const rows = new Map<string, ReplaceModelInput>();
+  const manualIds = new Set(manual.map((model) => model.modelId));
+  for (const model of manual) {
+    rows.set(model.modelId, {
+      modelId: model.modelId,
+      label: model.label,
+      contextWindow: model.contextWindow ?? null,
+      maxOutputTokens: model.maxOutputTokens ?? null,
+      capabilities: model.capabilities ?? null,
+      reasoningEffort: model.reasoningEffort ?? null,
+      source: 'manual',
+      isDefault: model.isDefault,
+      manual: true,
+    });
+  }
   for (const model of discovered) {
     rows.set(model.id, {
       modelId: model.id,
@@ -608,6 +674,7 @@ export function mergeModels(
       reasoningEffort: model.reasoningEffort,
       ...(source === null ? {} : { source }),
       isDefault: false,
+      ...(manualIds.has(model.id) ? { manual: true } : {}),
     });
   }
   for (const model of existing) {
@@ -621,6 +688,7 @@ export function mergeModels(
       capabilities: model.capabilities ?? null,
       reasoningEffort: model.reasoningEffort ?? null,
       isDefault: model.isDefault,
+      stale: true,
     });
   }
   for (const model of existing) {
@@ -687,6 +755,7 @@ export async function providerModels(
     result.models,
     referencedModels(repos, provider.id),
     result.source,
+    repos.providers.listManualModels(provider.id),
   );
   const models = repos.providers.replaceModels(provider.id, merged, new Date(now()).toISOString());
   return {

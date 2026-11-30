@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createWarningLog } from '../diagnostics.js';
 import { RpcError } from '../errors.js';
 import { dispatch, type RpcHandlers } from '../rpc.js';
-import { createTestContext, type TestContext } from '../test-support.js';
+import { createTestContext, silentLogger, type TestContext } from '../test-support.js';
 import { createTerminalHandlers, TERMINAL_METHODS } from './handlers.js';
 import { TerminalService } from './service.js';
 
@@ -12,7 +13,12 @@ describe('terminal handlers', () => {
 
   beforeEach(() => {
     ctx = createTestContext();
-    service = new TerminalService({ repos: ctx.repos, onData: () => undefined });
+    service = new TerminalService({
+      repos: ctx.repos,
+      onData: () => undefined,
+      logger: silentLogger(),
+      warnings: createWarningLog(),
+    });
     handlers = createTerminalHandlers(service);
   });
 

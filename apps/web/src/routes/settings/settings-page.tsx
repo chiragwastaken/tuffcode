@@ -9,6 +9,7 @@ import {
   Palette,
   Plug,
   RefreshCw,
+  Search,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
@@ -36,6 +37,7 @@ import { PermissionsSection } from './permissions-section';
 import { PluginsSettingsSection } from './plugins-settings-section';
 import { ProvidersSection } from './providers-section';
 import { RemoteSection } from './remote-section';
+import { SearchSection } from './search-section';
 import { TerminalSection } from './terminal-section';
 import { UpdatesSection } from './updates-section';
 import { YourTuffcodeSection } from './your-tuffcode-section';
@@ -45,6 +47,7 @@ const SECTION_ICON: Record<SettingsSection, LucideIcon> = {
   models: Boxes,
   'your-tuffcode': UserRound,
   capabilities: SlidersHorizontal,
+  search: Search,
   notifications: Bell,
   plugins: Plug,
   agents: Wrench,
@@ -92,6 +95,8 @@ function renderSection(section: SettingsSection) {
       return <KeybindingsSection />;
     case 'capabilities':
       return <CapabilitiesSection />;
+    case 'search':
+      return <SearchSection />;
     case 'about':
       return <AboutSection />;
   }

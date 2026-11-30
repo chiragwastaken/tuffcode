@@ -56,6 +56,10 @@ export interface ReplaceModelInput {
   reasoningEffort?: ReasoningEffort | null;
   source?: string | null;
   isDefault: boolean;
+  /** Discovery no longer lists the row; it is kept for a thread or provider default. */
+  stale?: boolean;
+  /** The user typed this row; no refresh may drop it. */
+  manual?: boolean;
 }
 
 export interface ProvidersRepo {
@@ -71,6 +75,10 @@ export interface ProvidersRepo {
     models: ReplaceModelInput[],
     refreshedAt?: string | null,
   ): Model[];
+  /** Rows the user typed by hand; discovery must keep them across a merge. */
+  listManualModels(providerId: string): Model[];
+  /** Adds or refreshes one hand-typed row without touching the discovery timestamp. */
+  addManualModel(providerId: string, modelId: string, label: string): Model[];
   /**
    * Nulls every stored capability object that deep-equals the default shape and was
    * written without a discovery source, so a row that predates the "unknown stays
@@ -151,11 +159,23 @@ export function createProvidersRepo(db: DatabaseSync): ProvidersRepo {
   );
   const removeRow = db.prepare('DELETE FROM providers WHERE id = ?');
   const selectModels = db.prepare(
-    'SELECT provider_id, model_id, label, context_window, max_output_tokens, capabilities, reasoning_effort, source, is_default FROM provider_models WHERE provider_id = ? ORDER BY is_default DESC, label ASC',
+    'SELECT provider_id, model_id, label, context_window, max_output_tokens, capabilities, reasoning_effort, source, is_default, stale FROM provider_models WHERE provider_id = ? ORDER BY is_default DESC, label ASC',
   );
   const deleteModels = db.prepare('DELETE FROM provider_models WHERE provider_id = ?');
   const insertModel = db.prepare(
-    'INSERT INTO provider_models (provider_id, model_id, label, context_window, max_output_tokens, capabilities, reasoning_effort, source, is_default, refreshed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO provider_models (provider_id, model_id, label, context_window, max_output_tokens, capabilities, reasoning_effort, source, is_default, refreshed_at, stale, manual) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  const selectManualIds = db.prepare(
+    'SELECT model_id FROM provider_models WHERE provider_id = ? AND manual = 1',
+  );
+  const upsertManualModel = db.prepare(
+    `INSERT INTO provider_models (provider_id, model_id, label, context_window, max_output_tokens, capabilities, reasoning_effort, source, is_default, refreshed_at, stale, manual)
+     VALUES (?, ?, ?, NULL, NULL, NULL, NULL, 'manual', 0, NULL, 0, 1)
+     ON CONFLICT(provider_id, model_id) DO UPDATE SET
+       label = excluded.label,
+       source = 'manual',
+       stale = 0,
+       manual = 1`,
   );
   const selectRefreshedAt = db.prepare(
     'SELECT MAX(refreshed_at) AS refreshed_at FROM provider_models WHERE provider_id = ?',
@@ -187,6 +207,7 @@ export function createProvidersRepo(db: DatabaseSync): ProvidersRepo {
         ...(capabilities === undefined ? {} : { capabilities }),
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         isDefault: boolean(record, 'is_default'),
+        ...(boolean(record, 'stale') ? { stale: true } : {}),
       };
     });
   }
@@ -231,6 +252,17 @@ export function createProvidersRepo(db: DatabaseSync): ProvidersRepo {
       removeRow.run(id);
     },
     listModels,
+    listManualModels: (providerId) => {
+      const ids = new Set(
+        selectManualIds.all(providerId).map((row) => text(asRow(row), 'model_id')),
+      );
+      return listModels(providerId).filter((model) => ids.has(model.modelId));
+    },
+    addManualModel: (providerId, modelId, label) =>
+      transaction(db, () => {
+        upsertManualModel.run(providerId, modelId, label);
+        return listModels(providerId);
+      }),
     modelsRefreshedAt: (providerId) => {
       const row = selectRefreshedAt.get(providerId);
       return row === undefined ? null : nullableText(asRow(row), 'refreshed_at');
@@ -252,6 +284,8 @@ export function createProvidersRepo(db: DatabaseSync): ProvidersRepo {
             model.source ?? null,
             model.isDefault ? 1 : 0,
             refreshedAt,
+            model.stale === true ? 1 : 0,
+            model.manual === true ? 1 : 0,
           );
         }
         return listModels(providerId);

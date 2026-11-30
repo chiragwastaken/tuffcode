@@ -2,6 +2,7 @@ import {
   AdapterUnavailableError,
   MAX_ATTACHMENT_BASE64_CHARS,
   MAX_SEND_BASE64_CHARS,
+  isLiveThreadStatus,
   type AdapterEvent,
   type AdapterSession,
   type ApprovalChoice,
@@ -11,9 +12,10 @@ import {
   type Thread,
   type ThreadStatus,
   type TurnContext,
+  type TurnToolOptions,
 } from '@tuffcode/contracts';
-import { SUBAGENT_TOOL_PROFILES } from '@tuffcode/prompt';
 import { newId, resolveWithin, type Logger } from '@tuffcode/shared';
+import { RetryBudget } from '@tuffcode/adapters/retry';
 import { persistAttachments, readStoredAttachment } from '../attachments/store.js';
 import { captureStandingRules } from '../brain/rules.js';
 import { threadLimits, threadVision, type ModelLimits } from '../context/limits.js';
@@ -22,16 +24,16 @@ import type { ContextSectionInput } from '../context/usage.js';
 import type { ProviderRecord, Repos, TurnStatus } from '../db/repos/index.js';
 import { badRequest, conflict, notFound, RpcError } from '../errors.js';
 import type { EventBus } from '../events.js';
-import { planPrompt } from '../prompt/service.js';
+import { planBrain, planPrompt } from '../prompt/service.js';
 import { deriveTitle, isPlaceholderTitle } from '../titles.js';
 import {
   HANDOFF_TOKEN_BUDGET,
   buildHandoffDigest,
   handoffChildren,
-  isCouncilThread,
-  subagentChildFor,
+  offeredToolOptions,
+  promptToolOptions,
   turnReasoningEffort,
-  turnToolPolicy,
+  turnToolPolicyFor,
 } from './turn-options.js';
 import type { Secrets } from '../secrets/bridge.js';
 
@@ -42,6 +44,8 @@ export interface RunnerDeps {
   createAdapter: (provider: ProviderRecord, secret: string | null) => Promise<AdapterSession>;
   secrets: Secrets;
   settings: () => Settings;
+  /** The configured search provider, if any; absent keeps web_search out of every turn. */
+  search?: { available(): boolean; provider(): string | null };
 }
 
 export interface ActiveRunInfo {
@@ -59,10 +63,20 @@ export interface Runner {
   ): Promise<{ turnId: string; queued?: boolean }>;
   interrupt(threadId: string): Promise<void>;
   approve(threadId: string, approvalId: string, decision: ApprovalChoice): Promise<void>;
+  /** Adds a message to the live turn; throws when no turn or a different one is live. */
+  steer(threadId: string, turnId: string, text: string): { turnId: string; steerId: string };
+  /** Withdraws a steer the live turn has not read yet. */
+  steerCancel(threadId: string, turnId: string, steerId: string): void;
+  /** The turn running on a thread right now, or null when it is idle. */
+  activeTurn(threadId: string): string | null;
+  /** Stops the live turn and sends the pending steers and queue as one turn. */
+  sendNow(threadId: string): Promise<{ turnId: string }>;
   disposeThread(threadId: string): Promise<void>;
   disposeAll(): Promise<void>;
   recoverOrphanedRuns(): void;
   listActive(): ActiveRunInfo[];
+  /** Server tools the cached session can execute, or undefined when none is cached. */
+  serverToolsFor(threadId: string): TurnToolOptions | undefined;
 }
 
 interface CachedSession {
@@ -76,6 +90,17 @@ interface ActiveRun {
   turnId: string;
   controller: AbortController;
   adapterKey: string;
+  /** Steers accepted for this turn, in send order; they bound the per-turn limit. */
+  steers: SteerEntry[];
+}
+
+/** An ActiveRun whose adapter exists, so a steer has something to queue into. */
+type LiveRun = ActiveRun & { session: AdapterSession };
+
+/** One accepted steer, kept so it can be withdrawn before the turn reads it. */
+interface SteerEntry {
+  steerId: string;
+  text: string;
 }
 
 /**
@@ -120,6 +145,9 @@ const DELTA_FLUSH_MS = 50;
 
 /** A backlog deeper than this is a runaway client, not a user typing ahead. */
 const MAX_QUEUED_TURNS = 8;
+
+/** A live turn that keeps taking steers is a client bug, not a user mid-thought. */
+const MAX_STEERS_PER_TURN = 8;
 
 type SettleReason = 'complete' | 'interrupted' | 'error';
 
@@ -181,6 +209,7 @@ export function recordTurnStart(repos: Repos, input: TurnStartInput): void {
     repos.messages.addIfAbsent({
       id: userMessageId(input.turnId),
       threadId: input.threadId,
+      turnId: input.turnId,
       role: 'user',
       content: input.text,
       ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
@@ -328,10 +357,32 @@ export function createRunner(deps: RunnerDeps): Runner {
     return next;
   }
 
+  /** Persists the cache and reasoning counts the usage event already carries. */
+  function persistUsage(threadId: string, event: AdapterEvent, createdAt: string): void {
+    if (event.type !== 'usage') return;
+    const thread = repos.threads.get(threadId);
+    if (thread === undefined) return;
+    repos.turnUsage.upsert({
+      turnId: event.turnId,
+      threadId,
+      providerId: thread.providerId,
+      modelId: thread.modelId,
+      inputTokens: event.inputTokens ?? 0,
+      cachedInputTokens: event.cachedInputTokens ?? 0,
+      cacheWriteInputTokens: event.cacheWriteInputTokens ?? 0,
+      outputTokens: event.outputTokens ?? 0,
+      reasoningOutputTokens: event.reasoningOutputTokens ?? 0,
+      costUsd: event.costUsd ?? null,
+      costSource: event.costUsd === undefined ? 'unknown' : 'reported',
+      createdAt,
+    });
+  }
+
   function appendEvent(threadId: string, event: AdapterEvent): number {
     // One timestamp per event, so the persisted row and the live frame agree.
     const createdAt = nowIso();
     const seq = repos.events.append(threadId, event.type, event, createdAt);
+    persistUsage(threadId, event, createdAt);
     bus.emit({
       kind: 'event',
       type: 'thread.event',
@@ -425,6 +476,7 @@ export function createRunner(deps: RunnerDeps): Runner {
     repos.messages.addIfAbsent({
       id: assistantMessageId(turnId),
       threadId,
+      turnId,
       role: 'assistant',
       content,
       createdAt: nowIso(),
@@ -586,12 +638,18 @@ export function createRunner(deps: RunnerDeps): Runner {
   function failBeforeRun(thread: Thread, turnId: string, kind: string, error: unknown): never {
     const hint = error instanceof AdapterUnavailableError ? ` ${error.hint}` : '';
     const detail = `${errorMessage(error)}${hint}`;
-    appendEvent(thread.id, {
-      type: 'error',
-      message: `${kind}: ${detail}`,
-      retryable: false,
-    });
-    settleTurn(thread, turnId, 'error', undefined);
+    // A clear settles the turn and then deletes its row while the adapter was being
+    // built, so a missing row means the thread was emptied: the caller still gets the
+    // failure, the cleared thread gets no error event and no turn row. Compact keeps
+    // turn rows, so there the finished-row fence in settleTurn stops the second write.
+    if (repos.turns.get(turnId) !== undefined) {
+      appendEvent(thread.id, {
+        type: 'error',
+        message: `${kind}: ${detail}`,
+        retryable: false,
+      });
+      settleTurn(thread, turnId, 'error', undefined);
+    }
     if (error instanceof AdapterUnavailableError) {
       throw new RpcError('provider-unavailable', detail);
     }
@@ -607,13 +665,28 @@ export function createRunner(deps: RunnerDeps): Runner {
   }
 
   /**
+   * The run a steer may join. A reserved turn has no adapter yet, so it cannot take a
+   * message, and a turn id that no longer matches the live run is a stale composer.
+   */
+  function requireActiveRun(threadId: string, turnId: string): LiveRun {
+    const run = active.get(threadId);
+    if (run === undefined || run.session === null) {
+      throw new RpcError('no-active-turn', 'no active turn to steer');
+    }
+    if (run.turnId !== turnId) {
+      throw new RpcError('turn-mismatch', `the active turn is ${run.turnId}, not ${turnId}`);
+    }
+    return run as LiveRun;
+  }
+
+  /**
    * Claims the thread's slot before the first await, so a second send cannot start a
    * turn on top of this one. `startTurn` fills the session in once the adapter exists;
    * until then the entry only marks which turn owns the thread.
    */
   function reserveTurn(threadId: string, turnId: string): AbortController {
     const controller = new AbortController();
-    active.set(threadId, { session: null, turnId, controller, adapterKey: '' });
+    active.set(threadId, { session: null, turnId, controller, adapterKey: '', steers: [] });
     return controller;
   }
 
@@ -662,20 +735,18 @@ export function createRunner(deps: RunnerDeps): Runner {
       const now = new Date(createdAt);
       const settings = deps.settings();
       const limits = threadLimits(repos, thread, settings);
-      const { assembly, brain, reviewCommentIds } = planPrompt(repos, {
+      const policy = turnToolPolicyFor(
+        repos,
         thread,
-        project,
-        message: text,
         settings,
-        now,
-      });
-      // Token counts only: prompt text can contain user content and never belongs in logs.
-      logger.debug('prompt assembled', {
-        threadId: thread.id,
-        turnId,
-        sections: assembly.sections.map(({ name, tokens }) => ({ name, tokens })),
-        total: assembly.total,
-      });
+        deps.search === undefined
+          ? undefined
+          : { available: deps.search.available(), provider: deps.search.provider() },
+      );
+      // Brain selection is independent of the adapter, and the turn row records it, so
+      // it runs before the session is built. The assembled prompt waits for the session
+      // because only the adapter knows which server tools it can actually run.
+      const brain = planBrain(repos, { thread, project, message: text, settings, now });
 
       recordTurnStart(repos, {
         threadId: thread.id,
@@ -747,6 +818,27 @@ export function createRunner(deps: RunnerDeps): Runner {
         sessions.set(thread.id, { session: created, adapterKey });
       }
 
+      // The adapter session now knows which server tools it can execute, so the prompt
+      // can be planned against the tools this turn actually offers. A subagent profile
+      // that withholds config also withholds the skill that tells the model to use it.
+      const toolOptions = offeredToolOptions(policy.toolOptions, session.serverTools);
+      const { assembly, reviewCommentIds } = planPrompt(repos, {
+        thread,
+        project,
+        message: text,
+        settings,
+        now,
+        toolOptions: promptToolOptions(policy, session.serverTools),
+        brain,
+      });
+      // Token counts only: prompt text can contain user content and never belongs in logs.
+      logger.debug('prompt assembled', {
+        threadId: thread.id,
+        turnId,
+        sections: assembly.sections.map(({ name, tokens }) => ({ name, tokens })),
+        total: assembly.total,
+      });
+
       // The current user message already lives in the prompt sections, so its row is
       // excluded from the conversation half of the estimate.
       const excludeMessageId = userMessageId(turnId);
@@ -786,14 +878,6 @@ export function createRunner(deps: RunnerDeps): Runner {
             handoffChildren(repos, thread.id),
           )
         : null;
-      const subagentChild = subagentChildFor(repos, thread.id);
-      const policy = turnToolPolicy({
-        settings,
-        council: isCouncilThread(repos, thread),
-        ...(subagentChild === undefined
-          ? {}
-          : { profile: SUBAGENT_TOOL_PROFILES[subagentChild.type] }),
-      });
       const effort = turnReasoningEffort(thread, provider.config);
       const ctx: TurnContext = {
         turnId,
@@ -808,24 +892,30 @@ export function createRunner(deps: RunnerDeps): Runner {
         attachments: turnAttachments,
         vision: threadVision(repos, thread),
         signal: controller.signal,
+        retryBudget: new RetryBudget(),
         ...(policy.toolAllowlist === undefined ? {} : { toolAllowlist: policy.toolAllowlist }),
-        toolOptions: policy.toolOptions,
+        toolOptions,
         ...(policy.profile === undefined ? {} : { toolProfile: policy.profile }),
         ...(effort === undefined ? {} : { reasoningEffort: effort }),
         maxOutputTokens: limits.maxOutputTokens,
       };
       // The adapter creation awaited, so the slot may have been taken away in the
       // meantime. The turn row exists now, so this one settles instead of vanishing,
-      // and the session it built must not outlive a disposed thread.
+      // and the session it built must not outlive a disposed thread. A clear settles and
+      // deletes that row, so a missing row means the thread was emptied and nothing is
+      // written into it; compact keeps turn rows and relies on settleTurn's finished-row
+      // fence instead.
       if (!ownsSlot(thread.id, turnId) || controller.signal.aborted) {
         if (sessions.get(thread.id)?.session === session) {
           sessions.delete(thread.id);
           await session.dispose().catch(() => undefined);
         }
-        settleTurn(thread, turnId, 'interrupted', undefined);
+        if (repos.turns.get(turnId) !== undefined) {
+          settleTurn(thread, turnId, 'interrupted', undefined);
+        }
         return { turnId };
       }
-      active.set(thread.id, { session, turnId, controller, adapterKey });
+      active.set(thread.id, { session, turnId, controller, adapterKey, steers: [] });
       setThreadStatus(thread, 'running');
       const state: TurnState = {
         text: '',
@@ -914,8 +1004,24 @@ export function createRunner(deps: RunnerDeps): Runner {
   /**
    * Fails a queued message whose turn never started. Its user row is already written, so
    * the turn row is created first: the thread must not read as running without one.
+   *
+   * A queued turn has no turn row until it starts, so the queued prompt's user row is the
+   * evidence that the message still belongs to this thread. Clear deletes both rows, and
+   * re-creating them here would repopulate a thread that no longer has the prompt, so a
+   * turn row and a user row that are both gone means there is nothing left to fail.
    */
   function failQueued(thread: Thread, entry: QueuedTurn, reason: string): void {
+    if (
+      repos.turns.get(entry.turnId) === undefined &&
+      !repos.messages.has(userMessageId(entry.turnId))
+    ) {
+      logger.warn('queued message failed after its thread was cleared', {
+        threadId: thread.id,
+        turnId: entry.turnId,
+        reason,
+      });
+      return;
+    }
     recordTurnStart(repos, {
       threadId: thread.id,
       turnId: entry.turnId,
@@ -963,6 +1069,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         repos.messages.addIfAbsent({
           id: userMessageId(turnId),
           threadId: thread.id,
+          turnId,
           role: 'user',
           content: text,
           ...(stored.length === 0 ? {} : { attachments: stored }),
@@ -1003,7 +1110,7 @@ export function createRunner(deps: RunnerDeps): Runner {
       dropQueue(threadId);
       const run = active.get(threadId);
       if (run === undefined) {
-        if (thread.status === 'running' || thread.status === 'needs-approval') {
+        if (isLiveThreadStatus(thread.status)) {
           throw conflict('no active run to interrupt');
         }
         return;
@@ -1036,6 +1143,95 @@ export function createRunner(deps: RunnerDeps): Runner {
       }
     },
 
+    /**
+     * Stops the live turn and sends the pending steers and queued messages as one new
+     * turn. Unlike interrupt, the queue is consumed: every pending row stays in the
+     * transcript once, and the new turn's prompt carries their text in order.
+     */
+    async sendNow(threadId) {
+      const thread = repos.threads.get(threadId);
+      if (thread === undefined) throw notFound('thread not found');
+      const project = repos.projects.get(thread.projectId);
+      if (project === undefined) throw notFound('project not found');
+      const provider = repos.providers.get(thread.providerId);
+      if (provider === undefined) throw notFound('provider not found');
+      if (!provider.enabled) throw new RpcError('provider-unavailable', 'provider is disabled');
+      const worktreePath = thread.worktreePath;
+      if (worktreePath === null) throw conflict('thread has no worktree');
+
+      const run = active.get(threadId);
+      const backlog = queued.get(threadId) ?? [];
+      const pendingSteers: { steerId: string; text: string }[] = [];
+      if (run !== undefined) {
+        for (const entry of run.steers) {
+          // False means the adapter already read it, so it belongs to the stopped turn.
+          if (run.session?.cancelSteer?.(entry.steerId) === false) continue;
+          pendingSteers.push({ steerId: entry.steerId, text: entry.text });
+        }
+      }
+      if (run === undefined && backlog.length === 0 && pendingSteers.length === 0) {
+        throw conflict('nothing pending to send');
+      }
+      const texts = [...backlog.map((entry) => entry.text), ...pendingSteers.map((entry) => entry.text)]
+        .filter((text) => text.trim().length > 0);
+      const attachments = backlog.flatMap((entry) => entry.attachments);
+      if (texts.length === 0 && attachments.length === 0) {
+        throw badRequest('the pending set is empty');
+      }
+
+      // The first queued turn already owns a user row, so the new turn reuses its id and
+      // recordTurnStart leaves that row alone. A steer-only set gets a fresh id and its
+      // rows are replaced by the one recordTurnStart writes.
+      const first = backlog[0];
+      const turnId = first?.turnId ?? newId('turn');
+      const createdAt = first?.createdAt ?? nowIso();
+
+      // Fence the old run and claim the single slot before the first await.
+      if (run !== undefined) {
+        const state = turnState.get(run.turnId);
+        if (state !== undefined) state.cancelled = true;
+        denyPending(threadId);
+        sessions.delete(threadId);
+        if (run.session !== null) settleTurn(thread, run.turnId, 'interrupted', state);
+        run.controller.abort();
+      }
+      queued.delete(threadId);
+      if (backlog.length === 0 && run !== undefined) {
+        repos.messages.removeMany(
+          pendingSteers.map((entry) => `msg_${run.turnId}_${entry.steerId}`),
+        );
+      }
+      const controller = reserveTurn(threadId, turnId);
+
+      // The slot is claimed, so the old adapter can be stopped without racing a send.
+      if (run !== undefined && run.session !== null) {
+        const stopped = run.session;
+        await stopped.interrupt().catch(() => {
+          logger.warn('send now interrupt failed', { threadId, turnId: run.turnId });
+        });
+        await stopped.dispose().catch(() => {
+          logger.warn('send now dispose failed', { threadId, turnId: run.turnId });
+        });
+      }
+
+      try {
+        return await startTurn({
+          thread,
+          project,
+          provider,
+          worktreePath,
+          text: texts.join('\n\n'),
+          attachments,
+          turnId,
+          createdAt,
+          controller,
+        });
+      } catch (error) {
+        if (active.get(threadId)?.turnId === turnId) active.delete(threadId);
+        throw error;
+      }
+    },
+
     async approve(threadId, approvalId, decision) {
       const approval = repos.approvals.get(approvalId);
       if (approval === undefined || approval.threadId !== threadId) {
@@ -1057,12 +1253,81 @@ export function createRunner(deps: RunnerDeps): Runner {
       setThreadStatus(thread, 'running');
     },
 
+    steer(threadId, turnId, text) {
+      const thread = repos.threads.get(threadId);
+      if (thread === undefined) throw notFound('thread not found');
+      const run = requireActiveRun(threadId, turnId);
+      const { session } = run;
+      if (session.capabilities.steer !== true || session.steer === undefined) {
+        throw new RpcError('not-steerable', 'this provider cannot steer a running turn');
+      }
+      if (run.steers.length >= MAX_STEERS_PER_TURN) {
+        throw new RpcError(
+          'steer-limit',
+          `a turn takes at most ${MAX_STEERS_PER_TURN} steering messages`,
+        );
+      }
+      const steerId = newId('str');
+      if (!session.steer({ steerId, text })) {
+        throw new RpcError('not-steerable', 'the turn is no longer taking steering messages');
+      }
+      // The adapter now owns the message, so a failed write must take it back out of
+      // the queue instead of leaving a steer that no row or event accounts for.
+      const messageId = `msg_${turnId}_${steerId}`;
+      try {
+        repos.messages.addIfAbsent({
+          id: messageId,
+          threadId,
+          role: 'user',
+          content: text,
+          createdAt: nowIso(),
+        });
+        appendEvent(threadId, { type: 'steer.accepted', turnId, steerId, text });
+      } catch (error) {
+        session.cancelSteer?.(steerId);
+        repos.messages.removeMany([messageId]);
+        throw error;
+      }
+      run.steers.push({ steerId, text });
+      return { turnId, steerId };
+    },
+
+    steerCancel(threadId, turnId, steerId) {
+      const run = requireActiveRun(threadId, turnId);
+      const index = run.steers.findIndex((entry) => entry.steerId === steerId);
+      // A steer the turn already read, or one that never existed, is not pending.
+      if (index < 0) throw notFound('steer not found');
+      // The adapter answers false when the turn already read the message. Its row is
+      // part of the conversation then, so withdrawing it would erase what the model saw.
+      if (run.session.cancelSteer?.(steerId) === false) {
+        throw conflict('the turn already read this steer');
+      }
+      run.steers.splice(index, 1);
+      repos.messages.removeMany([`msg_${turnId}_${steerId}`]);
+      appendEvent(threadId, { type: 'steer.cancelled', turnId, steerId });
+    },
+
+    activeTurn(threadId) {
+      return active.get(threadId)?.turnId ?? null;
+    },
+
     async disposeThread(threadId) {
       denyPending(threadId);
       // A disposed thread (clear, compact, delete, shutdown) must not keep a backlog.
       dropQueue(threadId);
       const run = active.get(threadId);
       if (run !== undefined) {
+        // Fence the run before anything awaits, and settle it before the caller deletes
+        // rows. The cancelled flag keeps the aborted stream from settling again, and the
+        // boundary written here is removed with the rest of the transcript, so a clear or
+        // compact can never be followed by a turn row, an assistant row, or a
+        // turn.finished event landing in the emptied thread.
+        const state = turnState.get(run.turnId);
+        if (state !== undefined) state.cancelled = true;
+        const thread = repos.threads.get(threadId);
+        if (run.session !== null && thread !== undefined) {
+          settleTurn(thread, run.turnId, 'interrupted', state);
+        }
         if (run.session !== null) await run.session.interrupt().catch(() => undefined);
         run.controller.abort();
         active.delete(threadId);
@@ -1111,5 +1376,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         turnId: run.turnId,
         adapterKey: run.adapterKey,
       })),
+
+    serverToolsFor: (threadId) => sessions.get(threadId)?.session.serverTools,
   };
 }
