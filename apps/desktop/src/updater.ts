@@ -12,6 +12,9 @@ const { autoUpdater } = electronUpdater;
 
 export const DISABLE_UPDATES_ENV = 'TUFFCODE_DISABLE_UPDATES';
 
+/** Generic feed override used to test an N to N+1 update against a local server. */
+export const UPDATE_URL_ENV = 'TUFFCODE_UPDATE_URL';
+
 /** The release channel a build follows; mirrors the stored `updateChannel` setting. */
 export type UpdateChannel = 'stable' | 'beta' | 'nightly';
 
@@ -180,6 +183,17 @@ export function applyUpdateChannel(channel: UpdateChannel): void {
   autoUpdater.allowDowngrade = mapping.allowDowngrade;
 }
 
+/**
+ * Points electron-updater at a generic feed before a check when TUFFCODE_UPDATE_URL is
+ * set. The packaged guard lives in updaterEnabled, so the variable cannot enable updates
+ * in a dev run; it only redirects a build that may already update.
+ */
+function applyFeedOverride(env: Record<string, string | undefined>): void {
+  const url = env[UPDATE_URL_ENV]?.trim();
+  if (url === undefined || url.length === 0) return;
+  autoUpdater.setFeedURL({ provider: 'generic', url });
+}
+
 async function promptRestart(version: string, window: BrowserWindow | null): Promise<void> {
   const options = {
     type: 'info' as const,
@@ -206,6 +220,7 @@ export async function checkNow(options: UpdaterOptions = {}): Promise<UpdateChec
   }
 
   try {
+    applyFeedOverride(options.env ?? process.env);
     const channel = resolveUpdateChannel(options);
     applyUpdateChannel(channel);
     const result = await autoUpdater.checkForUpdates();
@@ -263,6 +278,7 @@ export function setupUpdater(logger: Logger, options: SetupUpdaterOptions = {}):
 
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
+  applyFeedOverride(options.env ?? process.env);
   // The channel must be set before the launch check reads the feed. A manual check
   // applies it again, so a settings change takes effect without a restart.
   applyUpdateChannel(resolveUpdateChannel(options));
