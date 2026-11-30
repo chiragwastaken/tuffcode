@@ -1,6 +1,8 @@
 import { createBraveProvider } from './brave';
 import { cacheKey, createSearchCache, type SearchCache } from './cache';
 import { createDuckDuckGoProvider } from './duckduckgo';
+import { createEcosiaProvider } from './ecosia';
+import { createMojeekProvider } from './mojeek';
 import { createExaProvider } from './exa';
 import type {
   SearchFetch,
@@ -11,7 +13,7 @@ import type {
 } from './types';
 
 /** Providers that need no key. They are always usable, so the tool is never absent. */
-export const KEYLESS_SEARCH_PROVIDERS: readonly string[] = ['duckduckgo'];
+export const KEYLESS_SEARCH_PROVIDERS: readonly string[] = ['duckduckgo', 'mojeek', 'ecosia'];
 
 export const DEFAULT_SEARCH_LIMIT = 5;
 export const MAX_SEARCH_LIMIT = 20;
@@ -83,7 +85,9 @@ export function createDefaultSearchRegistry(fetchFn?: SearchFetch): SearchProvid
   return new SearchProviderRegistry()
     .register(createBraveProvider(fetchFn))
     .register(createExaProvider(fetchFn))
-    .register(createDuckDuckGoProvider(fetchFn));
+    .register(createDuckDuckGoProvider(fetchFn))
+    .register(createMojeekProvider(fetchFn))
+    .register(createEcosiaProvider(fetchFn));
 }
 
 /**
