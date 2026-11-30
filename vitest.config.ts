@@ -42,7 +42,7 @@ export default defineConfig({
     testTimeout: 20000,
     hookTimeout: 20000,
     environment: 'node',
-    include: ['packages/*/src/**/*.test.ts', 'apps/*/src/**/*.test.ts'],
+    include: ['packages/*/src/**/*.test.ts', 'apps/*/src/**/*.test.ts', 'scripts/**/*.test.mjs'],
     exclude: ['**/node_modules/**', '**/dist/**', '**/out/**'],
     passWithNoTests: true,
   },

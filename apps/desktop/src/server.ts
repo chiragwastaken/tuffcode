@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { utilityProcess, type UtilityProcess } from 'electron';
 import type { Logger } from '@tuffcode/shared';
+import { benchInspectOptions } from './bench-inspect';
 
 export const READY_TIMEOUT_MS = 10_000;
 export const SHUTDOWN_TIMEOUT_MS = 5_000;
@@ -148,6 +149,8 @@ export async function startServer(options: StartServerOptions): Promise<RunningS
     env,
     serviceName: 'tuffcode-server',
     stdio: 'pipe',
+    // Only the benchmark sets the port; without it the fork gets no execArgv at all.
+    ...benchInspectOptions(env),
   });
 
   const exitState = Promise.withResolvers<number>();
