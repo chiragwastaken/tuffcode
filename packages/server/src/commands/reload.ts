@@ -33,16 +33,19 @@ function message(error: unknown): string {
 /**
  * Re-reads settings, providers and their stored model rows, connector credentials and
  * tools, skills, commands and plugin state, then broadcasts what changed. Provider
- * discovery is not re-run: the model rows come from the database. Adapter sessions are
- * keyed by provider and model, so the next turn picks up a new provider or model on its
- * own; an existing session keeps the model it started with.
+ * discovery is not re-run: the model rows come from the database, and the renderer
+ * drops its model cache when `providers.updated` arrives so an open picker re-reads
+ * them. Adapter sessions are keyed by provider and model, so the next turn picks up a
+ * new provider or model on its own; an existing session keeps the model it started with.
  */
 export async function reloadConfig(deps: ReloadConfigDeps, projectId: string): Promise<string> {
   const project = deps.repos.projects.get(projectId);
   if (project === undefined) throw notFound('project not found');
 
   const counts: ReloadCounts = { providers: 0, mcpServers: 0, skills: 0, commands: 0 };
+  const reloaded: string[] = [];
   const failures: string[] = [];
+  const skipped: string[] = [];
   const discovery = deps.onWarning === undefined ? {} : { onWarning: deps.onWarning };
 
   try {
@@ -55,19 +58,25 @@ export async function reloadConfig(deps: ReloadConfigDeps, projectId: string): P
     const providers = deps.repos.providers.list();
     counts.providers = providers.length;
     deps.bus?.emit({ kind: 'event', type: 'providers.updated', payload: providers });
+    reloaded.push(`${counts.providers} providers`);
   } catch (error) {
     failures.push(`providers (${message(error)})`);
   }
 
-  try {
-    await deps.mcp?.invalidate();
-    const servers = deps.repos.mcp.list();
-    counts.mcpServers = servers.filter((server) => server.enabled).length;
-    for (const server of servers) {
-      deps.bus?.emit({ kind: 'event', type: 'mcp.updated', payload: server });
+  if (deps.mcp === undefined) {
+    skipped.push('MCP servers (no MCP service is wired)');
+  } else {
+    try {
+      await deps.mcp.invalidate();
+      const servers = deps.repos.mcp.list();
+      counts.mcpServers = servers.filter((server) => server.enabled).length;
+      for (const server of servers) {
+        deps.bus?.emit({ kind: 'event', type: 'mcp.updated', payload: server });
+      }
+      reloaded.push(`${counts.mcpServers} MCP servers`);
+    } catch (error) {
+      failures.push(`MCP servers (${message(error)})`);
     }
-  } catch (error) {
-    failures.push(`MCP servers (${message(error)})`);
   }
 
   try {
@@ -77,6 +86,7 @@ export async function reloadConfig(deps: ReloadConfigDeps, projectId: string): P
     });
     counts.skills = skills.length;
     deps.bus?.emit({ kind: 'event', type: 'skills.updated', payload: {} });
+    reloaded.push(`${counts.skills} skills`);
   } catch (error) {
     failures.push(`skills (${message(error)})`);
   }
@@ -88,6 +98,7 @@ export async function reloadConfig(deps: ReloadConfigDeps, projectId: string): P
     });
     counts.commands = commands.length;
     deps.bus?.emit({ kind: 'event', type: 'commands.updated', payload: {} });
+    reloaded.push(`${counts.commands} commands`);
   } catch (error) {
     failures.push(`commands (${message(error)})`);
   }
@@ -98,6 +109,10 @@ export async function reloadConfig(deps: ReloadConfigDeps, projectId: string): P
     failures.push(`plugins (${message(error)})`);
   }
 
-  const summary = `Reloaded ${counts.providers} providers, ${counts.mcpServers} MCP servers, ${counts.skills} skills, ${counts.commands} commands.`;
-  return failures.length === 0 ? summary : `${summary} Failed: ${failures.join('; ')}.`;
+  const summary =
+    reloaded.length === 0 ? 'Nothing was reloaded.' : `Reloaded ${reloaded.join(', ')}.`;
+  const parts = [summary];
+  if (failures.length > 0) parts.push(`Failed: ${failures.join('; ')}.`);
+  if (skipped.length > 0) parts.push(`Not refreshed: ${skipped.join('; ')}.`);
+  return parts.join(' ');
 }

@@ -59,6 +59,31 @@ Run the narrowest check that covers your change, then `pnpm check` before a PR.
 - Preserve existing line endings. New files are LF unless the target tree demands CRLF.
 - `os.homedir()` reads `USERPROFILE` on Windows, not `HOME`. Tests must set both.
 
+## Linux specifics
+
+- The terminal resolves `$SHELL`, then `bash`, `/bin/sh` and `/bin/zsh`. `node-pty` ships a
+  linux-x64 prebuild, so no compiler is required; the backend loads lazily and degrades to a
+  warning when it cannot.
+- Spawn long-lived children with `detached: true` and kill the process group with `-pid`, or a
+  grandchild survives a timeout, an abort or a Stop. `taskkill /T /F` stays Windows only.
+- Paths are case sensitive. A checkout used for Linux work must have `core.ignorecase=false`, and
+  no code may fold case for comparison off Windows. `core.filemode` can stay false on mounts that
+  mark every file executable; prove the executable bit with `statSync().mode & 0o111`, not `git`.
+- `HOME` wins over `USERPROFILE`. State lives in `${XDG_DATA_HOME:-~/.local/share}/Tuffcode` and
+  `~/.tuffcode`; every test and script that launches the app must redirect `XDG_DATA_HOME` as well
+  as `TUFFCODE_HOME`, or it writes into the developer's real database.
+- `chrome-sandbox` needs either a setuid helper or an AppArmor userns profile. The deb installs the
+  profile; the AppImage falls back to `--no-sandbox`. Pass `--no-sandbox` only for root or CI runs,
+  never from product code, and prove shipped sandbox behaviour with a non-root launch.
+- Secrets need an unlocked keyring (GNOME Keyring or KWallet). A session without one must report
+  the backend rather than writing plaintext.
+- The desktop session bus is not always `/run/user/<uid>/bus`. Read
+  `DBUS_SESSION_BUS_ADDRESS` from the running session before checking notifications or
+  `nativeTheme`, or the app logs `Failed to connect to the bus` and never sees the event.
+- Window chrome uses the Window Controls Overlay geometry: read
+  `navigator.windowControlsOverlay.getTitlebarAreaRect()` and reject a zero-sized rect, because the
+  first measurement can arrive before the overlay exists.
+
 ## Issues, pull requests, releases
 
 - Issues must be workable without a conversation: Summary, Context, Scope, Acceptance criteria,

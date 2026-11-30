@@ -94,7 +94,9 @@ describe('http MCP client', () => {
     expect(await client.listTools()).toEqual([
       { name: 'forecast', description: 'weather', inputSchema: { type: 'object' } },
     ]);
-    expect(await client.callTool('forecast', { city: 'Pune' })).toBe('sunny{"type":"image","data":"x"}');
+    expect((await client.callTool('forecast', { city: 'Pune' })).text).toBe(
+      'sunny{"type":"image","data":"x"}',
+    );
     await client.close();
     expect(seen.map((entry) => entry.rpc ?? entry.method)).toEqual([
       'initialize',

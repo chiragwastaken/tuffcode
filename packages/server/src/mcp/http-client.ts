@@ -1,9 +1,12 @@
+import type { McpTool } from '@tuffcode/contracts';
 import { z } from 'zod';
 import {
   DEFAULT_MCP_TIMEOUT_MS,
+  MAX_TOOL_PAGES,
   MCP_CLIENT_VERSION,
+  McpTransportError,
   parseCallResult,
-  parseToolsResult,
+  parseToolsPage,
   type McpClient,
 } from './client.js';
 
@@ -170,13 +173,23 @@ export function createHttpMcpClient(options: HttpMcpClientOptions): McpClient {
         }
       }
       if (!response.ok && response.status !== 202) {
-        throw new Error(`the MCP server answered with status ${response.status}`);
+        const message = `the MCP server answered with status ${response.status}`;
+        // A server fault or a throttle may pass; a 4xx other than 429 is the request.
+        throw response.status >= 500 || response.status === 429
+          ? new McpTransportError(message)
+          : new Error(message);
       }
       const session = response.headers.get('mcp-session-id');
       if (session !== null && session.length > 0) sessionId = session;
       return response;
     } catch (error) {
-      if (controller.signal.aborted) throw new Error(`MCP request timed out after ${timeoutMs}ms`, { cause: error });
+      if (controller.signal.aborted) {
+        throw new McpTransportError(`MCP request timed out after ${timeoutMs}ms`);
+      }
+      if (error instanceof TypeError) {
+        // fetch rejects a dead connection with a TypeError; that is the transport.
+        throw new McpTransportError(error.message);
+      }
       throw error;
     } finally {
       clearTimeout(timer);
@@ -191,7 +204,9 @@ export function createHttpMcpClient(options: HttpMcpClientOptions): McpClient {
     const body = await readCapped(response);
     const messages = type.includes('text/event-stream') ? sseMessages(body) : parseJsonBody(body);
     const answer = findResponse(messages, id);
-    if (answer === null) throw new Error(`the MCP server sent no response to ${method}`);
+    if (answer === null) {
+      throw new McpTransportError(`the MCP server sent no response to ${method}`);
+    }
     if (answer.error !== undefined) {
       throw new Error(answer.error.message ?? `MCP ${method} failed`);
     }
@@ -215,7 +230,19 @@ export function createHttpMcpClient(options: HttpMcpClientOptions): McpClient {
       })();
       return initPromise;
     },
-    listTools: async () => parseToolsResult(await request('tools/list', {})),
+    listTools: async () => {
+      const tools: McpTool[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < MAX_TOOL_PAGES; page += 1) {
+        const parsed = parseToolsPage(
+          await request('tools/list', cursor === null ? {} : { cursor }),
+        );
+        tools.push(...parsed.tools);
+        cursor = parsed.nextCursor;
+        if (cursor === null) break;
+      }
+      return tools;
+    },
     callTool: async (name, args) =>
       parseCallResult(await request('tools/call', { name, arguments: args })),
     close: async () => {

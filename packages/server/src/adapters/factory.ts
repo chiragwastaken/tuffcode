@@ -84,6 +84,8 @@ export interface AdapterDepsOptions {
   extraTool?: AdapterDeps['extraTool'];
   /** Enabled stdio MCP servers for vendor CLIs that launch servers themselves. */
   mcpServers?: AdapterDeps['mcpServers'];
+  /** Post-write diagnostics for the harness edit and write tools. */
+  diagnostics?: AdapterDeps['diagnostics'];
 }
 
 /** Filters the environment to string values, which is all an adapter may pass on. */
@@ -105,6 +107,7 @@ export function createAdapterDeps(options: AdapterDepsOptions): AdapterDeps {
     ...(options.subagentControl === undefined ? {} : { subagentControl: options.subagentControl }),
     ...(options.extraTool === undefined ? {} : { extraTool: options.extraTool }),
     ...(options.mcpServers === undefined ? {} : { mcpServers: options.mcpServers }),
+    ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
   };
 }
 

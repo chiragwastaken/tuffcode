@@ -5,8 +5,10 @@ import {
   MAX_EVENTS_PER_THREAD,
   coalesceStreamDelta,
   createAppStore,
+  isTrimSummaryRow,
   mergeSubagentView,
   trimThreadEvents,
+  trimSummaryText,
   type SubagentChild,
 } from './app-store';
 
@@ -14,6 +16,7 @@ function message(id: string, threadId = 'thread-1'): Message {
   return {
     id,
     threadId,
+    turnId: null,
     role: 'user',
     content: id,
     createdAt: '2026-01-01T00:00:00.000Z',
@@ -43,6 +46,20 @@ function eventRow(seq: number, payload: AdapterEvent, createdAt = AT(0)): Thread
 
 function delta(seq: number, text: string, turnId = 'turn-1', createdAt = AT(0)): ThreadEventRow {
   return eventRow(seq, { type: 'text.delta', turnId, text }, createdAt);
+}
+
+function toolStarted(seq: number, toolCallId: string, turnId = 'turn-1'): ThreadEventRow {
+  return eventRow(seq, { type: 'tool.started', turnId, toolCallId, name: 'bash', input: {} });
+}
+
+function toolFinished(seq: number, toolCallId: string, turnId = 'turn-1'): ThreadEventRow {
+  return eventRow(seq, {
+    type: 'tool.finished',
+    turnId,
+    toolCallId,
+    output: 'ok',
+    isError: false,
+  });
 }
 
 describe('app store appendEvent', () => {
@@ -109,71 +126,86 @@ describe('app store appendEvent', () => {
     expect(turnStore.getState().events['thread-1']).toHaveLength(2);
   });
 
-  it('never evicts structural events, even when they alone exceed the cap', () => {
+  it('bounds a thread with 20,000 tool calls at the cap and summarises the dropped range', () => {
     const store = createAppStore();
-    const turns = 1400;
+    const calls = 20_000;
+    const rows: ThreadEventRow[] = [];
     let seq = 0;
-    for (let turn = 0; turn < turns; turn += 1) {
-      const turnId = `turn-${turn}`;
-      store.getState().appendEvent('thread-1', eventRow(++seq, { type: 'turn.started', turnId }));
-      store.getState().appendEvent(
-        'thread-1',
-        eventRow(++seq, {
-          type: 'tool.started',
-          turnId,
-          toolCallId: `call_${turn}`,
-          name: 'bash',
-          input: {},
-        }),
-      );
-      store.getState().appendEvent('thread-1', delta(++seq, 'streamed', turnId));
-      store.getState().appendEvent(
-        'thread-1',
-        eventRow(++seq, {
-          type: 'tool.finished',
-          turnId,
-          toolCallId: `call_${turn}`,
-          output: 'ok',
-          isError: false,
-        }),
-      );
-      store.getState().appendEvent(
-        'thread-1',
-        eventRow(++seq, { type: 'turn.finished', turnId, reason: 'complete' }),
-      );
+    for (let call = 0; call < calls; call += 1) {
+      const toolCallId = `call_${call}`;
+      rows.push(toolStarted(++seq, toolCallId));
+      rows.push(toolFinished(++seq, toolCallId));
     }
+    // Seed the replay the way a thread open does, then append a live row: that is
+    // the path the cap runs on.
+    store.getState().setEvents('thread-1', rows);
+    store.getState().appendEvent('thread-1', delta(++seq, 'tail'));
 
-    const rows = store.getState().events['thread-1'] ?? [];
-    expect(rows.length).toBeGreaterThan(MAX_EVENTS_PER_THREAD);
-    const counts = new Map<string, number>();
-    for (const entry of rows) counts.set(entry.type, (counts.get(entry.type) ?? 0) + 1);
-    expect(counts.get('turn.started')).toBe(turns);
-    expect(counts.get('turn.finished')).toBe(turns);
-    expect(counts.get('tool.started')).toBe(turns);
-    expect(counts.get('tool.finished')).toBe(turns);
-    expect(counts.get('text.delta')).toBeUndefined();
+    const trimmed = store.getState().events['thread-1'] ?? [];
+    expect(trimmed).toHaveLength(MAX_EVENTS_PER_THREAD);
+    const summary = trimmed[0];
+    expect(isTrimSummaryRow(summary)).toBe(true);
+    if (summary?.payload.type !== 'notice') throw new Error('expected the trim summary notice');
+    expect(summary.payload.trimmed).toBeDefined();
+    expect(summary.payload.trimmed?.events).toBe(rows.length + 2 - trimmed.length);
+    // Whole calls only: every dropped row belongs to a call that lost both halves.
+    expect(summary.payload.trimmed?.events).toBe((summary.payload.trimmed?.toolCalls ?? 0) * 2);
+    expect(summary.payload.message).toBe(trimSummaryText(summary.payload.trimmed!));
+
+    const kept = new Map<string, { started: boolean; finished: boolean }>();
+    for (const row of trimmed.slice(1)) {
+      const payload = row.payload;
+      if (payload.type !== 'tool.started' && payload.type !== 'tool.finished') continue;
+      const call = kept.get(payload.toolCallId) ?? { started: false, finished: false };
+      if (payload.type === 'tool.started') call.started = true;
+      else call.finished = true;
+      kept.set(payload.toolCallId, call);
+    }
+    expect(kept.size).toBeGreaterThan(0);
+    for (const call of kept.values()) expect(call).toEqual({ started: true, finished: true });
+
+    // A later trim extends the same summary row instead of adding another.
+    const before = summary.payload.trimmed!;
+    store.getState().appendEvent('thread-1', delta(++seq, 'next'));
+    store.getState().appendEvent('thread-1', toolStarted(++seq, 'call_tail'));
+    store.getState().appendEvent('thread-1', toolFinished(++seq, 'call_tail'));
+    const again = store.getState().events['thread-1'] ?? [];
+    expect(again.length).toBeLessThanOrEqual(MAX_EVENTS_PER_THREAD);
+    expect(again.filter(isTrimSummaryRow)).toHaveLength(1);
+    if (again[0]?.payload.type !== 'notice') throw new Error('expected the trim summary notice');
+    expect(again[0].payload.trimmed?.events).toBeGreaterThan(before.events);
+    expect(again[0].payload.trimmed?.toolCalls).toBeGreaterThan(before.toolCalls);
   });
 
-  it('trims the oldest deltas first and keeps structural rows above the cap', () => {
+  it('drops the oldest deltas first and reports the range it dropped', () => {
     const events = [
       delta(1, 'old'),
-      eventRow(2, {
-        type: 'tool.started',
-        turnId: 'turn-1',
-        toolCallId: 'call_1',
-        name: 'bash',
-        input: {},
-      }),
+      toolStarted(2, 'call_1'),
       delta(3, 'mid'),
       eventRow(4, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }),
     ];
-    expect(trimThreadEvents(events, 3).map((entry) => entry.seq)).toEqual([2, 3, 4]);
+    const trimmed = trimThreadEvents(events, 3);
+    expect(trimmed).toHaveLength(3);
+    expect(isTrimSummaryRow(trimmed[0])).toBe(true);
+    expect(trimmed.slice(1).map((entry) => entry.seq)).toEqual([2, 4]);
 
-    const structuralOnly = [
+    // Turn boundaries are no longer exempt: with nothing else to drop, the oldest
+    // turn goes as a pair.
+    const turns = [
       eventRow(1, { type: 'turn.started', turnId: 'turn-1' }),
       eventRow(2, { type: 'turn.finished', turnId: 'turn-1', reason: 'complete' }),
+      eventRow(3, { type: 'turn.started', turnId: 'turn-2' }),
     ];
-    expect(trimThreadEvents(structuralOnly, 1)).toHaveLength(2);
+    const bounded = trimThreadEvents(turns, 2);
+    expect(bounded).toHaveLength(2);
+    expect(isTrimSummaryRow(bounded[0])).toBe(true);
+    expect(bounded[1]?.seq).toBe(3);
+  });
+
+  it('leaves a thread under the cap untouched', () => {
+    const events = [delta(1, 'a'), toolStarted(2, 'call_1'), toolFinished(3, 'call_1')];
+    expect(trimThreadEvents(events)).toBe(events);
+    expect(trimThreadEvents(events, 3)).toBe(events);
   });
 
   it('reports no merge for a delta that does not extend the previous row', () => {
