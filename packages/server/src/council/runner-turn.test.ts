@@ -60,6 +60,11 @@ function fakeRunner(bus: EventBus, behavior: SendBehavior): FakeRunner {
     disposeThread: async () => undefined,
     disposeAll: async () => undefined,
     recoverOrphanedRuns: () => undefined,
+    serverToolsFor: () => undefined,
+    steer: () => ({ turnId: 'turn_unused', steerId: 'str_unused' }),
+    steerCancel: () => undefined,
+    sendNow: async () => ({ turnId: 'turn_send_now' }),
+  activeTurn: () => null,
   };
   return runner;
 }

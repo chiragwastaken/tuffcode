@@ -103,6 +103,13 @@ describe('bootstrap resolution', () => {
     expect(resolved.wsUrl).toBe('ws://10.0.0.5:8787/ws');
   });
 
+  it('carries the server device id when the response has one', async () => {
+    const { impl } = stubFetch({ ...BROWSER_PAYLOAD, deviceId: 'dev_0123456789abcdef' });
+    const resolved = await resolveBootstrap({ fetchImpl: impl, location: BROWSER_LOCATION });
+
+    expect(resolved.bootstrap.deviceId).toBe('dev_0123456789abcdef');
+  });
+
   it('uses the wsPath from the response', async () => {
     const { impl } = stubFetch({ ...BROWSER_PAYLOAD, wsPath: '/socket' });
     const resolved = await resolveBootstrap({ fetchImpl: impl, location: BROWSER_LOCATION });
@@ -148,6 +155,22 @@ describe('bootstrap resolution', () => {
     await expect(
       resolveBootstrap({ fetchImpl: impl, location: BROWSER_LOCATION }),
     ).rejects.toThrow('HTTP 500');
+  });
+
+  it('names the status so a served page can tell a missing session from a fault', async () => {
+    const { impl } = stubFetch({ error: 'unauthorized' }, 401);
+
+    await expect(
+      resolveBootstrap({ fetchImpl: impl, location: BROWSER_LOCATION }),
+    ).rejects.toMatchObject({ name: 'BootstrapUnauthorizedError', status: 401 });
+  });
+
+  it('carries the server code when a listener refuses session auth', async () => {
+    const { impl } = stubFetch({ error: 'session-auth-unsupported' }, 403);
+
+    await expect(
+      resolveBootstrap({ fetchImpl: impl, location: BROWSER_LOCATION }),
+    ).rejects.toMatchObject({ status: 403, code: 'session-auth-unsupported' });
   });
 
   it('rejects a bootstrap response without a usable port', async () => {

@@ -18,13 +18,22 @@ export const LOCAL_SHOW_LIMIT = 60;
 
 export type MetaFetch = (input: string, init: RequestInit) => Promise<Response>;
 
-/** One compact index row: context, output, tools, reasoning, vision. */
+/** USD per million tokens, from a models.dev `cost` block. */
+export interface ModelPrice {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+/** One compact index row: context, output, tools, reasoning, vision, optional price. */
 export interface MetaRow {
   c: number | null;
   o: number | null;
   t: boolean;
   r: boolean;
   v: boolean;
+  p?: ModelPrice;
 }
 
 export type MetaIndex = Record<string, MetaRow>;
@@ -37,6 +46,8 @@ const DevModelSchema = z
     attachment: z.boolean().optional(),
     modalities: z.object({ input: z.array(z.string()).optional() }).passthrough().optional(),
     limit: z.object({ context: z.number().optional(), output: z.number().optional() }).passthrough().optional(),
+    // Parsed by hand so a malformed cost block cannot drop the capability row.
+    cost: z.unknown().optional(),
   })
   .passthrough();
 
@@ -44,6 +55,25 @@ const DevProviderSchema = z.object({ models: z.record(z.string(), z.unknown()) }
 
 function positive(value: number | undefined): number | null {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function nonNegative(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+/** A missing or partial cost block yields null; cache prices default to 0. */
+export function parseModelPrice(raw: unknown): ModelPrice | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const cost = raw as Record<string, unknown>;
+  const input = nonNegative(cost['input']);
+  const output = nonNegative(cost['output']);
+  if (input === null || output === null) return null;
+  return {
+    input,
+    output,
+    cacheRead: nonNegative(cost['cache_read']) ?? 0,
+    cacheWrite: nonNegative(cost['cache_write']) ?? 0,
+  };
 }
 
 /** Builds the id index from the raw models.dev payload; `provider/id` and bare `id` both map. */
@@ -56,19 +86,29 @@ export function buildMetaIndex(raw: unknown): MetaIndex {
     for (const modelRaw of Object.values(provider.data.models)) {
       const model = DevModelSchema.safeParse(modelRaw);
       if (!model.success) continue;
+      const price = parseModelPrice(model.data.cost);
       const row: MetaRow = {
         c: positive(model.data.limit?.context),
         o: positive(model.data.limit?.output),
         t: model.data.tool_call === true,
         r: model.data.reasoning === true,
         v: model.data.attachment === true || (model.data.modalities?.input ?? []).includes('image'),
+        ...(price === null ? {} : { p: price }),
       };
-      if (row.c === null && row.o === null) continue;
+      if (row.c === null && row.o === null && row.p === undefined) continue;
       const id = model.data.id.toLowerCase();
       index[`${providerId.toLowerCase()}/${id}`] = row;
-      // The bare id keeps the largest window seen, which is the vendor's own listing.
+      // The bare id keeps the richest capability row, but a price from a colliding
+      // entry must survive: a price-only row has no window to win the merge on.
       const existing = index[id];
-      if (existing === undefined || (row.c ?? 0) > (existing.c ?? 0)) index[id] = row;
+      if (existing === undefined) {
+        index[id] = row;
+      } else {
+        const keep = (row.c ?? 0) > (existing.c ?? 0) ? row : existing;
+        const other = keep === row ? existing : row;
+        const price = keep.p ?? other.p;
+        index[id] = price === undefined ? keep : { ...keep, p: price };
+      }
     }
   }
   return index;
@@ -197,6 +237,18 @@ export interface EnrichOptions {
 }
 
 const IndexFileSchema = z.object({ fetchedAt: z.number(), index: z.record(z.string(), z.unknown()) });
+
+/** Reads the cached models.dev index without touching the network; null when absent. */
+export async function readCachedMetaIndex(cacheDir: string): Promise<MetaIndex | null> {
+  try {
+    const parsed = IndexFileSchema.safeParse(
+      JSON.parse(await readFile(join(cacheDir, 'models-dev.json'), 'utf8')),
+    );
+    return parsed.success ? (parsed.data.index as MetaIndex) : null;
+  } catch {
+    return null;
+  }
+}
 
 async function loadIndex(options: EnrichOptions, fetchFn: MetaFetch): Promise<MetaIndex | null> {
   if (options.cacheDir === undefined) return null;

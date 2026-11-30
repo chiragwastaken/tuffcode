@@ -22,7 +22,7 @@ import {
   buttonVariants,
   cn,
 } from '@tuffcode/ui';
-import { ArrowUp, Check, Paperclip, SlidersHorizontal, Square, X } from 'lucide-react';
+import { ArrowUp, AtSign, Check, FileText, Folder, Paperclip, SlidersHorizontal, Square, X } from 'lucide-react';
 import {
   useEffect,
   useLayoutEffect,
@@ -32,9 +32,11 @@ import {
   type ChangeEvent,
   type DragEvent,
   type KeyboardEvent,
+  type ReactNode,
   type RefObject,
 } from 'react';
 import { toast } from 'sonner';
+import { RpcRequestError } from '../../rpc/client';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
 import { CONNECTION_META } from '../connection-meta';
@@ -61,14 +63,25 @@ import {
 import { dispatchCommandResult } from './command-run';
 import { DEFAULT_CONTEXT_WARNING_THRESHOLD } from './context-meter';
 import { ContextMeter } from './ContextMeter';
+import { parseMentionTokens } from '../../../../../packages/shared/src/mentions';
+import {
+  insertMention,
+  mentionCandidates,
+  mentionQueryAt,
+  rankMentionPalette,
+  readRecentMentions,
+  rememberMention,
+  type MentionPaletteEntry,
+} from './mentions';
+import { useMentionFiles, useProjectPalette } from './use-project-palette';
 import {
   addLocalUserMessage,
-  clearLocalUserMessages,
   failLocalUserMessage,
   nextLocalUserMessageId,
   resolveLocalUserMessage,
 } from './local-messages';
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
+import { reloadThreadTranscript } from './transcript-reload';
 import { sendFeedback } from './send-feedback';
 import {
   filterPalette,
@@ -77,7 +90,6 @@ import {
   triggerInsert,
   type PaletteKind,
 } from './slash';
-import { useProjectPalette } from './use-project-palette';
 
 /** The composer's own mode control; Council is chosen in the topbar switch. */
 type ComposerMode = Extract<ExecutionMode, 'work' | 'plan'>;
@@ -109,6 +121,11 @@ function handleDragOver(event: DragEvent<HTMLDivElement>): void {
 
 const MAX_TEXTAREA_HEIGHT = 200;
 
+/** Row shell shared by the command, skill and file palettes. */
+const PALETTE_ROW_CLASS =
+  // scroll-mb-6 keeps scrollIntoView from parking the active row under the fade.
+  'flex w-full flex-col items-start gap-0.5 rounded-sm px-2 py-1.5 text-left scroll-mb-6 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset';
+
 export interface ComposerProps {
   thread: Thread | undefined;
 }
@@ -139,14 +156,13 @@ export function Composer({ thread }: ComposerProps) {
   const settings = useAppStore((state) => state.settings);
   const providers = useAppStore((state) => state.providers);
   const upsertThread = useAppStore((state) => state.upsertThread);
-  const setMessages = useAppStore((state) => state.setMessages);
-  const setEvents = useAppStore((state) => state.setEvents);
 
   const [input, setInput] = useState(() => takePendingDraft(thread?.id) ?? '');
   const [hint, setHint] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [queuedNotice, setQueuedNotice] = useState<{ text: string; since: string } | null>(null);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const remote = useAppStore((state) => state.bootstrap?.remote === true);
   const [goalInput, setGoalInput] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [encoding, setEncoding] = useState(0);
@@ -155,6 +171,17 @@ export function Composer({ thread }: ComposerProps) {
   const [updating, setUpdating] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [dismissed, setDismissed] = useState<string | null>(null);
+  /** Caret offset in the textarea, so the `@` palette follows the cursor. */
+  const [caret, setCaret] = useState(0);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  /** The mention key Escape closed; typing changes the key and reopens the palette. */
+  const [mentionDismissed, setMentionDismissed] = useState<string | null>(null);
+  const [recentMentions, setRecentMentions] = useState<Map<string, number>>(() =>
+    readRecentMentions(),
+  );
+  /** The turn the composer may steer; null until `threads.active` answers. */
+  const [activeTurnId, setActiveTurnId] = useState<string | null>(null);
+  const [pendingSteers, setPendingSteers] = useState<{ steerId: string; text: string }[]>([]);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const width = useContainerWidth(rootRef);
@@ -203,6 +230,32 @@ export function Composer({ thread }: ComposerProps) {
     triggerKind !== null && dismissed !== input && paletteEntries.length > 0 && !sending;
   const activeEntry = paletteEntries[Math.min(activeIndex, paletteEntries.length - 1)];
 
+  // The `@` palette follows the caret, so it can open in the middle of a sentence. The
+  // grammar decides what is a mention; an email or a word-internal decorator never is.
+  const mention = mentionQueryAt(input, caret);
+  const mentionKey = mention === null ? null : `${mention.start}:${mention.query}`;
+  const mentionFiles = useMentionFiles(thread?.id, mention !== null);
+  const mentionPool = useMemo(
+    () => mentionCandidates(mentionFiles.paths, recentMentions),
+    [mentionFiles.paths, recentMentions],
+  );
+  const mentionQuery = mention?.query ?? null;
+  const mentionEntries = useMemo(
+    () => (mentionQuery === null ? [] : rankMentionPalette(mentionQuery, mentionPool)),
+    [mentionQuery, mentionPool],
+  );
+  const mentionOpen =
+    mention !== null &&
+    mentionDismissed !== mentionKey &&
+    mentionEntries.length > 0 &&
+    !sending;
+  const activeMention = mentionEntries[Math.min(mentionIndex, mentionEntries.length - 1)];
+  const mentionTokens = useMemo(() => parseMentionTokens(input), [input]);
+
+  useEffect(() => {
+    setMentionIndex(0);
+  }, [mentionKey]);
+
   useEffect(() => {
     setActiveIndex(0);
   }, [triggerKind, triggerQuery]);
@@ -224,6 +277,8 @@ export function Composer({ thread }: ComposerProps) {
     setAttachments([]);
     setHint(null);
     setQueuedNotice(null);
+    setCaret(0);
+    setMentionDismissed(null);
   }, [thread?.id, input]);
 
   // A screenshot is often pasted while focus is on the timeline or a chip, not the
@@ -266,10 +321,10 @@ export function Composer({ thread }: ComposerProps) {
   }, [queuedNotice, thread?.status, thread?.updatedAt]);
 
   useEffect(() => {
-    if (!paletteOpen) return;
+    if (!paletteOpen && !mentionOpen) return;
     const element = paletteRef.current?.querySelector('[data-active="true"]');
     element?.scrollIntoView({ block: 'nearest' });
-  }, [activeIndex, paletteOpen]);
+  }, [activeIndex, mentionIndex, paletteOpen, mentionOpen]);
 
   useLayoutEffect(() => {
     const element = textareaRef.current;
@@ -288,6 +343,30 @@ export function Composer({ thread }: ComposerProps) {
     (input.trim().length > 0 || attachments.length > 0);
   const canSendGoal =
     thread !== undefined && connected && !council.starting && goalInput.trim().length > 0;
+
+  // A steer must name the turn that is live now, and the thread row carries no turn id,
+  // so the composer asks once per run and drops its chips when the run ends.
+  useEffect(() => {
+    const threadId = thread?.id;
+    if (threadId === undefined || !running) {
+      setActiveTurnId(null);
+      setPendingSteers([]);
+      return;
+    }
+    let cancelled = false;
+    setPendingSteers([]);
+    void rpc.request('threads.active', { threadId }).then(
+      (result) => {
+        if (!cancelled) setActiveTurnId(result.turnId);
+      },
+      () => {
+        if (!cancelled) setActiveTurnId(null);
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc, thread?.id, running]);
 
   const permissionSegments = useMemo<readonly SegmentedOption<PermissionMode>[]>(() => {
     const values = PERMISSION_SEGMENTS.includes(thread?.permissionMode ?? 'ask')
@@ -358,13 +437,7 @@ export function Composer({ thread }: ComposerProps) {
 
   /** Re-reads the transcript after the server rewrote it (clear or compact). */
   async function refreshTranscript(threadId: string): Promise<void> {
-    const [messages, page] = await Promise.all([
-      rpc.request('messages.list', { threadId }),
-      rpc.request('threads.events', { id: threadId, sinceSeq: 0, limit: 1000 }),
-    ]);
-    setMessages(threadId, messages);
-    setEvents(threadId, page.events);
-    clearLocalUserMessages(threadId);
+    await reloadThreadTranscript(rpc, threadId);
   }
 
   /** Runs one slash input through the server and carries out what it decided. */
@@ -404,15 +477,99 @@ export function Composer({ thread }: ComposerProps) {
     }
   }
 
-  async function send(): Promise<void> {
+  /** Adds the draft to the live turn; false leaves the draft for the queue path. */
+  async function steerTurn(text: string): Promise<boolean> {
+    if (!thread || activeTurnId === null) return false;
+    try {
+      const result = await rpc.request('threads.steer', {
+        id: thread.id,
+        turnId: activeTurnId,
+        text,
+      });
+      setPendingSteers((current) => [...current, { steerId: result.steerId, text }]);
+      setInput('');
+      setAttachments([]);
+      setHint(null);
+      return true;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not steer the turn.');
+      // The run may have ended between the composer reading it and this call; ask again
+      // so the next Enter queues instead of repeating the refusal.
+      void rpc.request('threads.active', { threadId: thread.id }).then(
+        (result) => setActiveTurnId(result.turnId),
+        () => undefined,
+      );
+      return false;
+    }
+  }
+
+  /** Withdraws a steer the live turn has not read yet. */
+  async function cancelSteer(steerId: string): Promise<void> {
+    if (!thread || activeTurnId === null) return;
+    try {
+      await rpc.request('threads.steerCancel', {
+        id: thread.id,
+        turnId: activeTurnId,
+        steerId,
+      });
+      setPendingSteers((current) => current.filter((entry) => entry.steerId !== steerId));
+    } catch (error) {
+      if (error instanceof RpcRequestError) {
+        // A read steer is already in the transcript, so its chip has nothing to cancel.
+        if (error.code === 'conflict') {
+          setPendingSteers((current) => current.filter((entry) => entry.steerId !== steerId));
+          return;
+        }
+        // The run ended between the chip and this call; no steer is pending any more.
+        if (error.code === 'no-active-turn' || error.code === 'turn-mismatch') {
+          setPendingSteers([]);
+          setActiveTurnId(null);
+          return;
+        }
+      }
+      toast.error(error instanceof Error ? error.message : 'Could not remove the steer.');
+      void rpc.request('threads.active', { threadId: thread.id }).then(
+        (result) => setActiveTurnId(result.turnId),
+        () => undefined,
+      );
+    }
+  }
+
+  /**
+   * Stops the live turn and sends the pending steers and queued messages as one turn.
+   * The draft stays in the box; only what the user already queued or steered moves.
+   */
+  async function sendNow(): Promise<void> {
+    if (!thread || stopping) return;
+    setStopping(true);
+    try {
+      await rpc.request('threads.sendNow', { id: thread.id });
+      setPendingSteers([]);
+      setQueuedNotice(null);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : 'Could not send the pending messages.');
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  async function send(mode: 'queue' | 'steer' = 'queue'): Promise<void> {
     if (!thread || !canSend) return;
     const text = input.trim();
     if (text.length === 0 && attachments.length === 0) return;
     // Any leading slash token goes through the server; an unknown name comes back
     // as a turn, so ordinary text that happens to start with a slash is not lost.
-    if (text.length > 0 && slashCommandName(text) !== null) {
+    // Slash commands run through commands.run, which a paired device may not call, so
+    // a phone sends the text as an ordinary turn instead of earning a permission error.
+    if (!remote && text.length > 0 && slashCommandName(text) !== null) {
       await runSlash(text);
       return;
+    }
+    // A steer is text only, and an unknown active turn keeps the draft on the queue
+    // path; a refused steer keeps the draft so the user can retry or queue it.
+    if (mode === 'steer' && running && attachments.length === 0) {
+      if (await steerTurn(text)) return;
+      if (activeTurnId !== null) return;
     }
     await sendTurn(text);
   }
@@ -446,6 +603,7 @@ export function Composer({ thread }: ComposerProps) {
     setNotice(null);
     setDismissed(null);
     setActiveIndex(0);
+    setCaret(next.length);
     requestAnimationFrame(() => {
       const element = textareaRef.current;
       if (!element) return;
@@ -454,8 +612,49 @@ export function Composer({ thread }: ComposerProps) {
     });
   }
 
+  /** Inserts the picked mention over the typed query and leaves the caret after it. */
+  function chooseMention(entry: MentionPaletteEntry): void {
+    if (mention === null) return;
+    const insertion = insertMention(input, mention, entry);
+    setInput(insertion.text);
+    setCaret(insertion.caret);
+    setMentionIndex(0);
+    setMentionDismissed(null);
+    setRecentMentions(rememberMention(entry.path));
+    requestAnimationFrame(() => {
+      const element = textareaRef.current;
+      if (!element) return;
+      element.focus();
+      element.setSelectionRange(insertion.caret, insertion.caret);
+    });
+  }
+
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
     if (event.nativeEvent.isComposing) return;
+
+    // The file palette shares the skill palette's keys; only the rows differ.
+    if (mentionOpen && mentionEntries.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setMentionIndex((index) => (index + 1) % mentionEntries.length);
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setMentionIndex((index) => (index - 1 + mentionEntries.length) % mentionEntries.length);
+        return;
+      }
+      if ((event.key === 'Enter' || event.key === 'Tab') && !event.shiftKey) {
+        event.preventDefault();
+        if (activeMention) chooseMention(activeMention);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMentionDismissed(mentionKey);
+        return;
+      }
+    }
 
     if (paletteOpen && paletteEntries.length > 0) {
       if (event.key === 'ArrowDown') {
@@ -481,10 +680,11 @@ export function Composer({ thread }: ComposerProps) {
     }
 
     // Enter sends, Shift+Enter adds a line, and the modifier form always sends.
+    // While a turn runs, Enter queues and the modifier form steers it instead.
     const sends = event.key === 'Enter' && (!event.shiftKey || event.metaKey || event.ctrlKey);
     if (sends) {
       event.preventDefault();
-      void send();
+      void send(running && (event.metaKey || event.ctrlKey) ? 'steer' : 'queue');
     }
   }
 
@@ -570,84 +770,102 @@ export function Composer({ thread }: ComposerProps) {
         ) : null}
 
         {paletteOpen && triggerKind ? (
-          <div
-            ref={paletteRef}
-            data-testid="command-palette"
-            className="absolute bottom-full left-0 z-30 mb-2 flex max-h-80 w-full flex-col overflow-hidden rounded-lg border border-border bg-popover shadow-xl"
+          <PaletteShell
+            testId="command-palette"
+            title={paletteLabel[triggerKind]}
+            count={paletteEntries.length}
+            label={paletteLabel[triggerKind]}
+            listRef={paletteRef}
           >
-            <div className="flex items-center justify-between border-b border-border px-2.5 py-1.5">
-              <span className="text-2xs font-medium tracking-wide text-muted-foreground uppercase">
-                {paletteLabel[triggerKind]}
-              </span>
-              <span className="text-2xs text-muted-foreground">
-                {paletteEntries.length} {paletteEntries.length === 1 ? 'match' : 'matches'}
-              </span>
-            </div>
-            <div className="relative min-h-0">
-              <div className="max-h-64 overflow-y-auto">
-                <ul className="p-1 pb-2" aria-label={paletteLabel[triggerKind]}>
-                  {paletteEntries.map((entry, index) => (
-                    <li key={entry.name}>
-                      <button
-                        type="button"
-                        data-active={index === activeIndex}
-                        aria-current={index === activeIndex}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => choose(entry)}
-                        className={cn(
-                          'flex w-full flex-col items-start gap-0.5 rounded-sm px-2 py-1.5 text-left',
-                          // Keeps scrollIntoView from parking the active row under the fade.
-                          'scroll-mb-6',
-                          'outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset',
-                          index === activeIndex
-                            ? 'bg-foreground/[0.08] ring-1 ring-border/60 ring-inset'
-                            : 'hover:bg-accent',
-                        )}
-                      >
-                        <span className="flex min-w-0 items-baseline gap-1.5 font-mono text-xs text-foreground">
-                          <span className="truncate">
-                            {triggerKind === 'command' ? '/' : '$'}
-                            {entry.name}
-                          </span>
-                          {triggerKind === 'command' &&
-                          'argumentHint' in entry &&
-                          entry.argumentHint !== null ? (
-                            <span className="truncate text-2xs text-muted-foreground">
-                              {entry.argumentHint}
-                            </span>
-                          ) : null}
-                        </span>
-                        <span className="line-clamp-1 text-2xs text-muted-foreground">
-                          {entry.description}
-                        </span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-                {/* Sticky, so it masks the edge while scrolling and sits below the
-                    last row (after the list's 8px bottom padding) at the end. */}
-                <div
-                  aria-hidden="true"
-                  className="pointer-events-none sticky bottom-0 h-6 bg-gradient-to-t from-popover to-transparent"
-                />
-              </div>
-            </div>
-            <div className="flex items-center gap-3 border-t border-border px-2.5 py-1.5 text-2xs text-muted-foreground">
-              <span className="flex items-center gap-1">
-                <Kbd className="h-4 min-w-4">↑</Kbd>
-                <Kbd className="h-4 min-w-4">↓</Kbd>
-                navigate
-              </span>
-              <span className="flex items-center gap-1">
-                <Kbd className="h-4 min-w-4">↵</Kbd>
-                insert
-              </span>
-              <span className="flex items-center gap-1">
-                <Kbd className="h-4 min-w-4">esc</Kbd>
-                close
-              </span>
-            </div>
-          </div>
+            {paletteEntries.map((entry, index) => (
+              <li key={entry.name}>
+                <button
+                  type="button"
+                  data-active={index === activeIndex}
+                  aria-current={index === activeIndex}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => choose(entry)}
+                  className={cn(
+                    PALETTE_ROW_CLASS,
+                    index === activeIndex
+                      ? 'bg-foreground/[0.08] ring-1 ring-border/60 ring-inset'
+                      : 'hover:bg-accent',
+                  )}
+                >
+                  <span className="flex min-w-0 items-baseline gap-1.5 font-mono text-xs text-foreground">
+                    <span className="truncate">
+                      {triggerKind === 'command' ? '/' : '$'}
+                      {entry.name}
+                    </span>
+                    {triggerKind === 'command' &&
+                    'argumentHint' in entry &&
+                    entry.argumentHint !== null ? (
+                      <span className="truncate text-2xs text-muted-foreground">
+                        {entry.argumentHint}
+                      </span>
+                    ) : null}
+                  </span>
+                  <span className="line-clamp-1 text-2xs text-muted-foreground">
+                    {entry.description}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </PaletteShell>
+        ) : null}
+
+        {mentionOpen && mention !== null ? (
+          <PaletteShell
+            testId="mention-palette"
+            title="Files"
+            count={mentionEntries.length}
+            label="Files"
+            listRef={paletteRef}
+            note={
+              mentionFiles.truncated ? 'The file list is capped; some paths are not shown.' : null
+            }
+          >
+            {mentionEntries.map((entry, index) => (
+              <li key={entry.path}>
+                <button
+                  type="button"
+                  data-active={index === mentionIndex}
+                  aria-current={index === mentionIndex}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => chooseMention(entry)}
+                  className={cn(
+                    PALETTE_ROW_CLASS,
+                    index === mentionIndex
+                      ? 'bg-foreground/[0.08] ring-1 ring-border/60 ring-inset'
+                      : 'hover:bg-accent',
+                  )}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5 font-mono text-xs text-foreground">
+                    {entry.folder ? (
+                      <Folder
+                        aria-hidden="true"
+                        strokeWidth={1.75}
+                        className="size-3.5 shrink-0 text-muted-foreground"
+                      />
+                    ) : (
+                      <FileText
+                        aria-hidden="true"
+                        strokeWidth={1.75}
+                        className="size-3.5 shrink-0 text-muted-foreground"
+                      />
+                    )}
+                    <span className="truncate">
+                      @{entry.path}
+                      {entry.folder ? '/' : ''}
+                    </span>
+                  </span>
+                  {entry.lastUsedAt === undefined ? null : (
+                    <span className="text-2xs text-muted-foreground">recent</span>
+                  )}
+                </button>
+              </li>
+            ))}
+          </PaletteShell>
         ) : null}
 
         {notice !== null ? (
@@ -741,6 +959,31 @@ export function Composer({ thread }: ComposerProps) {
                 </div>
               ) : null}
 
+              {mentionTokens.length > 0 ? (
+                <div
+                  data-testid="composer-mentions"
+                  className="mb-1 flex flex-wrap gap-1.5 px-1"
+                  aria-label="Mentioned files"
+                >
+                  {mentionTokens.map((token) => (
+                    <span
+                      key={`${token.start}-${token.end}`}
+                      className="inline-flex max-w-60 items-center gap-1 rounded-sm border border-border bg-background/40 px-1.5 py-0.5 font-mono text-2xs text-muted-foreground"
+                      title={`@${token.path}${token.folder ? '/' : ''}`}
+                    >
+                      <AtSign aria-hidden="true" strokeWidth={1.75} className="size-3 shrink-0" />
+                      <span className="truncate">
+                        {token.path}
+                        {token.folder ? '/' : ''}
+                        {token.range === undefined
+                          ? ''
+                          : `:${String(token.range.start)}-${String(token.range.end)}`}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+
               {encoding > 0 ? (
                 <p
                   data-testid="composer-encoding"
@@ -780,12 +1023,44 @@ export function Composer({ thread }: ComposerProps) {
                 </p>
               ) : null}
 
+              {pendingSteers.length > 0 ? (
+                <ul
+                  data-testid="composer-pending-steers"
+                  aria-label="Pending steers"
+                  className="flex flex-col gap-0.5 px-1 pb-1"
+                >
+                  {pendingSteers.map((entry) => (
+                    <li
+                      key={entry.steerId}
+                      className="flex items-center gap-1 text-2xs text-muted-foreground"
+                    >
+                      <span className="min-w-0 flex-1 truncate">Steer: {entry.text}</span>
+                      <IconButton
+                        icon={X}
+                        label="Remove steer"
+                        size="sm"
+                        onClick={() => void cancelSteer(entry.steerId)}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+
               {queuedNotice !== null ? (
                 <p
                   data-testid="composer-queued-notice"
                   className="truncate px-1 pb-1 text-2xs text-muted-foreground"
                 >
                   {queuedNotice.text}
+                </p>
+              ) : null}
+
+              {running ? (
+                <p
+                  data-testid="composer-send-hint"
+                  className="truncate px-1 pb-1 text-2xs text-muted-foreground"
+                >
+                  Enter queues, Ctrl+Enter steers
                 </p>
               ) : null}
 
@@ -801,7 +1076,11 @@ export function Composer({ thread }: ComposerProps) {
                     : 'Select a thread to start.'
                 }
                 disabled={!thread}
-                onChange={(event) => setInput(event.target.value)}
+                onChange={(event) => {
+                  setInput(event.target.value);
+                  setCaret(event.target.selectionStart ?? event.target.value.length);
+                }}
+                onSelect={(event) => setCaret(event.currentTarget.selectionStart ?? 0)}
                 onKeyDown={handleKeyDown}
                 className="max-h-[200px] w-full resize-none overflow-y-auto bg-transparent px-1 py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-64"
               />
@@ -818,15 +1097,17 @@ export function Composer({ thread }: ComposerProps) {
                   }}
                 />
 
-                <div data-testid="model-picker-trigger" className="max-w-60 min-w-20">
-                  <ModelMenu
-                    thread={thread}
-                    open={modelPickerOpen}
-                    onOpenChange={setModelPickerOpen}
-                    disabled={!thread || updating}
-                    onApply={(patch) => void applyUpdate(patch)}
-                  />
-                </div>
+                {remote ? null : (
+                  <div data-testid="model-picker-trigger" className="max-w-60 min-w-20">
+                    <ModelMenu
+                      thread={thread}
+                      open={modelPickerOpen}
+                      onOpenChange={setModelPickerOpen}
+                      disabled={!thread || updating}
+                      onApply={(patch) => void applyUpdate(patch)}
+                    />
+                  </div>
+                )}
 
                 {thread && (settings?.showContextMeter ?? true) ? (
                   <ContextMeter
@@ -887,19 +1168,30 @@ export function Composer({ thread }: ComposerProps) {
                   )}
 
                   {running ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={stopping}
-                      onClick={() => void stop()}
-                    >
-                      {stopping ? (
-                        <Spinner size="sm" label="Stopping" />
-                      ) : (
-                        <Square strokeWidth={1.75} />
-                      )}
-                      Stop
-                    </Button>
+                    <>
+                      <Button
+                        data-testid="composer-send-now"
+                        size="sm"
+                        variant="outline"
+                        disabled={stopping || (pendingSteers.length === 0 && queuedNotice === null)}
+                        onClick={() => void sendNow()}
+                      >
+                        Send now
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={stopping}
+                        onClick={() => void stop()}
+                      >
+                        {stopping ? (
+                          <Spinner size="sm" label="Stopping" />
+                        ) : (
+                          <Square strokeWidth={1.75} />
+                        )}
+                        Stop
+                      </Button>
+                    </>
                   ) : (
                     <Button
                       data-testid="composer-send"
@@ -921,6 +1213,67 @@ export function Composer({ thread }: ComposerProps) {
             </>
           )}
         </div>
+      </div>
+    </div>
+  );
+}
+
+interface PaletteShellProps {
+  testId: string;
+  title: string;
+  count: number;
+  label: string;
+  listRef: RefObject<HTMLDivElement | null>;
+  note?: string | null;
+  children: ReactNode;
+}
+
+/** The popover shared by the command, skill and file palettes: one header, one list, one footer. */
+function PaletteShell({ testId, title, count, label, listRef, note, children }: PaletteShellProps) {
+  return (
+    <div
+      ref={listRef}
+      data-testid={testId}
+      className="absolute bottom-full left-0 z-30 mb-2 flex max-h-80 w-full flex-col overflow-hidden rounded-lg border border-border bg-popover shadow-xl"
+    >
+      <div className="flex items-center justify-between border-b border-border px-2.5 py-1.5">
+        <span className="text-2xs font-medium tracking-wide text-muted-foreground uppercase">
+          {title}
+        </span>
+        <span className="text-2xs text-muted-foreground">
+          {count} {count === 1 ? 'match' : 'matches'}
+        </span>
+      </div>
+      <div className="relative min-h-0">
+        <div className="max-h-64 overflow-y-auto">
+          <ul className="p-1 pb-2" aria-label={label}>
+            {children}
+          </ul>
+          {/* Sticky, so it masks the edge while scrolling and sits below the last row
+              (after the list's 8px bottom padding) at the end. */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none sticky bottom-0 h-6 bg-gradient-to-t from-popover to-transparent"
+          />
+        </div>
+      </div>
+      {note === undefined || note === null ? null : (
+        <p className="border-t border-border px-2.5 py-1.5 text-2xs text-muted-foreground">{note}</p>
+      )}
+      <div className="flex items-center gap-3 border-t border-border px-2.5 py-1.5 text-2xs text-muted-foreground">
+        <span className="flex items-center gap-1">
+          <Kbd className="h-4 min-w-4">↑</Kbd>
+          <Kbd className="h-4 min-w-4">↓</Kbd>
+          navigate
+        </span>
+        <span className="flex items-center gap-1">
+          <Kbd className="h-4 min-w-4">↵</Kbd>
+          insert
+        </span>
+        <span className="flex items-center gap-1">
+          <Kbd className="h-4 min-w-4">esc</Kbd>
+          close
+        </span>
       </div>
     </div>
   );

@@ -6,27 +6,22 @@ import {
   ReasoningEffortSchema,
   SettingsPatchSchema,
   type BrainEntry,
+  type ExtraToolName,
+  type ExtraToolResult,
+  type ExtraToolRunner,
   type McpServer,
   type ModelCapabilities,
+  type ProviderView,
   type ServerEvent,
   type Settings,
 } from '@tuffcode/contracts';
 import { z } from 'zod';
 import type { MemorySearchInput, MemorySearchResult } from '../brain/search.js';
 import type { Repos, UpsertBrainInput } from '../db/repos/index.js';
+import { McpTransportError } from '../mcp/client.js';
 import type { McpService } from '../mcp/service.js';
 import type { ProvidersService, ProvidersUpsertInput } from '../providers/service.js';
-
-/**
- * The server-side extra tools, D47 to D49. The adapter harness calls `run` for the
- * `mcp`, `memory` and `config` tools; every failure comes back as a short string so a
- * bad tool call never kills the turn.
- */
-export type ExtraToolRunner = (
-  name: string,
-  args: Record<string, unknown>,
-  ctx: { cwd: string; threadId?: string },
-) => Promise<string>;
+import { parseWebSearchArgs, type WebSearchInput } from './search/tool.js';
 
 /** Settings the agent may change through the `config` tool, D48. */
 export const SETTINGS_ALLOWLIST = [
@@ -42,6 +37,19 @@ export const SETTINGS_ALLOWLIST = [
 ] as const;
 
 type AllowedSettingKey = (typeof SETTINGS_ALLOWLIST)[number];
+
+/**
+ * Every action the `config` tool understands. `list` reads only, so it never asks; the
+ * other four write and follow the permission ladder. An unknown action reports this
+ * list instead of a permission error, so the model does not hunt for the wrong cause.
+ */
+export const CONFIG_ACTIONS = [
+  'list',
+  'provider.add',
+  'provider.model.add',
+  'mcp.add',
+  'settings.set',
+] as const;
 
 export interface ExtraToolBrain {
   search(input: MemorySearchInput): MemorySearchResult;
@@ -60,6 +68,10 @@ export interface ExtraToolDeps {
   skills?: { read(projectId: string, name: string): string };
   /** Fetches one URL as readable text for `web_fetch`. */
   webFetch?: (url: string, maxChars: number) => Promise<string>;
+  /** Reads language server diagnostics for `diagnostics`; absent leaves it unavailable. */
+  diagnostics?: (input: { cwd: string; path?: string }) => Promise<string>;
+  /** Runs one formatted search for `web_search`; absent keeps the tool unavailable. */
+  webSearch?: (input: WebSearchInput) => Promise<string>;
   /** Broadcasts a server event after a config write; absent keeps writes silent. */
   emit?: (event: ServerEvent) => void;
 }
@@ -74,6 +86,10 @@ const SECRET_ENV_KEY = /(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i;
 
 function failure(error: unknown): string {
   return error instanceof Error ? error.message : 'request failed';
+}
+
+function ok(output: string): ExtraToolResult {
+  return { output, isError: false };
 }
 
 function isAllowedSetting(key: string): key is AllowedSettingKey {
@@ -119,7 +135,9 @@ function parseCapabilities(value: unknown): ModelCapabilities | undefined {
   if (value === undefined) return undefined;
   const parsed = ModelCapabilitiesSchema.partial().safeParse(jsonValue(value, 'capabilities'));
   if (!parsed.success) {
-    throw new Error('capabilities must be an object with tools, vision, reasoning, reasoningEfforts');
+    throw new Error(
+      'capabilities must be an object with tools, vision, reasoning, reasoningEfforts',
+    );
   }
   return {
     tools: parsed.data.tools ?? false,
@@ -165,6 +183,12 @@ function oneLine(text: string): string {
   return text.split('\n')[0]?.trim() ?? '';
 }
 
+/**
+ * The server-side extra tools, D47 to D49. The adapter harness calls `run` for the
+ * `mcp`, `memory` and `config` tools. A failure comes back as a short result with
+ * `isError`, so the model reads it as a failed call and the turn keeps running; a
+ * transport failure is marked retryable for the harness.
+ */
 export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } {
   /** The thread worktree wins over the project root so memory follows the checkout. */
   function resolveScope(cwd: string, threadId?: string): { projectId?: string; threadId?: string } {
@@ -188,19 +212,19 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
   async function mcpList(): Promise<string> {
     const servers = deps.repos.mcp.list();
     if (servers.length === 0) return 'No MCP servers configured.';
-    const lines: string[] = [];
+    const lines: string[] = ['Call a tool with action call, server set to the bracketed id.'];
     for (const server of servers) {
       if (!server.enabled) {
-        lines.push(`${server.label} (${server.id}): disabled`);
+        lines.push(`${server.label} [${server.id}]: disabled`);
         continue;
       }
       try {
         const tools = await deps.mcp.listTools(server.id);
         if (tools.length === 0) {
-          lines.push(`${server.label} (${server.id}): no tools`);
+          lines.push(`${server.label} [${server.id}]: no tools`);
           continue;
         }
-        lines.push(`${server.label} (${server.id}):`);
+        lines.push(`${server.label} [${server.id}]:`);
         for (const tool of tools) {
           const description = oneLine(tool.description);
           lines.push(
@@ -208,14 +232,34 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
           );
         }
       } catch (error) {
-        lines.push(`${server.label} (${server.id}): unavailable - ${failure(error)}`);
+        lines.push(`${server.label} [${server.id}]: unavailable - ${failure(error)}`);
       }
     }
     return lines.join('\n');
   }
 
-  async function mcpCall(args: Record<string, unknown>): Promise<string> {
-    const server = requireString(args, 'server');
+  /**
+   * The id from `mcp list` is what a call should name, but a model that copies the
+   * label instead still reaches the right server when exactly one carries that label.
+   */
+  function resolveMcpServer(requested: string): McpServer {
+    const servers = deps.repos.mcp.list();
+    const byId = servers.find((server) => server.id === requested);
+    if (byId !== undefined) return byId;
+    const wanted = requested.trim().toLowerCase();
+    const matches = servers.filter((server) => server.label.trim().toLowerCase() === wanted);
+    if (matches.length === 1 && matches[0] !== undefined) return matches[0];
+    const known = servers.map((server) => `${server.label} [${server.id}]`).join(', ');
+    if (matches.length > 1) {
+      throw new Error(
+        `MCP server label is ambiguous: ${requested}. Use the bracketed id: ${known}`,
+      );
+    }
+    throw new Error(`MCP server not found: ${requested}. Known servers: ${known}`);
+  }
+
+  async function mcpCall(args: Record<string, unknown>): Promise<ExtraToolResult> {
+    const server = resolveMcpServer(requireString(args, 'server'));
     const tool = requireString(args, 'tool');
     let toolArgs: Record<string, unknown> = {};
     const raw = args['arguments'];
@@ -224,7 +268,8 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
       if (!parsed.success) throw new Error('arguments must be a JSON object');
       toolArgs = parsed.data;
     }
-    return deps.mcp.callTool(server, tool, toolArgs);
+    const result = await deps.mcp.callTool(server.id, tool, toolArgs);
+    return { output: result.text, isError: result.isError };
   }
 
   function memorySearch(args: Record<string, unknown>, cwd: string, threadId?: string): string {
@@ -447,9 +492,80 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
     return key;
   }
 
+  /** Compact model list: stored rows first, then config seeds; never a credential. */
+  function providerModels(provider: ProviderView): string {
+    const entries: { id: string; isDefault: boolean }[] = [];
+    const seen = new Set<string>();
+    for (const model of deps.repos.providers.listModels(provider.id)) {
+      seen.add(model.modelId);
+      entries.push({ id: model.modelId, isDefault: model.isDefault });
+    }
+    const configured = provider.config['models'];
+    if (Array.isArray(configured)) {
+      for (const entry of configured) {
+        const parsed = ConfigModelSchema.safeParse(entry);
+        if (!parsed.success) continue;
+        const id = parsed.data['id'];
+        if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+        seen.add(id);
+        entries.push({ id, isDefault: parsed.data['isDefault'] === true });
+      }
+    }
+    if (entries.length === 0) {
+      const single = provider.config['model'];
+      if (typeof single === 'string' && single.length > 0) {
+        entries.push({ id: single, isDefault: true });
+      }
+    }
+    if (entries.length === 0) return 'none';
+    return entries
+      .map((entry) => (entry.isDefault ? `${entry.id} (default)` : entry.id))
+      .join(', ');
+  }
+
+  /**
+   * What exists before a write. Only ids, labels, kinds, transports, enabled state and
+   * model ids are printed: config can hold a base URL and env can hold plain values, so
+   * neither is echoed, and a stored secret never leaves the bridge.
+   */
+  function configList(): string {
+    const providers = deps.repos.providers.list();
+    const servers = deps.repos.mcp.list();
+    const lines: string[] = [];
+    if (providers.length === 0) {
+      lines.push('No providers configured.');
+    } else {
+      lines.push('Providers:');
+      for (const provider of providers) {
+        const state = provider.enabled ? '' : ', disabled';
+        lines.push(
+          `  ${provider.id}: ${provider.label} [${provider.kind}]${state} models: ${providerModels(provider)}`,
+        );
+      }
+    }
+    if (servers.length === 0) {
+      lines.push('No MCP servers configured.');
+    } else {
+      lines.push('MCP servers:');
+      for (const server of servers) {
+        lines.push(
+          `  ${server.id}: ${server.label} [${server.transport}] ${server.enabled ? 'enabled' : 'disabled'}`,
+        );
+      }
+    }
+    return lines.join('\n');
+  }
+
   async function configAction(args: Record<string, unknown>): Promise<string> {
     const action = requireString(args, 'action');
+    if (!(CONFIG_ACTIONS as readonly string[]).includes(action)) {
+      throw new Error(
+        `unknown config action: ${action} (valid actions: ${CONFIG_ACTIONS.join(', ')})`,
+      );
+    }
     switch (action) {
+      case 'list':
+        return configList();
       case 'provider.add':
         return providerAdd(args);
       case 'provider.model.add':
@@ -459,44 +575,61 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
       case 'settings.set':
         return settingsSet(args);
       default:
-        throw new Error(`unknown config action: ${action}`);
+        throw new Error(
+          `unknown config action: ${action} (valid actions: ${CONFIG_ACTIONS.join(', ')})`,
+        );
     }
   }
 
   return {
-    run: async (name, args, ctx) => {
+    run: async (name: ExtraToolName, args, ctx): Promise<ExtraToolResult> => {
       try {
         switch (name) {
           case 'mcp': {
             const action = requireString(args, 'action');
-            if (action === 'list') return await mcpList();
+            if (action === 'list') return ok(await mcpList());
             if (action === 'call') return await mcpCall(args);
-            throw new Error(`unknown mcp action: ${action}`);
+            throw new Error(`unknown mcp action: ${action} (use list or call)`);
           }
           case 'memory': {
             const action = requireString(args, 'action');
-            if (action === 'search') return memorySearch(args, ctx.cwd, ctx.threadId);
-            if (action === 'add') return memoryAdd(args, ctx.cwd, ctx.threadId);
+            if (action === 'search') return ok(memorySearch(args, ctx.cwd, ctx.threadId));
+            if (action === 'add') return ok(memoryAdd(args, ctx.cwd, ctx.threadId));
             throw new Error(`unknown memory action: ${action}`);
           }
           case 'config': {
             const result = await configAction(args);
-            // A config write can change what the palette lists; re-list on the next open.
-            emitDiscovery();
-            return result;
+            // A config write can change what the palette lists; a read must stay quiet.
+            if (String(args['action'] ?? '').trim() !== 'list') emitDiscovery();
+            return ok(result);
           }
           case 'todo': {
             if (deps.todos === undefined) throw new Error('the todo tool is unavailable');
             const scope = resolveScope(ctx.cwd, ctx.threadId);
             if (scope.threadId === undefined) throw new Error('no thread owns this turn');
-            return deps.todos.applyToolCall(scope.threadId, args);
+            return ok(deps.todos.applyToolCall(scope.threadId, args));
           }
           case 'skill': {
             if (deps.skills === undefined) throw new Error('the skill tool is unavailable');
-            const name = requireString(args, 'name');
+            const skill = requireString(args, 'name');
             const scope = resolveScope(ctx.cwd, ctx.threadId);
             if (scope.projectId === undefined) throw new Error('no project owns this turn');
-            return deps.skills.read(scope.projectId, name);
+            return ok(deps.skills.read(scope.projectId, skill));
+          }
+          case 'diagnostics': {
+            if (deps.diagnostics === undefined) {
+              throw new Error('the diagnostics tool is unavailable');
+            }
+            const requested = args['path'];
+            if (requested !== undefined && typeof requested !== 'string') {
+              throw new Error('path must be a string');
+            }
+            return ok(
+              await deps.diagnostics({
+                cwd: ctx.cwd,
+                ...(requested === undefined ? {} : { path: requested }),
+              }),
+            );
           }
           case 'web_fetch': {
             if (deps.webFetch === undefined) throw new Error('web_fetch is unavailable');
@@ -506,13 +639,21 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
               typeof requested === 'number' && Number.isFinite(requested)
                 ? Math.min(64000, Math.max(500, Math.floor(requested)))
                 : 20000;
-            return await deps.webFetch(url, maxChars);
+            return ok(await deps.webFetch(url, maxChars));
+          }
+          case 'web_search': {
+            if (deps.webSearch === undefined) throw new Error('web_search is unavailable');
+            return ok(await deps.webSearch(parseWebSearchArgs(args)));
           }
           default:
-            throw new Error(`unknown tool: ${name}`);
+            throw new Error(`unknown tool: ${String(name)}`);
         }
       } catch (error) {
-        return failure(error);
+        return {
+          output: failure(error),
+          isError: true,
+          ...(error instanceof McpTransportError ? { retryable: true } : {}),
+        };
       }
     },
   };

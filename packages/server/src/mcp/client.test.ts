@@ -1,10 +1,16 @@
+import type * as NodeChildProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { McpServer } from '@tuffcode/contracts';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MCP_CLIENT_VERSION,
   MCP_PROTOCOL_VERSION,
   MCP_RESULT_LIMIT,
+  McpLineTooLongError,
+  McpTransportError,
   createMcpClient,
   type McpChild,
   type McpSpawnOptions,
@@ -85,6 +91,42 @@ function treeKillFake(): TreeKillFake {
     },
   };
   return fake;
+}
+
+// A real grandchild is reaped by the OS on the platform clock, so poll the real pid;
+// fake timers cannot drive another process.
+function delay(ms: number): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  setTimeout(resolve, ms);
+  return promise;
+}
+
+async function readPid(path: string): Promise<number> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      const pid = Number.parseInt(readFileSync(path, 'utf8').trim(), 10);
+      if (Number.isInteger(pid)) return pid;
+    } catch {
+      // The shell has not written the pid yet.
+    }
+    if (Date.now() >= deadline) throw new Error(`no pid written to ${path}`);
+    await delay(25);
+  }
+}
+
+async function expectGone(pid: number): Promise<void> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      throw error;
+    }
+    if (Date.now() >= deadline) throw new Error(`process ${String(pid)} is still alive`);
+    await delay(25);
+  }
 }
 
 function respond(fake: FakeChild, message: Record<string, unknown>, result: unknown): void {
@@ -189,6 +231,58 @@ describe('MCP stdio client', () => {
     await client.close();
   });
 
+  it('follows nextCursor to the last page so every tool is listed', async () => {
+    const { fake, child } = fakeChild((message, target) => {
+      if (initializer(target, message)) return;
+      if (message['method'] === 'tools/list') {
+        const cursor = (message['params'] as Record<string, unknown> | undefined)?.['cursor'];
+        if (cursor === undefined) {
+          respond(target, message, { tools: [{ name: 'alpha' }], nextCursor: 'page-2' });
+          return;
+        }
+        respond(target, message, { tools: [{ name: 'tools/beta' }, { name: 'gamma' }] });
+      }
+    });
+    const client = createMcpClient(server(), { spawnFn: () => child });
+
+    const tools = await client.listTools();
+
+    expect(tools.map((tool) => tool.name)).toEqual(['alpha', 'tools/beta', 'gamma']);
+    expect(fake.writes.map((write) => write['params'])).toEqual([{}, { cursor: 'page-2' }]);
+    await client.close();
+  });
+
+  it('keeps the MCP isError flag and serializes structuredContent', async () => {
+    let reply: Record<string, unknown> = {
+      content: [{ type: 'text', text: 'permission denied by server' }],
+      isError: true,
+    };
+    const { child } = fakeChild((message, target) => {
+      if (initializer(target, message)) return;
+      if (message['method'] === 'tools/call') respond(target, message, reply);
+    });
+    const client = createMcpClient(server(), { spawnFn: () => child });
+
+    const failed = await client.callTool('write_file', {});
+    expect(failed).toEqual({ text: 'permission denied by server', isError: true });
+
+    reply = { structuredContent: { rows: 2 } };
+    const structured = await client.callTool('count', {});
+    expect(structured).toEqual({ text: '{"rows":2}', isError: false });
+    await client.close();
+  });
+
+  it('classifies a timeout as a transport error', async () => {
+    const { child } = fakeChild((message, target) => {
+      if (initializer(target, message)) return;
+      // tools/list is never answered, so the request timer fires.
+    });
+    const client = createMcpClient(server(), { spawnFn: () => child, timeoutMs: 20 });
+
+    await expect(client.listTools()).rejects.toBeInstanceOf(McpTransportError);
+    await client.close();
+  });
+
   it('joins text content, stringifies other content and caps the result', async () => {
     let reply = [
       { type: 'text', text: 'hello' },
@@ -201,8 +295,9 @@ describe('MCP stdio client', () => {
     });
     const client = createMcpClient(server(), { spawnFn: () => child });
 
-    const text = await client.callTool('read_file', { path: 'src' });
-    expect(text).toBe('hello{"type":"image","data":{"mimeType":"image/png"}} world');
+    const result = await client.callTool('read_file', { path: 'src' });
+    expect(result.text).toBe('hello{"type":"image","data":{"mimeType":"image/png"}} world');
+    expect(result.isError).toBe(false);
     expect(fake.writes[0]).toMatchObject({
       method: 'tools/call',
       params: { name: 'read_file', arguments: { path: 'src' } },
@@ -210,7 +305,7 @@ describe('MCP stdio client', () => {
 
     reply = [{ type: 'text', text: 'x'.repeat(MCP_RESULT_LIMIT + 5_000) }];
     const capped = await client.callTool('dump', {});
-    expect(capped).toHaveLength(MCP_RESULT_LIMIT);
+    expect(capped.text).toHaveLength(MCP_RESULT_LIMIT);
     await client.close();
   });
 
@@ -295,7 +390,10 @@ describe('MCP stdio client', () => {
     });
     const client = createMcpClient(server(), { spawnFn: () => child });
 
-    await expect(client.listTools()).rejects.toThrow(tooLong);
+    const first = client.listTools();
+    // A deterministic oversized line is not a transport failure, so it is not retried.
+    await expect(first).rejects.toBeInstanceOf(McpLineTooLongError);
+    await expect(first).rejects.not.toBeInstanceOf(McpTransportError);
     await expect(client.listTools()).rejects.toThrow(tooLong);
     await expect(client.listTools()).resolves.toEqual([
       { name: 'recovered', description: '', inputSchema: {} },
@@ -316,18 +414,24 @@ describe('MCP stdio client', () => {
     expect(spawnControl.calls).toContainEqual({
       command: 'taskkill',
       args: ['/pid', '4242', '/T', '/F'],
-      options: { windowsHide: true },
+      options: { windowsHide: true, stdio: 'ignore' },
     });
     expect(fake.killCalls).toBe(0);
     expect(treeKill.unrefs).toBe(1);
   });
 
-  it('falls back to a plain kill off win32 or without a pid', async () => {
+  it('kills the process group off win32 and falls back to a direct kill without a pid', async () => {
     const offWindows = fakeChild();
     offWindows.child.pid = 4242;
     spawnControl.child = offWindows.child;
-    const linuxClient = createMcpClient(server(), { platform: 'linux' });
-    await linuxClient.close();
+    const groupKill = vi.spyOn(process, 'kill').mockReturnValue(true);
+    try {
+      const linuxClient = createMcpClient(server(), { platform: 'linux' });
+      await linuxClient.close();
+      expect(groupKill).toHaveBeenCalledWith(-4242, 'SIGKILL');
+    } finally {
+      groupKill.mockRestore();
+    }
     expect(offWindows.fake.killCalls).toBe(1);
     expect(spawnControl.calls.some((call) => call.command === 'taskkill')).toBe(false);
 
@@ -337,5 +441,44 @@ describe('MCP stdio client', () => {
     await windowsClient.close();
     expect(noPid.fake.killCalls).toBe(1);
     expect(spawnControl.calls.some((call) => call.command === 'taskkill')).toBe(false);
+  });
+
+  it.runIf(process.platform !== 'win32')('kills a real server grandchild on close', async () => {
+    // The module mock above replaces spawn for the client, so reach the real one to
+    // start a stand-in server that leaves a background sleep behind.
+    const actual = await vi.importActual<typeof NodeChildProcess>('node:child_process');
+    const dir = mkdtempSync(join(tmpdir(), 'tuffcode-mcp-'));
+    const pidFile = join(dir, 'pid');
+    const children: NodeChildProcess.ChildProcess[] = [];
+    const client = createMcpClient(
+      server({
+        command: '/bin/sh',
+        args: ['-c', `sleep 300 & echo $! > ${JSON.stringify(pidFile)}; wait`],
+      }),
+      {
+        spawnFn: (command, args, options) => {
+          const child = actual.spawn(command, [...args], options);
+          child.stdin?.on('error', () => undefined);
+          children.push(child);
+          return child as unknown as McpChild;
+        },
+      },
+    );
+    try {
+      const grandchild = await readPid(pidFile);
+      await client.close();
+      await expectGone(grandchild);
+    } finally {
+      for (const child of children) {
+        if (child.exitCode === null && child.pid !== undefined) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            // Already gone.
+          }
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
