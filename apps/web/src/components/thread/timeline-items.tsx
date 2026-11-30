@@ -16,7 +16,10 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { createContext, useContext, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useState, type ReactNode } from 'react';
+import { toast } from 'sonner';
+import { useRpc } from '../../rpc/rpc-context';
+import { useAppStore } from '../../store/app-store';
 import {
   ASSISTANT_MESSAGE_MENU,
   USER_MESSAGE_HOVER,
@@ -26,6 +29,7 @@ import {
 } from '../actions';
 import { useActionPorts } from '../menu/action-context';
 import { useContextMenuTrigger } from '../menu/Menu';
+import { SubagentGroupRow, SubagentRow } from '../subagents/SubagentRows';
 import { type AssistantItem, type NoticeItem, type ToolItem, type UserItem } from './grouping';
 import { MessageActions } from './message-actions';
 import {
@@ -43,6 +47,8 @@ import {
   type ProseBlock,
   type ReasoningBlock,
   type StepsBlock,
+  type SubagentBlock,
+  type SubagentGroupBlock,
   type TimelineBlock,
   type ToolDiffLine,
   type ToolGroupBlock,
@@ -877,5 +883,49 @@ export function NoticeRow({ item }: { item: NoticeItem }) {
       <Icon aria-hidden="true" strokeWidth={1.75} className="mt-0.5 size-3.5 shrink-0" />
       <span className="min-w-0 break-words">{item.text}</span>
     </div>
+  );
+}
+
+/** The store and server actions one child row needs, wired once for both rows. */
+function useSubagentActions(): {
+  open(childId: string): void;
+  stop(childId: string): void;
+} {
+  const openSubagent = useAppStore((state) => state.openSubagent);
+  const rpc = useRpc();
+
+  const stop = useCallback(
+    (childId: string) => {
+      void rpc.request('subagents.cancel', { childId }).catch((error: unknown) => {
+        toast.error(error instanceof Error ? error.message : 'Could not stop the subagent.');
+      });
+    },
+    [rpc],
+  );
+
+  return { open: openSubagent, stop };
+}
+
+/** One settled child, rendered where the parent turn spawned it. */
+export function SubagentRowBlock({ block }: { block: SubagentBlock }) {
+  const actions = useSubagentActions();
+  return <SubagentRow child={block.item} onOpen={actions.open} onStop={actions.stop} />;
+}
+
+/**
+ * Every live child behind one row. Expansion rides the timeline's controlled map,
+ * so a row that scrolls out of the virtualizer window keeps its open state.
+ */
+export function SubagentGroupRowBlock({ block }: { block: SubagentGroupBlock }) {
+  const [open, toggle] = useExpansion(block.key);
+  const actions = useSubagentActions();
+  return (
+    <SubagentGroupRow
+      children={block.children}
+      open={open}
+      onToggle={toggle}
+      onOpen={actions.open}
+      onStop={actions.stop}
+    />
   );
 }

@@ -18,7 +18,7 @@ export interface CommandHandlerDeps {
   /** Absent when the slice is not wired; the matching commands report unavailable. */
   council?: Council;
   subagents?: Subagents;
-  runner?: Pick<Runner, 'disposeThread'>;
+  runner?: Pick<Runner, 'disposeThread' | 'serverToolsFor'>;
   /** Cleared and re-warmed by `/reload`; absent skips the connector section. */
   mcp?: Pick<McpService, 'invalidate'>;
 }

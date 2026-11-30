@@ -30,7 +30,10 @@ const IMPLEMENTED = [
   'comments.list',
   'comments.resolve',
   'diagnostics.export',
+  'diff.applyHunks',
   'diff.get',
+  'diff.hunks',
+  'git.checks',
   'git.commit',
   'git.pr',
   'git.push',
@@ -49,6 +52,7 @@ const IMPLEMENTED = [
   'providers.remove',
   'providers.test',
   'providers.upsert',
+  'remote.interfaces',
   'settings.get',
   'settings.set',
   'skills.list',
@@ -346,6 +350,7 @@ describe('rpc registry', () => {
       id: 'sess_rpc',
       providerId: 'prv_test',
       capabilities: { tools: true, approvals: true, resume: false, models: false },
+      serverTools: { subagent: true, extra: true, todo: true, skill: true, webFetch: true, mcp: true },
       send: () => ({
         [Symbol.asyncIterator]: () => ({
           next: async () => {

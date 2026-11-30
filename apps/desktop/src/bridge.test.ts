@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   attachSecretBridge,
+  createRetainer,
   deliverNotification,
   handleChildMessage,
   isExternalUrl,
@@ -44,6 +45,8 @@ function createChild(): { child: SecretBridgeChild; messages: unknown[] } {
 
 interface StoreOptions {
   available?: boolean;
+  backend?: string;
+  unavailableError?: string;
   failGet?: Error;
   failSet?: Error;
 }
@@ -51,6 +54,15 @@ interface StoreOptions {
 function createStore(initial: Record<string, string> = {}, options: StoreOptions = {}) {
   const values = new Map(Object.entries(initial));
   const store: SecretStore = {
+    status: () => ({
+      available: options.available ?? true,
+      backend: options.backend ?? 'gnome_libsecret',
+      error:
+        options.available === false
+          ? (options.unavailableError ??
+            'The secret backend cannot encrypt secrets. Start and unlock a keyring, then restart Tuffcode.')
+          : null,
+    }),
     available: () => options.available ?? true,
     read: () => Object.fromEntries(values),
     write: () => undefined,
@@ -162,9 +174,14 @@ describe('handleChildMessage', () => {
     expect(calls).toHaveLength(3);
   });
 
-  it('refuses reads and writes when OS encryption is unavailable', () => {
+  it('refuses reads and writes when the secret backend is unavailable', () => {
+    const unavailable =
+      'The secret backend is "basic_text", which does not protect secrets. Start and unlock a keyring (gnome-keyring or KWallet), then restart Tuffcode.';
     const { child, messages } = createChild();
-    const { store, values } = createStore({ openai: 'sk-test' }, { available: false });
+    const { store, values } = createStore(
+      { openai: 'sk-test' },
+      { available: false, backend: 'basic_text', unavailableError: unavailable },
+    );
 
     const getReply = handleChildMessage(
       child,
@@ -179,7 +196,8 @@ describe('handleChildMessage', () => {
 
     expect(getReply).toMatchObject({ id: 'r9', ok: false });
     expect(setReply).toMatchObject({ id: 'r10', ok: false });
-    expect(getReply).toHaveProperty('error', expect.stringMatching(/encryption is unavailable/i));
+    expect(getReply).toHaveProperty('error', unavailable);
+    expect(setReply).toHaveProperty('error', unavailable);
     expect(values).toEqual(new Map([['openai', 'sk-test']]));
     expect(messages).toEqual([getReply, setReply]);
   });
@@ -322,15 +340,16 @@ describe('round 5 notification delivery', () => {
     });
   });
 
-  it('returns supported and shown when the OS accepted the test notification', () => {
+  it('returns supported and shown when the daemon confirms the notification', async () => {
     const shown: { options: NotificationShowOptions; route: string | undefined }[] = [];
     const delivery: NotificationDelivery = {
       isSupported: () => true,
-      show: (options, route) => {
+      show: async (options, route) => {
         shown.push({ options, route });
+        return { shown: true };
       },
     };
-    const result = deliverNotification(
+    const result = await deliverNotification(
       {
         title: 'Test notification',
         body: 'Tuffcode notifications are working.',
@@ -352,13 +371,13 @@ describe('round 5 notification delivery', () => {
     ]);
   });
 
-  it('reports an unsupported system and a failed show without claiming a banner', () => {
+  it('reports an unsupported system, a daemon failure and a thrown show', async () => {
     expect(
-      deliverNotification(
+      await deliverNotification(
         { title: 'Test notification', body: 'hi' },
         {
           isSupported: () => false,
-          show: () => {
+          show: async () => {
             throw new Error('show must not run when unsupported');
           },
         },
@@ -366,15 +385,61 @@ describe('round 5 notification delivery', () => {
     ).toEqual({ supported: false, shown: false });
 
     expect(
-      deliverNotification(
+      await deliverNotification(
         { title: 'Test notification', body: 'hi' },
         {
           isSupported: () => true,
-          show: () => {
-            throw new Error('no toast surface');
+          show: async () => ({ shown: false, error: 'no notification daemon' }),
+        },
+      ),
+    ).toEqual({ supported: true, shown: false, error: 'no notification daemon' });
+
+    expect(
+      await deliverNotification(
+        { title: 'Test notification', body: 'hi' },
+        {
+          isSupported: () => true,
+          show: async () => {
+            throw new Error('daemon gone');
           },
         },
       ),
-    ).toEqual({ supported: true, shown: false, error: 'no toast surface' });
+    ).toEqual({ supported: true, shown: false, error: 'daemon gone' });
+
+    expect(
+      await deliverNotification(
+        { title: 'Test notification', body: 'hi' },
+        {
+          isSupported: () => true,
+          show: async () => ({ shown: false }),
+        },
+      ),
+    ).toEqual({ supported: true, shown: false });
+  });
+});
+
+describe('createRetainer', () => {
+  it('evicts the oldest entry and releases by id', () => {
+    const retainer = createRetainer<{ name: string }>(2);
+    const first = retainer.retain({ name: 'first' });
+    const second = retainer.retain({ name: 'second' });
+    expect(retainer.size()).toBe(2);
+
+    const third = retainer.retain({ name: 'third' });
+    expect(retainer.size()).toBe(2);
+
+    retainer.release(first);
+    expect(retainer.size()).toBe(2);
+
+    retainer.release(third);
+    expect(retainer.size()).toBe(1);
+
+    retainer.release(second);
+    expect(retainer.size()).toBe(0);
+  });
+
+  it('rejects a limit that cannot bound anything', () => {
+    expect(() => createRetainer(0)).toThrow(/positive integer/);
+    expect(() => createRetainer(-1)).toThrow(/positive integer/);
   });
 });

@@ -1,0 +1,18 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`Brave search provider > maps the recorded response and keeps the key out of the URL and results 1`] = `
+[
+  {
+    "date": "2026-11-20T10:00:00",
+    "snippet": "The Tuffcode desktop coding agent.",
+    "title": "Tuffcode on GitHub",
+    "url": "https://github.com/tuffcode-net/tuffcode",
+  },
+  {
+    "date": "2 days ago",
+    "snippet": "Install, configure and use Tuffcode.",
+    "title": "Tuffcode documentation",
+    "url": "https://tuffcode.example/docs",
+  },
+]
+`;
