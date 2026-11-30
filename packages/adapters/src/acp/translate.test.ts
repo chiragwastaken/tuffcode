@@ -11,6 +11,7 @@ import {
   choosePermissionOption,
   decidePermission,
   emptyTranslationState,
+  fileUrlForPath,
   mapStopReason,
   translatePermissionRequest,
   translateSessionUpdate,
@@ -316,5 +317,23 @@ describe('stop reasons and prompts', () => {
         text: '[Image attached: shot.png - this agent cannot receive images]',
       },
     ]);
+  });
+});
+describe('fileUrlForPath', () => {
+  it.each([
+    ['C:\\work\\a.txt', 'file:///C:/work/a.txt'],
+    ['C:/work/a.txt', 'file:///C:/work/a.txt'],
+    ['C:\\work\\a b#c%.txt', 'file:///C:/work/a%20b%23c%25.txt'],
+    ['\\\\server\\share\\n.txt', 'file://server/share/n.txt'],
+    ['\\\\server\\share\\dir with space\\n.txt', 'file://server/share/dir%20with%20space/n.txt'],
+    ['/srv/x/a b.txt', 'file:///srv/x/a%20b.txt'],
+    ['/srv/x/a#b%.txt', 'file:///srv/x/a%23b%25.txt'],
+  ] as [string, string][])('builds a file URL for %s', (path, expected) => {
+    expect(fileUrlForPath(path)).toBe(expected);
+  });
+
+  it('refuses a relative path instead of resolving it against the host cwd', () => {
+    expect(() => fileUrlForPath('work/a.txt')).toThrow(/relative path/);
+    expect(() => fileUrlForPath('C:work\\a.txt')).toThrow(/relative path/);
   });
 });
