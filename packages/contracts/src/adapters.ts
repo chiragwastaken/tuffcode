@@ -331,3 +331,36 @@ export class AdapterUnavailableError extends Error {
     this.hint = hint;
   }
 }
+
+/** One ref from the last browser snapshot, with the flags that make it risky. */
+export interface BrowserRefEntry {
+  ref: number;
+  role: string;
+  name: string;
+  submit: boolean;
+  password: boolean;
+  form: boolean;
+}
+
+/**
+ * The last browser snapshot's refs, shared by the server bridge (which fills it) and
+ * the synchronous tool classifier (which reads it). The app has one browser page, so
+ * the most recent snapshot describes the page every call acts on. A ref that is absent
+ * is treated as risky by the classifier: fail closed without an async round trip.
+ */
+const browserRefEntries = new Map<number, BrowserRefEntry>();
+
+export const browserRefRegistry = {
+  remember(entries: readonly BrowserRefEntry[]): void {
+    browserRefEntries.clear();
+    for (const entry of entries) browserRefEntries.set(entry.ref, entry);
+  },
+  risk(ref: number): 'safe' | 'risky' | 'unknown' {
+    const entry = browserRefEntries.get(ref);
+    if (entry === undefined) return 'unknown';
+    return entry.submit || entry.password || entry.form ? 'risky' : 'safe';
+  },
+  reset(): void {
+    browserRefEntries.clear();
+  },
+};

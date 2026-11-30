@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { glob as fsGlob, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, matchesGlob, relative, resolve } from 'node:path';
+import { browserRefRegistry } from '@tuffcode/contracts';
 import type {
   AdapterDeps,
   ExtraToolName,
@@ -222,6 +223,15 @@ export function isDestructiveCommand(command: string): boolean {
   return DESTRUCTIVE_COMMANDS.some((pattern) => pattern.test(command));
 }
 
+/** `@e1`, `e1`, `1` and the number 1 all name the same snapshot ref. */
+function browserRefNumber(value: unknown): number {
+  if (typeof value === 'number') return Number.isInteger(value) && value >= 1 ? value : 0;
+  if (typeof value !== 'string') return 0;
+  const match = /^@?e?(\d+)$/i.exec(value.trim());
+  if (match === null || match[1] === undefined) return 0;
+  return Number(match[1]);
+}
+
 /** Known actions per extra tool; anything else is refused rather than guessed at. */
 const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   mcp: ['list', 'call'],
@@ -232,7 +242,17 @@ const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   web_fetch: [],
   diagnostics: [],
   web_search: [],
-  browser: ['snapshot', 'console', 'requests', 'url'],
+  browser: [
+    'snapshot',
+    'console',
+    'requests',
+    'url',
+    'navigate',
+    'click',
+    'type',
+    'scroll',
+    'press',
+  ],
 };
 
 /** Tools without an `action` argument; their key argument names what they do. */
@@ -275,8 +295,24 @@ export function classifyExtraTool(
   // tool result, never a way around the permission ladder.
   const action = typeof args.action === 'string' ? args.action.trim() : '';
   if (name === 'browser') {
-    // Every browser action only reads the page, so no mode needs to ask.
-    return EXTRA_TOOL_ACTIONS.browser.includes(action) ? 'allow' : 'deny';
+    if (!EXTRA_TOOL_ACTIONS.browser.includes(action)) return 'deny';
+    // Reading the page changes nothing, so no mode asks.
+    if (action === 'snapshot' || action === 'console' || action === 'requests' || action === 'url') {
+      return 'allow';
+    }
+    if (action === 'navigate') {
+      if (mode === 'read-only') return 'deny';
+      return mode === 'full-auto' ? 'allow' : 'approve';
+    }
+    if (mode === 'read-only') return 'deny';
+    // An interaction that could submit a form or fill a credential always asks, in
+    // every mode including full-auto: that is the prompt-injection mitigation.
+    if (args['submit'] === true) return 'approve';
+    // The ref risk comes from the last snapshot. An unknown ref (stale, or never
+    // snapshotted on this page) fails closed and asks rather than guessing.
+    const ref = browserRefNumber(args['ref']);
+    if (browserRefRegistry.risk(ref) !== 'safe') return 'approve';
+    return mode === 'full-auto' ? 'allow' : 'approve';
   }
   if (ACTIONLESS_EXTRA_TOOLS[name] !== true && !EXTRA_TOOL_ACTIONS[name].includes(action)) {
     return 'deny';

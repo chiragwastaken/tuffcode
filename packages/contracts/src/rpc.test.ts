@@ -920,6 +920,11 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
     params: { entry: connectorEntry },
     result: { ...mcpServer, transport: 'http', command: '', url: 'https://mcp.example.com/mcp' },
   },
+  'browser.get': { params: { threadId: 'thr_1' }, result: { takeover: false } },
+  'browser.takeover': {
+    params: { threadId: 'thr_1', active: true },
+    result: { takeover: true },
+  },
   'diagnostics.export': {
     params: {},
     result: { path: 'C:/Users/Hp/AppData/Local/Tuffcode/logs/diagnostics.zip' },
@@ -941,6 +946,8 @@ const expectedMethods: RpcMethod[] = [
   'brain.preview',
   'brain.reset',
   'brain.upsert',
+  'browser.get',
+  'browser.takeover',
   'checkpoints.create',
   'checkpoints.list',
   'checkpoints.revert',

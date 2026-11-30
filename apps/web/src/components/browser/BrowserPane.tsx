@@ -1,5 +1,5 @@
-import { EmptyState, IconButton, Input, buttonVariants } from '@tuffcode/ui';
-import { ArrowLeft, ArrowRight, ExternalLink, Globe, RotateCw, Wrench } from 'lucide-react';
+import { Button, EmptyState, IconButton, Input, buttonVariants } from '@tuffcode/ui';
+import { ArrowLeft, ArrowRight, ExternalLink, Globe, Hand, RotateCw, Wrench } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useRpc } from '../../rpc/rpc-context';
 import { useAppStore } from '../../store/app-store';
@@ -48,6 +48,12 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
   // The native view needs the desktop bridge surface; a browser tab and a paired phone
   // have none, so they keep the iframe (see browser-mode.ts).
   const view = browserPaneMode(window.tuffcode) === 'view' ? window.tuffcode?.browserView : undefined;
+  const rpc = useRpc();
+  const takeover = useAppStore((state) => state.browserTakeover);
+  const threadId = useAppStore((state) => state.activeThreadId);
+  const connected = useAppStore((state) => state.connection === 'open');
+  const [leaseBusy, setLeaseBusy] = useState(false);
+  const [leaseKnown, setLeaseKnown] = useState(false);
   const [history, setHistory] = useState<string[]>(() =>
     initialUrl === undefined ? [] : [initialUrl],
   );
@@ -58,9 +64,52 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
   const [approval, setApproval] = useState<BrowserApprovalRequest | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const leaseRef = useRef(false);
+  leaseRef.current = takeover;
+
+  const setLease = useCallback(
+    async (active: boolean) => {
+      if (threadId === null) return;
+      setLeaseBusy(true);
+      try {
+        await rpc.request('browser.takeover', { threadId, active });
+      } finally {
+        setLeaseBusy(false);
+      }
+    },
+    [rpc, threadId],
+  );
+
+  // The lease is server state: after a renderer reload the event is gone, so read it.
+  // Re-read when the socket reconnects; a failed read keeps the buttons pending.
+  useEffect(() => {
+    if (threadId === null || !connected) return;
+    let disposed = false;
+    void rpc.request('browser.get', { threadId }).then(
+      (state) => {
+        if (disposed) return;
+        useAppStore.getState().setBrowserTakeover(state.takeover);
+        setLeaseKnown(true);
+      },
+      () => {
+        if (!disposed) setLeaseKnown(false);
+      },
+    );
+    return () => {
+      disposed = true;
+    };
+  }, [rpc, threadId, connected]);
+
+  // Closing the pane gives the page back, so a later agent call is not refused forever.
+  useEffect(
+    () => () => {
+      if (!leaseRef.current || threadId === null) return;
+      void rpc.request('browser.takeover', { threadId, active: false }).catch(() => undefined);
+    },
+    [rpc, threadId],
+  );
   const current = index >= 0 ? (history[index] ?? null) : null;
   const settings = useAppStore((state) => state.settings);
-  const rpc = useRpc();
 
   const navigate = useCallback(
     (raw: string) => {
@@ -243,6 +292,16 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
             onClick={() => view.openDevTools()}
           />
         )}
+        <Button
+          variant="ghost"
+          size="sm"
+          data-testid="browser-takeover"
+          disabled={leaseBusy || threadId === null || !leaseKnown}
+          onClick={() => void setLease(!takeover)}
+        >
+          <Hand className="mr-1 size-3" />
+          {!leaseKnown ? 'Checking…' : takeover ? 'Release' : 'Take over'}
+        </Button>
         <IconButton
           icon={ExternalLink}
           label="Open in your browser"
@@ -253,6 +312,11 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
           }}
         />
       </form>
+      {takeover ? (
+        <p data-testid="browser-taken-over" className="px-3 py-1 text-2xs text-warning-foreground">
+          You own the page. The agent cannot act until you release it.
+        </p>
+      ) : null}
       {error !== null ? <p className="px-3 py-1 text-2xs text-error-foreground">{error}</p> : null}
       {denial !== null ? (
         <p data-testid="browser-denied" className="px-3 py-1 text-2xs text-warning-foreground">

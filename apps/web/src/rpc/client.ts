@@ -84,6 +84,7 @@ export interface EventSink {
     setTodos(threadId: string, phases: TodoPhase[]): void;
     setPlugins(plugins: InstalledPlugin[]): void;
     setDiagnostics(threadId: string, files: DiagnosticsFileSummary[]): void;
+    setBrowserTakeover(active: boolean): void;
   };
 }
 
@@ -340,6 +341,9 @@ export function createRpcClient(options: RpcClientOptions): RpcClient {
         break;
       case 'diagnostics.updated':
         state.setDiagnostics(event.payload.threadId, event.payload.files);
+        break;
+      case 'browser.takeover':
+        state.setBrowserTakeover(event.payload.active);
         break;
       default:
         break;

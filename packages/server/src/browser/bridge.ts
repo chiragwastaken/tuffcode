@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { browserRefRegistry } from '@tuffcode/contracts';
 import { newId } from '@tuffcode/shared';
 import { unwrapPortMessage } from '../ipc.js';
 
@@ -32,6 +33,10 @@ export type BrowserReadAction = z.infer<typeof BrowserReadActionSchema>;
 export interface BrowserSnapshotNode {
   readonly role: string;
   readonly name: string;
+  /** A submit control, a credential field or anything inside a form. */
+  readonly submit?: boolean;
+  readonly password?: boolean;
+  readonly form?: boolean;
 }
 
 export interface BrowserConsoleEntry {
@@ -66,10 +71,21 @@ export type BrowserReadData =
   | { readonly action: 'url'; readonly url: string; readonly title: string };
 
 /** The calls the bridge carries. Clicking and typing belong to the interaction slice. */
+export type BrowserActAction = 'click' | 'type' | 'scroll' | 'press';
+
 export type BrowserCall =
   | { readonly method: 'navigate'; readonly url: string }
   | { readonly method: 'state' }
-  | { readonly method: 'read'; readonly action: BrowserReadAction };
+  | { readonly method: 'read'; readonly action: BrowserReadAction }
+  | {
+      readonly method: 'act';
+      readonly action: BrowserActAction;
+      readonly ref: number;
+      readonly role: string;
+      readonly name: string;
+      readonly text?: string;
+      readonly key?: string;
+    };
 
 export type BrowserCallResult =
   | { readonly method: 'navigate'; readonly url: string; readonly title: string }
@@ -78,6 +94,13 @@ export type BrowserCallResult =
       readonly method: 'read';
       readonly action: BrowserReadAction;
       readonly data: BrowserReadData;
+    }
+  | {
+      readonly method: 'act';
+      readonly action: BrowserActAction;
+      readonly ref: number;
+      readonly role: string;
+      readonly name: string;
     };
 
 export interface BrowserBridgeOptions {
@@ -91,12 +114,18 @@ export interface Browser {
   call(call: BrowserCall): Promise<BrowserCallResult>;
   onState(listener: (state: BrowserState) => void): () => void;
   onTakeover(listener: (active: boolean) => void): () => void;
+  /** True while the user owns the page; every agent call refuses until released. */
+  isTakenOver(): boolean;
+  /** The server owns the lease so a phone and the desktop agree. */
+  setTakeover(active: boolean): void;
   dispose(): void;
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const UNAVAILABLE = 'browser bridge unavailable';
 const CLOSED = 'browser bridge closed';
+export const TAKEOVER_MESSAGE =
+  'the user has taken over the browser; wait for them to release it before acting';
 
 const NavigateResultSchema = z.object({
   method: z.literal('navigate'),
@@ -105,7 +134,20 @@ const NavigateResultSchema = z.object({
 });
 const StateResultSchema = z.object({ method: z.literal('state'), state: BrowserStateSchema });
 
-const SnapshotNodeSchema = z.object({ role: z.string(), name: z.string() });
+const SnapshotNodeSchema = z.object({
+  role: z.string(),
+  name: z.string(),
+  submit: z.boolean().optional(),
+  password: z.boolean().optional(),
+  form: z.boolean().optional(),
+});
+const ActResultSchema = z.object({
+  method: z.literal('act'),
+  action: z.enum(['click', 'type', 'scroll', 'press']),
+  ref: z.number(),
+  role: z.string(),
+  name: z.string(),
+});
 const ReadResultSchema = z.object({
   method: z.literal('read'),
   action: BrowserReadActionSchema,
@@ -159,7 +201,9 @@ function parseResult(method: BrowserCall['method'], value: unknown): BrowserCall
       ? NavigateResultSchema.safeParse(value)
       : method === 'state'
         ? StateResultSchema.safeParse(value)
-        : ReadResultSchema.safeParse(value);
+        : method === 'act'
+          ? ActResultSchema.safeParse(value)
+          : ReadResultSchema.safeParse(value);
   return parsed.success ? (parsed.data as BrowserCallResult) : null;
 }
 
@@ -178,6 +222,8 @@ export function createBrowserBridge(
   const pending = new Map<string, PendingCall>();
   const stateListeners = new Set<(state: BrowserState) => void>();
   const takeoverListeners = new Set<(active: boolean) => void>();
+  let lastSnapshotUrl: string | null = null;
+  let takeover = false;
   let disposed = false;
   let closed = false;
 
@@ -194,8 +240,15 @@ export function createBrowserBridge(
     const notification = BrowserNotificationSchema.safeParse(payload);
     if (notification.success) {
       if (notification.data.type === 'browser.state') {
+        // A link click or an SPA route change only emits state; the refs are stale.
+        if (lastSnapshotUrl !== null && notification.data.state.url !== lastSnapshotUrl) {
+          browserRefRegistry.reset();
+          lastSnapshotUrl = null;
+        }
         for (const listener of stateListeners) listener(notification.data.state);
       } else {
+        // The view reports the user taking the page; the server keeps the lease.
+        takeover = notification.data.active;
         for (const listener of takeoverListeners) listener(notification.data.active);
       }
       return;
@@ -216,6 +269,24 @@ export function createBrowserBridge(
       entry.reject(new Error('browser reply was malformed'));
       return;
     }
+    if (result.method === 'navigate') {
+      // The page changed: refs from the previous page must not grade the new one.
+      browserRefRegistry.reset();
+      lastSnapshotUrl = null;
+    } else if (result.method === 'read' && result.data.action === 'snapshot') {
+      // The classifier reads this synchronously, so the last snapshot is the page truth.
+      lastSnapshotUrl = result.data.url;
+      browserRefRegistry.remember(
+        result.data.nodes.map((node, index) => ({
+          ref: index + 1,
+          role: node.role,
+          name: node.name,
+          submit: node.submit === true,
+          password: node.password === true,
+          form: node.form === true,
+        })),
+      );
+    }
     entry.resolve(result);
   }
 
@@ -234,6 +305,7 @@ export function createBrowserBridge(
     if (port === undefined) return Promise.reject(new Error(UNAVAILABLE));
     if (disposed) return Promise.reject(new Error('browser bridge disposed'));
     if (closed) return Promise.reject(new Error(CLOSED));
+    if (takeover) return Promise.reject(new Error(TAKEOVER_MESSAGE));
     const id = newId('brw');
     const { promise, resolve, reject } = Promise.withResolvers<BrowserCallResult>();
     const timer = setTimeout(() => {
@@ -263,9 +335,17 @@ export function createBrowserBridge(
       takeoverListeners.add(listener);
       return () => takeoverListeners.delete(listener);
     },
+    isTakenOver: () => takeover,
+    setTakeover: (active) => {
+      if (takeover === active) return;
+      takeover = active;
+      for (const listener of takeoverListeners) listener(active);
+    },
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      takeover = false;
+      browserRefRegistry.reset();
       rejectAll('browser bridge disposed');
       stateListeners.clear();
       takeoverListeners.clear();

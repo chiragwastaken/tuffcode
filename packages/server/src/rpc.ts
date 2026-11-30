@@ -18,6 +18,8 @@ import { buildBrainGraph } from './brain/graph.js';
 import { createBrainRpcHandlers, type BrainHandlerDeps } from './brain/handlers.js';
 import { searchMemory } from './brain/search.js';
 import { createBrainStore } from './brain/store.js';
+import { createBrowserRpcHandlers } from './browser/rpc.js';
+import type { Browser } from './browser/bridge.js';
 import { createCommentHandlers } from './comments/rpc.js';
 import { cacheSavings } from './context/pricing.js';
 import { createContextHandlers } from './context/rpc.js';
@@ -96,6 +98,8 @@ export interface RpcDeps {
   /** The configured search key; present once the search slice is wired. */
   search?: SearchHolder;
   featureHandlers: readonly RpcHandlers[];
+  /** Present when the desktop bridge exists; absent leaves the browser methods closed. */
+  browser?: Browser;
 }
 
 export type RpcHandler = (params: unknown) => unknown | Promise<unknown>;
@@ -300,6 +304,9 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   define('memory.search', (params) => searchMemory(createBrainStore(deps.repos.brain), params));
   register(deps.commands);
   register(createDiagnosticsHandlers(deps.diagnostics));
+  if (deps.browser !== undefined) {
+    register(createBrowserRpcHandlers({ browser: deps.browser, bus: deps.bus }));
+  }
   if (deps.council !== undefined) register(createCouncilHandlers({ council: deps.council }));
   if (deps.subagents !== undefined) {
     register(createSubagentHandlers({ subagents: deps.subagents }));

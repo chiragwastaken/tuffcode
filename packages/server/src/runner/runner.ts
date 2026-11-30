@@ -46,6 +46,8 @@ export interface RunnerDeps {
   settings: () => Settings;
   /** The configured search provider, if any; absent keeps web_search out of every turn. */
   search?: { available(): boolean; provider(): string | null };
+  /** Clears the browser takeover lease when a turn settles or a thread is disposed. */
+  onLeaseClear?: () => void;
 }
 
 export interface ActiveRunInfo {
@@ -515,6 +517,7 @@ export function createRunner(deps: RunnerDeps): Runner {
     if (state !== undefined) {
       if (state.settled) return;
       state.settled = true;
+      deps.onLeaseClear?.();
     }
     const existing = repos.turns.get(turnId);
     // Durable fence: a row that already carries finished_at was settled by an earlier
@@ -1334,6 +1337,7 @@ export function createRunner(deps: RunnerDeps): Runner {
     },
 
     async disposeThread(threadId) {
+      deps.onLeaseClear?.();
       denyPending(threadId);
       // A disposed thread (clear, compact, delete, shutdown) must not keep a backlog.
       dropQueue(threadId);

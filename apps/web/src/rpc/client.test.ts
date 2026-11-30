@@ -92,6 +92,7 @@ function sinkClient(appended: ThreadEventRow[]) {
         setTodos: () => undefined,
         setPlugins: () => undefined,
         setDiagnostics: () => undefined,
+        setBrowserTakeover: () => undefined,
       }),
     },
   });
@@ -543,6 +544,7 @@ function recordingSink(): { calls: RecordedCall[]; sink: EventSink } {
         setTodos: () => undefined,
         setPlugins: () => undefined,
         setDiagnostics: () => undefined,
+        setBrowserTakeover: () => undefined,
       }),
     },
   };
