@@ -1041,8 +1041,8 @@ function parseCommandRunResult(result: unknown) {
 }
 
 describe('rpc methods', () => {
-  it('exposes exactly 98 methods with the documented names', () => {
-    expect(RPC_METHODS).toHaveLength(98);
+  it('exposes exactly 99 methods with the documented names', () => {
+    expect(RPC_METHODS).toHaveLength(99);
     expect(RPC_METHODS.toSorted()).toEqual(expectedMethods);
     expect(Object.keys(fixtures).toSorted()).toEqual(expectedMethods);
     expect(Object.keys(methods).toSorted()).toEqual(expectedMethods);
