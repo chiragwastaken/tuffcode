@@ -189,6 +189,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   });
   const warnings = createWarningLog();
   bus.subscribe((event) => {
+    // A proxied frame never drives a local control path.
+    if (event.peerId !== undefined) return;
     if (event.type === 'server.warning') warnings.push(event.payload.message);
   });
   const peers = createPeersService({ repos, bus, secrets, logger });
@@ -456,6 +458,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   };
 
   bus.subscribe((event) => {
+    // A peer's settings must never move this machine's remote listener.
+    if (event.peerId !== undefined) return;
     if (event.type !== 'settings.updated') return;
     const next = event.payload.remote;
     if (JSON.stringify(next) === JSON.stringify(remote)) return;

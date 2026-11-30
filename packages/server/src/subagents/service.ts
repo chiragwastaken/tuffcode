@@ -169,6 +169,7 @@ function createChildTurnRunner(deps: { bus: EventBus; runner: Runner }) {
     };
 
     const unsubscribe = deps.bus.subscribe((event) => {
+      if (event.peerId !== undefined) return;
       if (event.type !== 'thread.event' || event.threadId !== input.threadId) return;
       const payload = event.payload;
       input.onEvent(payload);

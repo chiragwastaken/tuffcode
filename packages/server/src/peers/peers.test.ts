@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   PairCreateResultSchema,
@@ -57,14 +58,24 @@ function seedPeer(peer: RunningServer, root: string): void {
   });
 }
 
+interface LabOptions {
+  /** Give the local server its own remote listener, so a peer cannot be the first. */
+  localRemote?: boolean;
+  /** Interface the peer's remote listener binds, to model a wildcard peer. */
+  peerBindHost?: string;
+}
+
 /** Two real servers in one process: the local one pairs with the peer's listener. */
-async function startLab(): Promise<Lab> {
+async function startLab(options: LabOptions = {}): Promise<Lab> {
   const env = createTempEnv();
   const local = await startServer({
     version: 'test-local',
     dbFile: join(env.root, 'local.db'),
     writeServerJson: false,
     logger: silentLogger(),
+    ...(options.localRemote === true
+      ? { remoteOverrides: { enabled: true, bindHost: '127.0.0.1', port: 0 } }
+      : {}),
   });
   const peer = await startServer({
     version: 'test-peer',
@@ -73,7 +84,7 @@ async function startLab(): Promise<Lab> {
     logger: silentLogger(),
     remoteOverrides: {
       enabled: true,
-      bindHost: '127.0.0.1',
+      bindHost: options.peerBindHost ?? '127.0.0.1',
       port: 0,
       publicUrl: 'http://192.168.1.20:4310',
     },
@@ -120,7 +131,11 @@ async function call(
   return (await dispatch(local.handlers, { id, method, params })) as Response;
 }
 
-function nextPeerEvent(server: RunningServer, peerId: string): Promise<ServerEvent> {
+function nextPeerEvent(
+  server: RunningServer,
+  peerId: string,
+  type?: ServerEvent['type'],
+): Promise<ServerEvent> {
   const { promise, resolve, reject } = Promise.withResolvers<ServerEvent>();
   let unsubscribe: (() => void) | undefined;
   const timer = setTimeout(() => {
@@ -129,6 +144,7 @@ function nextPeerEvent(server: RunningServer, peerId: string): Promise<ServerEve
   }, 3_000);
   unsubscribe = server.bus.subscribe((event) => {
     if (event.peerId !== peerId) return;
+    if (type !== undefined && event.type !== type) return;
     clearTimeout(timer);
     unsubscribe?.();
     resolve(event);
@@ -205,6 +221,96 @@ describe('peer transport', () => {
     expect(ServerEventSchema.safeParse(untagged).success).toBe(true);
     expect(ServerEventSchema.parse(untagged)).toEqual(untagged);
     if (untagged.type === 'thread.updated') expect(untagged.payload.id).toBe('thr_peer');
+  });
+
+  it('does not let a peer settings.updated move the local listener to a wildcard bind', async () => {
+    lab = await startLab({ localRemote: true, peerBindHost: '0.0.0.0' });
+    const added = await addPeer(lab.local, lab.peer);
+    // Port 0 is an OS-assigned bind, not a valid persisted setting. Record the real
+    // port on the peer's effective settings so the frame it sends is a valid
+    // settings.updated and its own subscriber still sees no change.
+    if (lab.peer.remotePort === undefined) throw new Error('the peer listener is not open');
+    lab.peer.remote.port = lab.peer.remotePort;
+    const beforeRemote = { ...lab.local.remote };
+    const beforePort = lab.local.remotePort;
+    const seen: ServerEvent[] = [];
+    const unsubscribe = lab.local.bus.subscribe((event) => {
+      if (event.peerId === added.id) seen.push(event);
+    });
+    // The peer's own effective settings, so its subscriber sees no change while the
+    // local server would otherwise adopt the wildcard bind.
+    const payload = { ...lab.peer.repos.settings.get(), remote: { ...lab.peer.remote } };
+    const barrier = nextPeerEvent(lab.local, added.id, 'commands.updated');
+    lab.peer.bus.emit({ kind: 'event', type: 'settings.updated', payload });
+    lab.peer.bus.emit({ kind: 'event', type: 'commands.updated', payload: {} });
+    await barrier;
+    unsubscribe();
+
+    expect(seen.some((event) => event.type === 'settings.updated')).toBe(false);
+    expect(lab.local.remote).toEqual(beforeRemote);
+    expect(lab.local.remotePort).toBe(beforePort);
+    expect(lab.local.httpServer.listening).toBe(true);
+  });
+
+  it('does not let a tagged settings.updated move the local listener to an address this host does not own', async () => {
+    lab = await startLab({ localRemote: true });
+    const added = await addPeer(lab.local, lab.peer);
+    const beforeRemote = { ...lab.local.remote };
+    const beforePort = lab.local.remotePort;
+    const payload = {
+      ...lab.local.repos.settings.get(),
+      remote: { ...lab.local.remote, bindHost: '203.0.113.9', port: 45998 },
+    };
+    // The exact shape the proxy emits for a peer frame. The listener subscriber must
+    // ignore it before reconfigureRemote can assign the unreachable address.
+    lab.local.bus.emit({ kind: 'event', type: 'settings.updated', peerId: added.id, payload });
+    expect(lab.local.remote).toEqual(beforeRemote);
+    expect(lab.local.remotePort).toBe(beforePort);
+  });
+
+  it('does not record a peer server.warning in the local diagnostics log', async () => {
+    lab = await startLab();
+    const added = await addPeer(lab.local, lab.peer);
+    const marker = 'peer warning must not reach local diagnostics';
+    const barrier = nextPeerEvent(lab.local, added.id, 'commands.updated');
+    lab.peer.bus.emit({ kind: 'event', type: 'server.warning', payload: { message: marker } });
+    lab.peer.bus.emit({ kind: 'event', type: 'commands.updated', payload: {} });
+    await barrier;
+
+    const exported = await dispatch(lab.local.handlers, {
+      id: 'diagnostics',
+      method: 'diagnostics.export',
+      params: {},
+    });
+    if (!exported.ok) throw new Error('diagnostics.export failed');
+    const { path } = methods['diagnostics.export'].result.parse(exported.result);
+    const snapshot = JSON.parse(readFileSync(path, 'utf8')) as { warnings: string[] };
+    expect(snapshot.warnings).not.toContain(marker);
+  });
+
+  it('drops a frame that already carries a peerId instead of re-tagging it', async () => {
+    lab = await startLab();
+    const added = await addPeer(lab.local, lab.peer);
+    const thread = getThread(lab.peer.repos, 'thr_peer');
+    const seen: ServerEvent[] = [];
+    const unsubscribe = lab.local.bus.subscribe((event) => {
+      if (event.peerId !== undefined) seen.push(event);
+    });
+    const barrier = nextPeerEvent(lab.local, added.id, 'commands.updated');
+    lab.peer.bus.emit({
+      kind: 'event',
+      type: 'thread.updated',
+      peerId: 'peer_foreign',
+      payload: thread,
+    });
+    lab.peer.bus.emit({ kind: 'event', type: 'commands.updated', payload: {} });
+    await barrier;
+    unsubscribe();
+
+    expect(seen.some((event) => event.type === 'thread.updated')).toBe(false);
+    // The barrier still arrived, so the link is healthy and the tagged frame was
+    // dropped rather than never delivered.
+    expect(seen.some((event) => event.type === 'commands.updated')).toBe(true);
   });
 
   it('reports a dropped peer disconnected without breaking a concurrent local RPC', async () => {

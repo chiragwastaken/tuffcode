@@ -24,6 +24,17 @@ const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
 const PEER_SECRET_PREFIX = 'peer.session.';
 
+/**
+ * Types a peer may not inject locally even though the peer's own allowlist lets it
+ * send them. `settings.updated` drives the remote listener and `server.warning`
+ * lands in diagnostics. The subscriber guards are the general defence; this keeps
+ * those frames off the bus entirely.
+ */
+const PROXIED_EVENT_DENYLIST: ReadonlySet<string> = new Set([
+  'settings.updated',
+  'server.warning',
+]);
+
 /** The slice of the peer's `app.health` this server uses to confirm identity. */
 const PeerHealthSchema = z.object({
   deviceId: z.string().optional(),
@@ -361,11 +372,15 @@ export function createPeersService(deps: PeersDeps): PeersService {
       value !== null &&
       (value as Record<string, unknown>)['kind'] === 'event'
     ) {
-      // A peer event is tagged additively; the local bus and every existing reader
-      // see the same payload shape as a local event.
       if (!connection.verified) return;
       const parsed = ServerEventSchema.safeParse(value);
       if (!parsed.success) return;
+      // A frame that already carries a peer id came from another link. Re-tagging it
+      // would bounce it between two paired servers without bound, so drop it.
+      if (parsed.data.peerId !== undefined) return;
+      if (PROXIED_EVENT_DENYLIST.has(parsed.data.type)) return;
+      // A peer event is tagged additively; the local bus and every existing reader
+      // see the same payload shape as a local event.
       const tagged: ServerEvent = { ...parsed.data, peerId: connection.target.id };
       bus.emit(tagged);
       return;
