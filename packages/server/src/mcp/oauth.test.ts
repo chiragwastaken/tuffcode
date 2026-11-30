@@ -364,6 +364,90 @@ describe('OAuth flow against a local authorization server', () => {
     await expect(manager.headerValue(server)).resolves.toBe('Bearer access-2');
   });
 
+  it('reports a failed token write as not connected with the reason, then connects later', async () => {
+    const auth = await startAuthServer();
+    const secrets = fakeSecrets();
+    const stored = secrets.set;
+    let refuseWrites = true;
+    const remedy =
+      'Tuffcode cannot store keys because it is running without the desktop secret bridge. Start the desktop app to store keys in the OS keyring, or set TUFFCODE_SECRETS_BACKEND=env and put each key in the environment.';
+    secrets.set = async (key, value) => {
+      if (refuseWrites) throw new Error(remedy);
+      await stored(key, value);
+    };
+    const updates: string[] = [];
+    const manager = createOAuthManager({ secrets, onUpdate: (id) => updates.push(id) });
+    const server = connector(auth.base);
+
+    const failed = await finishSignIn((await manager.start(server)).authorizeUrl);
+    expect(failed.status).toBe(502);
+    const failedBody = (await failed.text()).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ');
+    expect(failedBody).toContain(remedy);
+    expect(secrets.values.get('mcp:mcp_remote')).toBeUndefined();
+    // Settings refetches on `mcp.updated`, so the failed transition must emit.
+    expect(updates).toEqual(['mcp_remote']);
+
+    // Nothing reached the store, so the status must not claim a connection and the
+    // unpersisted token must not be used for requests.
+    await expect(manager.status(server)).resolves.toEqual({
+      connected: false,
+      needsAuth: true,
+      expiresAt: null,
+      authorizationServer: null,
+      detail: remedy,
+    });
+    await expect(manager.headerValue(server)).resolves.toBeNull();
+
+    refuseWrites = false;
+    const connected = await finishSignIn((await manager.start(server)).authorizeUrl);
+    expect(connected.status).toBe(200);
+    expect(secrets.values.get('mcp:mcp_remote')).toContain('access-');
+    expect(updates).toEqual(['mcp_remote', 'mcp_remote']);
+    await expect(manager.status(server)).resolves.toMatchObject({
+      connected: true,
+      needsAuth: false,
+      detail: null,
+    });
+  });
+
+  it('keeps the failure state when a clear is rejected', async () => {
+    const auth = await startAuthServer();
+    const secrets = fakeSecrets();
+    const stored = secrets.set;
+    let refuseWrites = true;
+    const remedy =
+      'Tuffcode cannot store keys because it is running without the desktop secret bridge. Start the desktop app to store keys in the OS keyring, or set TUFFCODE_SECRETS_BACKEND=env and put each key in the environment.';
+    secrets.set = async (key, value) => {
+      if (refuseWrites) throw new Error(remedy);
+      await stored(key, value);
+    };
+    const updates: string[] = [];
+    const manager = createOAuthManager({ secrets, onUpdate: (id) => updates.push(id) });
+    const server = connector(auth.base);
+    await finishSignIn((await manager.start(server)).authorizeUrl);
+    updates.length = 0;
+
+    // The clear never reached the store, so it must not erase the reason status reports.
+    await expect(manager.disconnect(server)).rejects.toThrow(remedy);
+    await expect(manager.status(server)).resolves.toMatchObject({
+      connected: false,
+      needsAuth: true,
+      detail: remedy,
+    });
+    expect(updates).toEqual([]);
+
+    refuseWrites = false;
+    await manager.disconnect(server);
+    expect(updates).toEqual(['mcp_remote']);
+    await expect(manager.status(server)).resolves.toEqual({
+      connected: false,
+      needsAuth: false,
+      expiresAt: null,
+      authorizationServer: null,
+      detail: null,
+    });
+  });
+
   it('rejects a callback whose state does not match', async () => {
     const auth = await startAuthServer();
     const secrets = fakeSecrets();
@@ -512,10 +596,49 @@ describe('OAuth flow against a local authorization server', () => {
         }),
       ),
     );
-    const manager = createOAuthManager({ secrets });
+    const updates: string[] = [];
+    const manager = createOAuthManager({ secrets, onUpdate: (id) => updates.push(id) });
     const server = connector(auth.base);
     await expect(manager.accessToken(server)).resolves.toBeNull();
-    await expect(manager.status(server)).resolves.toMatchObject({ needsAuth: true });
+    await expect(manager.status(server)).resolves.toMatchObject({
+      connected: false,
+      needsAuth: true,
+      detail: 'the token endpoint answered with status 400',
+    });
+    expect(updates).toEqual(['mcp_remote']);
+  });
+
+  it('does not report connected when the refreshed bundle cannot be stored', async () => {
+    const auth = await startAuthServer();
+    const secrets = fakeSecrets();
+    const remedy =
+      'Tuffcode cannot store keys because it is running without the desktop secret bridge. Start the desktop app to store keys in the OS keyring, or set TUFFCODE_SECRETS_BACKEND=env and put each key in the environment.';
+    secrets.set = async () => {
+      throw new Error(remedy);
+    };
+    secrets.values.set(
+      'mcp:mcp_remote',
+      JSON.stringify(
+        bundle({
+          accessToken: 'access-old',
+          expiresAt: Date.now() + OAUTH_REFRESH_SKEW_MS / 2,
+          tokenEndpoint: `${auth.base}/token`,
+          authorizationServer: auth.base,
+          resource: `${auth.base}/mcp`,
+        }),
+      ),
+    );
+    const updates: string[] = [];
+    const manager = createOAuthManager({ secrets, onUpdate: (id) => updates.push(id) });
+    const server = connector(auth.base);
+    await expect(manager.accessToken(server)).resolves.toBeNull();
+    // The old bundle is still in the store, but the refresh did not persist.
+    await expect(manager.status(server)).resolves.toMatchObject({
+      connected: false,
+      needsAuth: true,
+      detail: remedy,
+    });
+    expect(updates).toEqual(['mcp_remote']);
   });
 
   it('clears the keychain value on disconnect', async () => {
