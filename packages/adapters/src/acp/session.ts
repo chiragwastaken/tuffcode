@@ -239,6 +239,7 @@ class AcpSession implements AdapterSession {
       skill: extra,
       webFetch: extra,
       webSearch: extra,
+      browser: extra,
       mcp: extra,
     };
   }

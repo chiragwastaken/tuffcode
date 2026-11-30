@@ -45,7 +45,8 @@ const ROWS: { key: keyof Capabilities; label: string; description: string }[] = 
   {
     key: 'browser',
     label: 'Browser tab',
-    description: 'The built-in browser panel for previews and docs.',
+    description:
+      'The built-in browser panel for previews and docs. Agents may read the page structure (bounded, with element refs), console messages, network requests and the current URL; read-only, never clicks or types.',
   },
   {
     key: 'worktrees',

@@ -1143,6 +1143,16 @@ describe('classifyExtraTool', () => {
     expect(classifyExtraTool('mcp', { action: 'call' }, 'accept-edits')).toBe('approve');
   });
 
+  it('allows every read-only browser action in every mode', () => {
+    for (const action of ['snapshot', 'console', 'requests', 'url']) {
+      expect(decisions('browser', { action })).toEqual(['allow', 'allow', 'allow', 'allow']);
+    }
+    for (const mode of MODES) {
+      expect(classifyExtraTool('browser', { action: 'click' }, mode)).toBe('deny');
+      expect(classifyExtraTool('browser', {}, mode)).toBe('deny');
+    }
+  });
+
   it('denies an unknown or missing action for every extra tool', () => {
     for (const mode of MODES) {
       expect(classifyExtraTool('mcp', { action: 'destroy' }, mode)).toBe('deny');

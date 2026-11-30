@@ -24,14 +24,61 @@ export const BrowserStateSchema = z.object({
 });
 export type BrowserState = z.infer<typeof BrowserStateSchema>;
 
-/** The calls this slice carries. Clicking and typing belong to the tool slice. */
+/** The read-only page actions the browser tool uses. */
+export const BrowserReadActionSchema = z.enum(['snapshot', 'console', 'requests', 'url']);
+export type BrowserReadAction = z.infer<typeof BrowserReadActionSchema>;
+
+/** One element in the bounded outline; the ref is assigned by the server formatter. */
+export interface BrowserSnapshotNode {
+  readonly role: string;
+  readonly name: string;
+}
+
+export interface BrowserConsoleEntry {
+  readonly level: string;
+  readonly text: string;
+}
+
+export interface BrowserRequestEntry {
+  readonly method: string;
+  readonly url: string;
+  readonly status: number;
+}
+
+export type BrowserReadData =
+  | {
+      readonly action: 'snapshot';
+      readonly url: string;
+      readonly title: string;
+      readonly nodes: readonly BrowserSnapshotNode[];
+      readonly truncated: boolean;
+    }
+  | {
+      readonly action: 'console';
+      readonly entries: readonly BrowserConsoleEntry[];
+      readonly truncated: boolean;
+    }
+  | {
+      readonly action: 'requests';
+      readonly entries: readonly BrowserRequestEntry[];
+      readonly truncated: boolean;
+    }
+  | { readonly action: 'url'; readonly url: string; readonly title: string };
+
+/** The calls the bridge carries. Clicking and typing belong to the interaction slice. */
 export type BrowserCall =
   | { readonly method: 'navigate'; readonly url: string }
-  | { readonly method: 'state' };
+  | { readonly method: 'state' }
+  | { readonly method: 'read'; readonly action: BrowserReadAction };
 
 export type BrowserCallResult =
   | { readonly method: 'navigate'; readonly url: string; readonly title: string }
-  | { readonly method: 'state'; readonly state: BrowserState };
+  | { readonly method: 'state'; readonly state: BrowserState }
+  | {
+      readonly method: 'read';
+      readonly action: BrowserReadAction;
+      readonly data: BrowserReadData;
+    };
 
 export interface BrowserBridgeOptions {
   /** Per-call timeout. Navigation is slower than a secret read, so the default is larger. */
@@ -58,6 +105,34 @@ const NavigateResultSchema = z.object({
 });
 const StateResultSchema = z.object({ method: z.literal('state'), state: BrowserStateSchema });
 
+const SnapshotNodeSchema = z.object({ role: z.string(), name: z.string() });
+const ReadResultSchema = z.object({
+  method: z.literal('read'),
+  action: BrowserReadActionSchema,
+  data: z.union([
+    z.object({
+      action: z.literal('snapshot'),
+      url: z.string(),
+      title: z.string(),
+      nodes: SnapshotNodeSchema.array(),
+      truncated: z.boolean(),
+    }),
+    z.object({
+      action: z.literal('console'),
+      entries: z.object({ level: z.string(), text: z.string() }).array(),
+      truncated: z.boolean(),
+    }),
+    z.object({
+      action: z.literal('requests'),
+      entries: z
+        .object({ method: z.string(), url: z.string(), status: z.number() })
+        .array(),
+      truncated: z.boolean(),
+    }),
+    z.object({ action: z.literal('url'), url: z.string(), title: z.string() }),
+  ]),
+});
+
 const BrowserReplySchema = z.object({
   id: z.string(),
   type: z.literal('browser.reply').optional(),
@@ -79,7 +154,12 @@ interface PendingCall {
 }
 
 function parseResult(method: BrowserCall['method'], value: unknown): BrowserCallResult | null {
-  const parsed = method === 'navigate' ? NavigateResultSchema.safeParse(value) : StateResultSchema.safeParse(value);
+  const parsed =
+    method === 'navigate'
+      ? NavigateResultSchema.safeParse(value)
+      : method === 'state'
+        ? StateResultSchema.safeParse(value)
+        : ReadResultSchema.safeParse(value);
   return parsed.success ? (parsed.data as BrowserCallResult) : null;
 }
 

@@ -60,6 +60,7 @@ const ALL_TOOL_OPTIONS = {
   skill: false,
   webFetch: false,
   webSearch: false,
+  browser: false,
   mcp: false,
 } as const;
 

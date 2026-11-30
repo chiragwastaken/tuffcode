@@ -43,6 +43,7 @@ const NO_SERVER_TOOLS: TurnToolOptions = {
   skill: false,
   webFetch: false,
   webSearch: false,
+  browser: false,
   mcp: false,
 };
 
@@ -53,6 +54,7 @@ const ALL_SERVER_TOOLS: TurnToolOptions = {
   skill: true,
   webFetch: true,
   webSearch: true,
+  browser: true,
   mcp: true,
 };
 
@@ -283,6 +285,7 @@ describe('prompt planning', () => {
         skill: true,
         webFetch: true,
         webSearch: true,
+        browser: true,
         mcp: true,
       },
     });
@@ -302,6 +305,7 @@ describe('prompt planning', () => {
         skill: true,
         webFetch: true,
         webSearch: true,
+        browser: true,
         mcp: true,
       },
     });

@@ -36,6 +36,7 @@ class EchoAdapter implements AdapterSession {
     skill: true,
     webFetch: true,
     webSearch: true,
+    browser: true,
     mcp: true,
   };
   readonly contexts: TurnContext[] = [];
@@ -202,7 +203,13 @@ describe('turn tool policy', () => {
     const narrowed = {
       ...settings,
       enabledTools: ['read'],
-      capabilities: { ...settings.capabilities, skills: false, connectors: false, todo: false },
+      capabilities: {
+        ...settings.capabilities,
+        skills: false,
+        connectors: false,
+        todo: false,
+        browser: false,
+      },
     };
     const ordinary = turnToolPolicy({ settings: narrowed, council: false });
     expect(ordinary.toolAllowlist).toEqual(['read']);
@@ -210,6 +217,7 @@ describe('turn tool policy', () => {
       skill: false,
       mcp: false,
       todo: false,
+      browser: false,
       subagent: true,
     });
     const council = turnToolPolicy({
@@ -235,6 +243,7 @@ describe('turn tool policy', () => {
     const search = { available: true, provider: 'brave' };
     expect(turnToolPolicy({ settings, council: false, search }).toolOptions).toMatchObject({
       webSearch: true,
+      browser: true,
       webSearchProvider: 'brave',
     });
     const disabled = {

@@ -47,6 +47,7 @@ function options(overrides: Partial<TurnToolOptions> = {}): TurnToolOptions {
     skill: false,
     webFetch: false,
     webSearch: false,
+    browser: false,
     mcp: true,
     ...overrides,
   };
@@ -225,6 +226,15 @@ describe('tuffcodeToolSpecs', () => {
 });
 
 describe('classifyTuffcodeTool', () => {
+  it('allows every read-only browser action in every mode', () => {
+    for (const action of ['snapshot', 'console', 'requests', 'url']) {
+      for (const mode of ['read-only', 'ask', 'accept-edits', 'full-auto'] as const) {
+        expect(classifyTuffcodeTool('mcp__tuffcode__browser', { action }, mode)).toBe('allow');
+      }
+    }
+    expect(classifyTuffcodeTool('mcp__tuffcode__browser', { action: 'click' }, 'ask')).toBe('deny');
+  });
+
   it('keeps the config ladder: ask and accept-edits approve, full-auto asks once', () => {
     const input = { action: 'provider.add' };
 

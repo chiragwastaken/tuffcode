@@ -626,11 +626,15 @@ function fakeBrowserPage(): {
   page: BrowserPage;
   emit(event: string): void;
   loaded: string[];
+  consoleEntries: Array<{ level: string; text: string }>;
+  requestEntries: Array<{ method: string; url: string; status: number }>;
   destroyed(): boolean;
 } {
   const state = { url: '', title: '', loading: false };
   const listeners = new Map<string, Array<() => void>>();
   const loaded: string[] = [];
+  const consoleEntries: Array<{ level: string; text: string }> = [];
+  const requestEntries: Array<{ method: string; url: string; status: number }> = [];
   let isDestroyed = false;
   const page: BrowserPage = {
     loadURL: async (url) => {
@@ -648,12 +652,25 @@ function fakeBrowserPage(): {
       list.push(listener);
       listeners.set(event, list);
     },
+    evaluate: async () => ({
+      url: state.url,
+      title: state.title,
+      nodes: [
+        { role: 'heading', name: 'Example Domain' },
+        { role: 'link', name: 'More information...' },
+      ],
+      truncated: false,
+    }),
+    consoleEntries: () => [...consoleEntries],
+    requestEntries: () => [...requestEntries],
     destroy: () => {
       isDestroyed = true;
     },
   };
   return {
     page,
+    consoleEntries,
+    requestEntries,
     emit: (event) => {
       for (const listener of listeners.get(event) ?? []) listener();
     },
@@ -790,5 +807,85 @@ describe('browser bridge', () => {
     send({ id: 'r20', type: 'secret.get', key: 'openai' });
 
     expect(messages).toEqual([]);
+  });
+
+  it('answers a snapshot read with the page outline', async () => {
+    const { host, messages, send } = fakeHost();
+    const page = fakeBrowserPage();
+    attachBrowserBridge(host, {
+      createPage: () => page.page,
+      notify: (message) => messages.push(message),
+    });
+
+    send({ id: 'b5', type: 'browser.call', call: { method: 'read', action: 'snapshot' } });
+
+    await vi.waitFor(() =>
+      expect(messages).toContainEqual({
+        id: 'b5',
+        type: 'browser.reply',
+        ok: true,
+        value: {
+          method: 'read',
+          action: 'snapshot',
+          data: {
+            action: 'snapshot',
+            url: '',
+            title: '',
+            nodes: [
+              { role: 'heading', name: 'Example Domain' },
+              { role: 'link', name: 'More information...' },
+            ],
+            truncated: false,
+          },
+        },
+      }),
+    );
+  });
+
+  it('answers console, requests and url reads', async () => {
+    const { host, messages, send } = fakeHost();
+    const page = fakeBrowserPage();
+    page.consoleEntries.push({ level: 'error', text: 'boom' });
+    page.requestEntries.push({ method: 'GET', url: 'https://example.test/app.js', status: 404 });
+    attachBrowserBridge(host, {
+      createPage: () => page.page,
+      notify: (message) => messages.push(message),
+    });
+
+    send({ id: 'b6', type: 'browser.call', call: { method: 'read', action: 'console' } });
+    send({ id: 'b7', type: 'browser.call', call: { method: 'read', action: 'requests' } });
+    send({ id: 'b8', type: 'browser.call', call: { method: 'read', action: 'url' } });
+
+    await vi.waitFor(() => expect(messages).toHaveLength(3));
+    expect(messages).toContainEqual({
+      id: 'b6',
+      type: 'browser.reply',
+      ok: true,
+      value: {
+        method: 'read',
+        action: 'console',
+        data: { action: 'console', entries: [{ level: 'error', text: 'boom' }], truncated: false },
+      },
+    });
+    expect(messages).toContainEqual({
+      id: 'b7',
+      type: 'browser.reply',
+      ok: true,
+      value: {
+        method: 'read',
+        action: 'requests',
+        data: {
+          action: 'requests',
+          entries: [{ method: 'GET', url: 'https://example.test/app.js', status: 404 }],
+          truncated: false,
+        },
+      },
+    });
+    expect(messages).toContainEqual({
+      id: 'b8',
+      type: 'browser.reply',
+      ok: true,
+      value: { method: 'read', action: 'url', data: { action: 'url', url: '', title: '' } },
+    });
   });
 });

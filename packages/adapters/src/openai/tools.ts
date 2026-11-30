@@ -232,6 +232,7 @@ const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   web_fetch: [],
   diagnostics: [],
   web_search: [],
+  browser: ['snapshot', 'console', 'requests', 'url'],
 };
 
 /** Tools without an `action` argument; their key argument names what they do. */
@@ -273,6 +274,10 @@ export function classifyExtraTool(
   // including a case variant, deny for every extra tool; the runner's own error is a
   // tool result, never a way around the permission ladder.
   const action = typeof args.action === 'string' ? args.action.trim() : '';
+  if (name === 'browser') {
+    // Every browser action only reads the page, so no mode needs to ask.
+    return EXTRA_TOOL_ACTIONS.browser.includes(action) ? 'allow' : 'deny';
+  }
   if (ACTIONLESS_EXTRA_TOOLS[name] !== true && !EXTRA_TOOL_ACTIONS[name].includes(action)) {
     return 'deny';
   }

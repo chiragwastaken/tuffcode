@@ -75,6 +75,7 @@ export function turnToolPolicy(input: {
         webFetch: true,
         webSearch: searchAvailable,
         ...searchProvider,
+        browser: true,
         mcp: true,
         diagnostics: true,
       },
@@ -92,6 +93,7 @@ export function turnToolPolicy(input: {
       webFetch: capabilities.webFetch,
       webSearch: capabilities.webSearch && searchAvailable,
       ...searchProvider,
+      browser: capabilities.browser,
       mcp: capabilities.connectors,
       diagnostics: true,
     },
@@ -153,6 +155,7 @@ export function offeredToolOptions(
     ...(policy.webSearchProvider === undefined
       ? {}
       : { webSearchProvider: policy.webSearchProvider }),
+    browser: policy.browser && server.browser,
     mcp: policy.mcp && server.mcp,
   };
 }

@@ -86,6 +86,7 @@ function context(): TurnContext {
       skill: false,
       webFetch: false,
       webSearch: false,
+      browser: false,
       mcp: true,
     },
   };
