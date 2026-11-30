@@ -2,6 +2,7 @@ import {
   AdapterUnavailableError,
   MAX_ATTACHMENT_BASE64_CHARS,
   MAX_SEND_BASE64_CHARS,
+  isLiveThreadStatus,
   type AdapterEvent,
   type AdapterSession,
   type ApprovalChoice,
@@ -615,12 +616,18 @@ export function createRunner(deps: RunnerDeps): Runner {
   function failBeforeRun(thread: Thread, turnId: string, kind: string, error: unknown): never {
     const hint = error instanceof AdapterUnavailableError ? ` ${error.hint}` : '';
     const detail = `${errorMessage(error)}${hint}`;
-    appendEvent(thread.id, {
-      type: 'error',
-      message: `${kind}: ${detail}`,
-      retryable: false,
-    });
-    settleTurn(thread, turnId, 'error', undefined);
+    // A clear settles the turn and then deletes its row while the adapter was being
+    // built, so a missing row means the thread was emptied: the caller still gets the
+    // failure, the cleared thread gets no error event and no turn row. Compact keeps
+    // turn rows, so there the finished-row fence in settleTurn stops the second write.
+    if (repos.turns.get(turnId) !== undefined) {
+      appendEvent(thread.id, {
+        type: 'error',
+        message: `${kind}: ${detail}`,
+        retryable: false,
+      });
+      settleTurn(thread, turnId, 'error', undefined);
+    }
     if (error instanceof AdapterUnavailableError) {
       throw new RpcError('provider-unavailable', detail);
     }
@@ -857,13 +864,18 @@ export function createRunner(deps: RunnerDeps): Runner {
       };
       // The adapter creation awaited, so the slot may have been taken away in the
       // meantime. The turn row exists now, so this one settles instead of vanishing,
-      // and the session it built must not outlive a disposed thread.
+      // and the session it built must not outlive a disposed thread. A clear settles and
+      // deletes that row, so a missing row means the thread was emptied and nothing is
+      // written into it; compact keeps turn rows and relies on settleTurn's finished-row
+      // fence instead.
       if (!ownsSlot(thread.id, turnId) || controller.signal.aborted) {
         if (sessions.get(thread.id)?.session === session) {
           sessions.delete(thread.id);
           await session.dispose().catch(() => undefined);
         }
-        settleTurn(thread, turnId, 'interrupted', undefined);
+        if (repos.turns.get(turnId) !== undefined) {
+          settleTurn(thread, turnId, 'interrupted', undefined);
+        }
         return { turnId };
       }
       active.set(thread.id, { session, turnId, controller, adapterKey });
@@ -955,8 +967,24 @@ export function createRunner(deps: RunnerDeps): Runner {
   /**
    * Fails a queued message whose turn never started. Its user row is already written, so
    * the turn row is created first: the thread must not read as running without one.
+   *
+   * A queued turn has no turn row until it starts, so the queued prompt's user row is the
+   * evidence that the message still belongs to this thread. Clear deletes both rows, and
+   * re-creating them here would repopulate a thread that no longer has the prompt, so a
+   * turn row and a user row that are both gone means there is nothing left to fail.
    */
   function failQueued(thread: Thread, entry: QueuedTurn, reason: string): void {
+    if (
+      repos.turns.get(entry.turnId) === undefined &&
+      !repos.messages.has(userMessageId(entry.turnId))
+    ) {
+      logger.warn('queued message failed after its thread was cleared', {
+        threadId: thread.id,
+        turnId: entry.turnId,
+        reason,
+      });
+      return;
+    }
     recordTurnStart(repos, {
       threadId: thread.id,
       turnId: entry.turnId,
@@ -1045,7 +1073,7 @@ export function createRunner(deps: RunnerDeps): Runner {
       dropQueue(threadId);
       const run = active.get(threadId);
       if (run === undefined) {
-        if (thread.status === 'running' || thread.status === 'needs-approval') {
+        if (isLiveThreadStatus(thread.status)) {
           throw conflict('no active run to interrupt');
         }
         return;
@@ -1105,6 +1133,17 @@ export function createRunner(deps: RunnerDeps): Runner {
       dropQueue(threadId);
       const run = active.get(threadId);
       if (run !== undefined) {
+        // Fence the run before anything awaits, and settle it before the caller deletes
+        // rows. The cancelled flag keeps the aborted stream from settling again, and the
+        // boundary written here is removed with the rest of the transcript, so a clear or
+        // compact can never be followed by a turn row, an assistant row, or a
+        // turn.finished event landing in the emptied thread.
+        const state = turnState.get(run.turnId);
+        if (state !== undefined) state.cancelled = true;
+        const thread = repos.threads.get(threadId);
+        if (run.session !== null && thread !== undefined) {
+          settleTurn(thread, run.turnId, 'interrupted', state);
+        }
         if (run.session !== null) await run.session.interrupt().catch(() => undefined);
         run.controller.abort();
         active.delete(threadId);
