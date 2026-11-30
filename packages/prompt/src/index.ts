@@ -8,6 +8,7 @@ export {
   MEMORY_TOOL,
   SKILL_TOOL,
   TODO_TOOL,
+  toolFunctionSpec,
   WEB_FETCH_TOOL,
 } from './tools';
 export type {
@@ -18,6 +19,7 @@ export type {
   ToolParameterType,
   ToolParameters,
   ToolSchema,
+  ToolFunctionSpec,
 } from './tools';
 export {
   COUNCIL_PLANNER_PROMPT,
