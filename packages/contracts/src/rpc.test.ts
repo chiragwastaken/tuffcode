@@ -85,6 +85,7 @@ const thread: Thread = {
 const checkpoint: Checkpoint = {
   id: 'c1',
   threadId: 't1',
+  turnId: 'turn-1',
   ref: 'refs/tuffcode/checkpoints/c1',
   label: 'before review fixes',
   commitSha: 'abc123',
@@ -335,6 +336,7 @@ const threadEventRow: ThreadEventRow = {
 const message: Message = {
   id: 'm1',
   threadId: 't1',
+  turnId: 'turn-1',
   role: 'user',
   content: 'hello',
   createdAt: at,

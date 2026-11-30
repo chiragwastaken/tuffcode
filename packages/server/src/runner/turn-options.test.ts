@@ -42,7 +42,7 @@ class EchoAdapter implements AdapterSession {
 }
 
 function message(role: Message['role'], content: string, index: number): Message {
-  return { id: `m${index}`, threadId: 't', role, content, createdAt: ISO };
+  return { id: `m${index}`, threadId: 't', turnId: null, role, content, createdAt: ISO };
 }
 
 describe('handoff digest', () => {
