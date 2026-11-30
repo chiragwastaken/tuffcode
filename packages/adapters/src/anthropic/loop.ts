@@ -306,6 +306,7 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
           },
           signal,
           ctx.retryBudget,
+          { turnId: ctx.turnId, threadId: ctx.threadId, requestKind: 'turn' },
         );
       } catch (error) {
         if (signal.aborted || isAbortError(error)) {
@@ -794,6 +795,8 @@ export async function compactHistory(options: CompactHistoryOptions): Promise<{ 
         toolAllowlist: [],
       },
       options.signal,
+      undefined,
+      { requestKind: 'compaction' },
     );
     const parts: string[] = [];
     for await (const event of streamAnthropicSse(stream, {
