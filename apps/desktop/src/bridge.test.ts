@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { parseBrowserViewBounds } from './bridge';
 import {
   attachBrowserBridge,
   attachSecretBridge,
@@ -887,5 +888,27 @@ describe('browser bridge', () => {
       ok: true,
       value: { method: 'read', action: 'url', data: { action: 'url', url: '', title: '' } },
     });
+  });
+});
+
+describe('parseBrowserViewBounds', () => {
+  it('rounds CSS pixels once and rejects malformed input', () => {
+    expect(parseBrowserViewBounds({ x: 10.4, y: 20.6, width: 300.2, height: 200.9 })).toEqual({
+      x: 10,
+      y: 21,
+      width: 300,
+      height: 201,
+    });
+    expect(parseBrowserViewBounds({ x: 0, y: 0, width: -5, height: 10 })).toEqual({
+      x: 0,
+      y: 0,
+      width: 0,
+      height: 10,
+    });
+    expect(parseBrowserViewBounds({ x: 0, y: 0, width: 10 })).toBeNull();
+    expect(parseBrowserViewBounds({ x: '1', y: 0, width: 10, height: 10 })).toBeNull();
+    expect(parseBrowserViewBounds({ x: Number.NaN, y: 0, width: 10, height: 10 })).toBeNull();
+    expect(parseBrowserViewBounds(null)).toBeNull();
+    expect(parseBrowserViewBounds([1, 2, 3, 4])).toBeNull();
   });
 });
