@@ -150,6 +150,7 @@ describe('extra tools', () => {
         needsAuth: false,
         expiresAt: null,
         authorizationServer: null,
+        detail: null,
       }),
       oauthDisconnect: async () => undefined,
       dispose: () => undefined,

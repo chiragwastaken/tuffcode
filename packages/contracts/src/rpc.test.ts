@@ -700,6 +700,7 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
       needsAuth: false,
       expiresAt: at,
       authorizationServer: 'https://auth.example.com',
+      detail: null,
     },
   },
   'mcp.oauth.disconnect': { params: { id: 'mcp-1' }, result: {} },
