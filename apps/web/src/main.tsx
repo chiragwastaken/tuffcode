@@ -9,6 +9,8 @@ import { createRoot } from 'react-dom/client';
 import { Toaster, toast } from 'sonner';
 import {
   createBrowserBridge,
+  isBootstrapUnauthorized,
+  probeSession,
   readBridge,
   resolveBootstrap,
   type ResolvedBootstrap,
@@ -39,6 +41,13 @@ function wireClient(client: RpcClient): void {
     useAppStore.getState().setConnection(status);
   });
 
+  // The socket client probes /bootstrap after a close. A 401 is terminal, so this
+  // replaces the app and no reconnect loop ever starts.
+  client.onSignedOut(() => {
+    useAppStore.getState().setConnection('closed');
+    renderSignedOut();
+  });
+
   client.onEvent((event) => {
     const state = useAppStore.getState();
     if (event.type === 'thread.updated') {
@@ -67,6 +76,24 @@ function renderFatal(title: string, detail: string): void {
   );
 }
 
+/**
+ * The terminal state for a revoked or expired device. It replaces the app instead of
+ * painting an error inside it, because nothing on this page can recover: the session
+ * cookie is gone server-side and only a new link from the desktop can pair again.
+ */
+function renderSignedOut(): void {
+  root.render(
+    <div
+      data-testid="signed-out"
+      className="flex h-screen items-center justify-center bg-background p-6"
+    >
+      <p className="max-w-sm text-center text-sm font-semibold text-error">
+        This device is no longer paired, open a new link from the desktop
+      </p>
+    </div>,
+  );
+}
+
 async function boot(): Promise<void> {
   // A phone opens the one-time link first. Claiming it sets the session cookie,
   // then the address bar returns to the app so the router never sees /pair.
@@ -88,6 +115,12 @@ async function boot(): Promise<void> {
   try {
     resolved = await resolveBootstrap();
   } catch (error) {
+    // A 401 is the terminal case: this device's cookie is gone server-side. Anything
+    // else (no bridge, unreachable server) keeps the generic bridge message.
+    if (isBootstrapUnauthorized(error)) {
+      renderSignedOut();
+      return;
+    }
     renderFatal(
       'Could not start the Tuffcode server bridge',
       error instanceof Error
@@ -114,6 +147,7 @@ async function boot(): Promise<void> {
   const client = createRpcClient({
     url: resolved.wsUrl,
     token: resolved.bootstrap.token,
+    probeAuth: () => probeSession(),
   });
   wireClient(client);
 
