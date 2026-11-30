@@ -114,7 +114,15 @@ export async function sendMessage(page: Page, text: string): Promise<void> {
 
 export async function openSettingsSection(
   page: Page,
-  section: 'Appearance' | 'Models' | 'Your Tuffcode' | 'Capabilities' | 'Notifications' | 'Plugins',
+  section:
+    | 'Appearance'
+    | 'Models'
+    | 'Remote access'
+    | 'Your Tuffcode'
+    | 'Capabilities'
+    | 'Web search'
+    | 'Notifications'
+    | 'Plugins',
 ): Promise<void> {
   await page.getByRole('link', { name: 'Settings', exact: true }).click();
   await page.getByRole('link', { name: section, exact: true }).click();

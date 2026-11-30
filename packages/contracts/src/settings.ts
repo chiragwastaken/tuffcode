@@ -9,8 +9,29 @@ export type Theme = ThemeId;
 export const LogLevelSchema = z.enum(['debug', 'info', 'warn', 'error']);
 export type LogLevel = z.infer<typeof LogLevelSchema>;
 
-export const UpdateChannelSchema = z.enum(['stable', 'beta']);
+export const UpdateChannelSchema = z.enum(['stable', 'beta', 'nightly']);
 export type UpdateChannel = z.infer<typeof UpdateChannelSchema>;
+
+/** Search backends the server ships. The id is also the provider's registry key. */
+export const SEARCH_PROVIDER_IDS = ['brave', 'exa'] as const;
+export const SearchProviderIdSchema = z.enum(SEARCH_PROVIDER_IDS);
+export type SearchProviderId = z.infer<typeof SearchProviderIdSchema>;
+
+/** What Settings may learn about the key: whether one exists, never its value. */
+export const SearchStatusSchema = z.object({
+  provider: SearchProviderIdSchema,
+  keyConfigured: z.boolean(),
+  source: z.enum(['stored', 'env']).nullable(),
+});
+export type SearchStatus = z.infer<typeof SearchStatusSchema>;
+
+/** The Test button's report: a hit count or the provider's error. */
+export const SearchTestResultSchema = z.object({
+  ok: z.boolean(),
+  hits: z.number().int().nonnegative(),
+  detail: z.string(),
+});
+export type SearchTestResult = z.infer<typeof SearchTestResultSchema>;
 
 export const InterfaceSizeSchema = z.enum(['compact', 'default', 'comfortable']);
 export type InterfaceSize = z.infer<typeof InterfaceSizeSchema>;
@@ -79,6 +100,8 @@ export const CapabilitiesSchema = z.object({
   todo: z.boolean(),
   worktrees: z.boolean(),
   webFetch: z.boolean(),
+  /** The web_search tool; it is still absent when no provider and key are configured. */
+  webSearch: z.boolean().default(true),
   browser: z.boolean(),
 });
 export type Capabilities = z.infer<typeof CapabilitiesSchema>;
@@ -90,6 +113,7 @@ export const DEFAULT_CAPABILITIES: Capabilities = {
   todo: true,
   worktrees: true,
   webFetch: true,
+  webSearch: true,
   browser: true,
 };
 
@@ -115,6 +139,14 @@ export const DEFAULT_NOTIFICATIONS: NotificationSettings = {
 
 /** Custom instructions are stored up to this length; the prompt budget is in the prompt package. */
 export const CUSTOM_INSTRUCTIONS_MAX_CHARS = 16000;
+
+export const LspSettingsSchema = z.object({
+  /** Append language server diagnostics to successful edit and write results. */
+  postEdit: z.boolean().default(true),
+});
+export type LspSettings = z.infer<typeof LspSettingsSchema>;
+
+export const DEFAULT_LSP_SETTINGS: LspSettings = { postEdit: true };
 
 const SettingsFields = {
   theme: ThemeSchema,
@@ -142,9 +174,13 @@ const SettingsFields = {
   /** False pauses automatic memory capture; recall keeps working while `brainEnabled` is on. */
   brainCapture: z.boolean(),
   capabilities: CapabilitiesSchema,
+  /** The search backend `web_search` uses; the token itself lives in the secret bridge. */
+  searchProvider: SearchProviderIdSchema,
   notifications: NotificationSettingsSchema,
   /** Block system sleep while any agent turn is running. */
   keepAwake: z.boolean(),
+  /** Hide the window instead of quitting when it is closed, so the server keeps running. */
+  keepInTray: z.boolean(),
   subagentModels: SubagentModelsSchema,
   subagentConcurrency: z.number().int().min(1).max(8),
   contextWarningThreshold: z.number().min(0.5).max(0.95),
@@ -153,6 +189,7 @@ const SettingsFields = {
   showContextMeter: z.boolean(),
   paneLayout: z.unknown().optional(),
   remote: RemoteSettingsSchema,
+  lsp: LspSettingsSchema,
 };
 
 export const SettingsSchema = z.object({
@@ -187,8 +224,10 @@ export const SettingsSchema = z.object({
   responseStyle: SettingsFields.responseStyle.default('default'),
   brainCapture: SettingsFields.brainCapture.default(true),
   capabilities: SettingsFields.capabilities.default(() => ({ ...DEFAULT_CAPABILITIES })),
+  searchProvider: SettingsFields.searchProvider.default('brave'),
   notifications: SettingsFields.notifications.default(() => ({ ...DEFAULT_NOTIFICATIONS })),
   keepAwake: SettingsFields.keepAwake.default(false),
+  keepInTray: SettingsFields.keepInTray.default(true),
   subagentModels: SettingsFields.subagentModels.default(emptySubagentModels),
   subagentConcurrency: SettingsFields.subagentConcurrency.default(4),
   contextWarningThreshold: SettingsFields.contextWarningThreshold.default(0.8),
@@ -197,6 +236,7 @@ export const SettingsSchema = z.object({
   showContextMeter: SettingsFields.showContextMeter.default(true),
   paneLayout: SettingsFields.paneLayout,
   remote: SettingsFields.remote.default(() => ({ ...DEFAULT_REMOTE_SETTINGS })),
+  lsp: SettingsFields.lsp.default(() => ({ ...DEFAULT_LSP_SETTINGS })),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

@@ -1,0 +1,18 @@
+[
+  {
+    "type": "result",
+    "subtype": "success",
+    "duration_ms": 1000,
+    "duration_api_ms": 900,
+    "is_error": false,
+    "num_turns": 1,
+    "result": "Done.",
+    "stop_reason": "end_turn",
+    "total_cost_usd": 0.011,
+    "usage": { "input_tokens": 800, "output_tokens": 40 },
+    "modelUsage": {},
+    "permission_denials": [],
+    "uuid": "uuid-result-05",
+    "session_id": "sess_05"
+  }
+]

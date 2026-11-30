@@ -25,7 +25,7 @@ import { dashboardThreads } from './dashboard.js';
 import type { Repos } from './db/repos/index.js';
 import type { DiagnosticsInput } from './diagnostics.js';
 import { createDiagnosticsHandlers } from './diagnostics.js';
-import { RpcError } from './errors.js';
+import { badRequest, RpcError } from './errors.js';
 import type { EventBus } from './events.js';
 import {
   assertGitHubCli,
@@ -36,10 +36,16 @@ import {
   openPullRequest,
   preparePullRequest,
   pushThread,
+  requireWorktree,
   revertCheckpoint,
 } from './git/index.js';
+import { applyHunks, readThreadHunks } from './git/hunks.js';
+import { parsePullRequestNumber, readChecks } from './git/checks.js';
+import { discoverInterfaces } from './interfaces.js';
 import { registerMcpRpc } from './mcp/rpc.js';
 import type { McpService } from './mcp/service.js';
+import { createPeerHandlers } from './peers/rpc.js';
+import type { PeersService } from './peers/service.js';
 import { addProject, listProjects, refreshProject, removeProject } from './projects.js';
 import { createPromptHandlers } from './prompt/rpc.js';
 import { createProviderHandlers } from './providers/rpc.js';
@@ -52,6 +58,8 @@ import {
   type RemotePrincipal,
 } from './remote-policy.js';
 import { createSubagentHandlers } from './subagents/rpc.js';
+import { createSearchHandlers } from './tools/search/rpc.js';
+import type { SearchHolder } from './tools/search/holder.js';
 import type { Subagents } from './subagents/types.js';
 import {
   createThread,
@@ -79,6 +87,10 @@ export interface RpcDeps {
   subagents?: Subagents;
   /** Present once the MCP slice is wired; absent leaves its methods unregistered. */
   mcp?: McpService;
+  /** Present once the peer slice is wired; absent leaves its methods unregistered. */
+  peers?: PeersService;
+  /** The configured search key; present once the search slice is wired. */
+  search?: SearchHolder;
   featureHandlers: readonly RpcHandlers[];
 }
 
@@ -134,6 +146,10 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     pid: process.pid,
     uptimeMs: Date.now() - deps.startedAt,
     dbPath: deps.dbPath,
+    // A peer compares this with the id its claim reported, so the two ends agree on
+    // which machine the link reaches before any thread is relayed.
+    deviceId: deps.repos.remoteSessions.ensureDeviceId(),
+    platform: process.platform,
   }));
 
   define('projects.list', () => listProjects(deps.repos));
@@ -187,15 +203,22 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   );
 
   define('settings.get', () => deps.repos.settings.get());
-  define('settings.set', ({ patch }) => {
+  define('settings.set', async ({ patch }) => {
     const settings = deps.repos.settings.patch(patch);
+    // A provider change rebuilds the search service so the next turn uses it.
+    if (patch.searchProvider !== undefined) await deps.search?.refresh();
     deps.bus.emit({ kind: 'event', type: 'settings.updated', payload: settings });
     return settings;
   });
+  // Read only: the settings UI offers these addresses instead of free text. A paired
+  // device never calls it, so it stays out of REMOTE_ALLOWED_METHODS.
+  define('remote.interfaces', () => ({ candidates: discoverInterfaces() }));
 
-  define('checkpoints.create', ({ threadId, label }) =>
-    createCheckpoint(deps.repos, threadId, label),
-  );
+  define('checkpoints.create', ({ threadId, label }) => {
+    // The live turn is the one the checkpoint belongs to; between turns it stays null.
+    const turnId = deps.runner.listActive().find((run) => run.threadId === threadId)?.turnId;
+    return createCheckpoint(deps.repos, threadId, label, turnId);
+  });
   define('checkpoints.list', ({ threadId }) => listCheckpoints(deps.repos, threadId));
   define('checkpoints.revert', async ({ threadId, checkpointId, confirm }) => {
     // The contract already pins confirm to true; passing it through keeps the
@@ -207,6 +230,19 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   define('diff.get', async ({ threadId, checkpointId }) => ({
     files: await getDiff(deps.repos, threadId, checkpointId),
   }));
+  define('diff.hunks', async ({ threadId }) => ({
+    files: await readThreadHunks(deps.repos, threadId),
+  }));
+  define('diff.applyHunks', (params) => applyHunks(deps.repos, params));
+
+  define('usage.get', ({ threadId }) => {
+    // getThread is the ownership check: an unknown thread is not-found.
+    getThread(deps.repos, threadId);
+    return {
+      turns: deps.repos.turnUsage.listByThread(threadId),
+      total: deps.repos.turnUsage.totalByThread(threadId),
+    };
+  });
 
   define('git.commit', ({ threadId, message }) => commitThread(deps.repos, threadId, message));
   define('git.push', ({ threadId }) => pushThread(deps.repos, threadId));
@@ -220,11 +256,18 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     emitThread(getThread(deps.repos, threadId));
     return result;
   });
+  define('git.checks', async ({ threadId }) => {
+    const { thread, worktreePath } = requireWorktree(deps.repos, threadId);
+    const prNumber = parsePullRequestNumber(thread.prUrl);
+    if (prNumber === null) throw badRequest('thread has no pull request');
+    return readChecks(worktreePath, prNumber);
+  });
 
   register(createRunnerHandlers({ runner: deps.runner }));
-  register(createPromptHandlers({ repos: deps.repos }));
-  register(createContextHandlers({ repos: deps.repos }));
+  register(createPromptHandlers({ repos: deps.repos, runner: deps.runner }));
+  register(createContextHandlers({ repos: deps.repos, runner: deps.runner }));
   register(createProviderHandlers({ providers: deps.providers }));
+  if (deps.search !== undefined) register(createSearchHandlers({ search: deps.search }));
   register(createCommentHandlers({ repos: deps.repos }));
   register(createBrainRpcHandlers(deps.brain));
   define('brain.graph', (params) => buildBrainGraph(deps.repos.brain, params));
@@ -236,6 +279,7 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
     register(createSubagentHandlers({ subagents: deps.subagents }));
   }
   if (deps.mcp !== undefined) registerMcpRpc(register, deps.mcp);
+  if (deps.peers !== undefined) register(createPeerHandlers(deps.peers));
   for (const feature of deps.featureHandlers) register(feature);
 
   return handlers;

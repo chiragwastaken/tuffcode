@@ -2,10 +2,9 @@ import type { AdapterDeps, AdapterLogger, TurnContext, TurnToolOptions } from '@
 import { describe, expect, it } from 'vitest';
 import {
   TUFFCODE_SERVER_NAME,
-  classifyTuffcodeTool,
-  tuffcodeServer,
   tuffcodeToolSpecs,
-} from './tuffcode-tools.js';
+} from '../tuffcode-tool-specs.js';
+import { classifyTuffcodeTool, tuffcodeServer } from './tuffcode-tools.js';
 
 const logger: AdapterLogger = {
   debug() {},
@@ -47,6 +46,7 @@ function options(overrides: Partial<TurnToolOptions> = {}): TurnToolOptions {
     todo: false,
     skill: false,
     webFetch: false,
+    webSearch: false,
     mcp: true,
     ...overrides,
   };
