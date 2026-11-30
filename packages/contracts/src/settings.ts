@@ -9,7 +9,7 @@ export type Theme = ThemeId;
 export const LogLevelSchema = z.enum(['debug', 'info', 'warn', 'error']);
 export type LogLevel = z.infer<typeof LogLevelSchema>;
 
-export const UpdateChannelSchema = z.enum(['stable', 'beta']);
+export const UpdateChannelSchema = z.enum(['stable', 'beta', 'nightly']);
 export type UpdateChannel = z.infer<typeof UpdateChannelSchema>;
 
 export const InterfaceSizeSchema = z.enum(['compact', 'default', 'comfortable']);
@@ -116,6 +116,14 @@ export const DEFAULT_NOTIFICATIONS: NotificationSettings = {
 /** Custom instructions are stored up to this length; the prompt budget is in the prompt package. */
 export const CUSTOM_INSTRUCTIONS_MAX_CHARS = 16000;
 
+export const LspSettingsSchema = z.object({
+  /** Append language server diagnostics to successful edit and write results. */
+  postEdit: z.boolean().default(true),
+});
+export type LspSettings = z.infer<typeof LspSettingsSchema>;
+
+export const DEFAULT_LSP_SETTINGS: LspSettings = { postEdit: true };
+
 const SettingsFields = {
   theme: ThemeSchema,
   shell: z.string().nullable(),
@@ -145,6 +153,8 @@ const SettingsFields = {
   notifications: NotificationSettingsSchema,
   /** Block system sleep while any agent turn is running. */
   keepAwake: z.boolean(),
+  /** Hide the window instead of quitting when it is closed, so the server keeps running. */
+  keepInTray: z.boolean(),
   subagentModels: SubagentModelsSchema,
   subagentConcurrency: z.number().int().min(1).max(8),
   contextWarningThreshold: z.number().min(0.5).max(0.95),
@@ -153,6 +163,7 @@ const SettingsFields = {
   showContextMeter: z.boolean(),
   paneLayout: z.unknown().optional(),
   remote: RemoteSettingsSchema,
+  lsp: LspSettingsSchema,
 };
 
 export const SettingsSchema = z.object({
@@ -189,6 +200,7 @@ export const SettingsSchema = z.object({
   capabilities: SettingsFields.capabilities.default(() => ({ ...DEFAULT_CAPABILITIES })),
   notifications: SettingsFields.notifications.default(() => ({ ...DEFAULT_NOTIFICATIONS })),
   keepAwake: SettingsFields.keepAwake.default(false),
+  keepInTray: SettingsFields.keepInTray.default(true),
   subagentModels: SettingsFields.subagentModels.default(emptySubagentModels),
   subagentConcurrency: SettingsFields.subagentConcurrency.default(4),
   contextWarningThreshold: SettingsFields.contextWarningThreshold.default(0.8),
@@ -197,6 +209,7 @@ export const SettingsSchema = z.object({
   showContextMeter: SettingsFields.showContextMeter.default(true),
   paneLayout: SettingsFields.paneLayout,
   remote: SettingsFields.remote.default(() => ({ ...DEFAULT_REMOTE_SETTINGS })),
+  lsp: SettingsFields.lsp.default(() => ({ ...DEFAULT_LSP_SETTINGS })),
 });
 export type Settings = z.infer<typeof SettingsSchema>;
 

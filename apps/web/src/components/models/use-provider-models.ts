@@ -107,9 +107,14 @@ async function requestModels(
 // store is module-level so two components showing the same provider stay in
 // sync and a reopen never re-runs discovery.
 const states = new Map<string, ProviderModelsState>();
-const listeners = new Map<string, Set<() => void>>();
+const listeners = new Map<string, Set<(state: ProviderModelsState) => void>>();
 const inflight = new Map<string, Promise<void>>();
 const started = new Set<string>();
+/**
+ * Bumped by an invalidation. A request that started before it must not commit its
+ * payload afterwards, or the pre-reload list would land on top of the fresh one.
+ */
+let generation = 0;
 
 function snapshot(providerId: string): ProviderModelsState {
   return states.get(providerId) ?? EMPTY_PROVIDER_MODELS;
@@ -118,7 +123,8 @@ function snapshot(providerId: string): ProviderModelsState {
 function emit(providerId: string): void {
   const set = listeners.get(providerId);
   if (!set) return;
-  for (const listener of set) listener();
+  const state = snapshot(providerId);
+  for (const listener of set) listener(state);
 }
 
 function commit(providerId: string, state: ProviderModelsState): void {
@@ -126,7 +132,10 @@ function commit(providerId: string, state: ProviderModelsState): void {
   emit(providerId);
 }
 
-function subscribeProviderModels(providerId: string, listener: () => void): () => void {
+export function subscribeProviderModels(
+  providerId: string,
+  listener: (state: ProviderModelsState) => void,
+): () => void {
   let set = listeners.get(providerId);
   if (!set) {
     set = new Set();
@@ -147,28 +156,56 @@ function loadProviderModels(
   const existing = inflight.get(providerId);
   if (existing) return existing;
 
+  const requestGeneration = generation;
   started.add(providerId);
   commit(providerId, beginProviderModelsLoad(snapshot(providerId)));
 
   const task = (async () => {
     try {
       const payload = await requestModels(rpc, providerId, options.refresh === true);
-      commit(providerId, applyProviderModels(snapshot(providerId), payload));
+      if (requestGeneration === generation) {
+        commit(providerId, applyProviderModels(snapshot(providerId), payload));
+      }
     } catch (error) {
-      commit(
-        providerId,
-        failProviderModels(
-          snapshot(providerId),
-          error instanceof Error ? error.message : 'Could not load models.',
-        ),
-      );
+      if (requestGeneration === generation) {
+        commit(
+          providerId,
+          failProviderModels(
+            snapshot(providerId),
+            error instanceof Error ? error.message : 'Could not load models.',
+          ),
+        );
+      }
     } finally {
-      inflight.delete(providerId);
+      if (requestGeneration === generation) inflight.delete(providerId);
     }
   })();
 
   inflight.set(providerId, task);
   return task;
+}
+
+/**
+ * Loads a provider once per cache generation. The hook calls this on mount, so a
+ * provider already in the cache is not fetched again until an invalidation.
+ */
+export function ensureProviderModels(rpc: RpcClient, providerId: string): Promise<void> {
+  if (started.has(providerId)) return inflight.get(providerId) ?? Promise.resolve();
+  return loadProviderModels(rpc, providerId);
+}
+
+/**
+ * Drops the cached lists after the server's provider rows changed and re-fetches every
+ * provider a mounted picker shows. A provider nobody is showing is fetched on its next
+ * mount, so a closed picker cannot reopen on a pre-reload list either.
+ */
+export function invalidateProviderModels(rpc: RpcClient): Promise<void> {
+  generation += 1;
+  started.clear();
+  inflight.clear();
+  return Promise.all(
+    [...listeners.keys()].map((providerId) => ensureProviderModels(rpc, providerId)),
+  ).then(() => undefined);
 }
 
 function addManualProviderModel(providerId: string, modelId: string): void {
@@ -193,8 +230,8 @@ export function useProviderModels(providerId: string | undefined): UseProviderMo
       return;
     }
     setState(snapshot(providerId));
-    const unsubscribe = subscribeProviderModels(providerId, () => setState(snapshot(providerId)));
-    if (!started.has(providerId)) void loadProviderModels(rpc, providerId);
+    const unsubscribe = subscribeProviderModels(providerId, (next) => setState(next));
+    void ensureProviderModels(rpc, providerId);
     return unsubscribe;
   }, [providerId, rpc]);
 

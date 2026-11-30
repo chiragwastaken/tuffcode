@@ -4,12 +4,15 @@ import { fileURLToPath } from 'node:url';
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   nativeTheme,
   Notification,
+  powerMonitor,
   powerSaveBlocker,
   shell,
+  type IpcMainInvokeEvent,
   type OpenDialogOptions,
 } from 'electron';
 import { dbPath, serverJsonPath, tuffcodeHome } from '@tuffcode/shared';
@@ -25,20 +28,38 @@ import {
   PICK_FILE_CHANNEL,
   PICK_FOLDER_CHANNEL,
   SET_THEME_CHANNEL,
+  TRAY_STATE_CHANNEL,
+  TRAY_STOP_ALL_CHANNEL,
+  WINDOW_CLOSE_CHANNEL,
+  WINDOW_MINIMIZE_CHANNEL,
+  WINDOW_TOGGLE_MAXIMIZE_CHANNEL,
   attachSecretBridge,
+  createRetainer,
   deliverNotification,
   isExternalUrl,
   isTheme,
   parseNotifyRequest,
   parsePickFileRequest,
+  parseTrayReport,
   type BootstrapInfo,
   type NotificationDelivery,
+  type NotificationShowOutcome,
   type NotifyTestResult,
   type UpdateCheckOutcome,
 } from './bridge';
 import { createMainLogger } from './logger';
+import {
+  cliInvocation,
+  createSafeStorageCredentials,
+  requiresNodeReExec,
+  resolveCliEntry,
+  runCliInProcess,
+  shouldRunCliInProcess,
+  spawnCli,
+} from './cli';
+import { createShutdownController, installShutdownSources } from './lifecycle';
 import { createApplicationMenu } from './menu';
-import { createSecretStore } from './secrets';
+import { createSecretStore, type SecretStatus } from './secrets';
 import {
   readServerConnection,
   resolveServerEntry,
@@ -56,6 +77,7 @@ import {
 } from './theme';
 import { checkNow, checkUpdatesOnStart, setupUpdater } from './updater';
 import { resolveUserDataPath } from './user-data';
+import { EMPTY_TRAY_STATE, createTray, type TrayHandle, type TrayState } from './tray';
 
 const currentDir = fileURLToPath(new URL('.', import.meta.url));
 const logger = createMainLogger();
@@ -63,9 +85,27 @@ const logger = createMainLogger();
 let mainWindow: BrowserWindow | null = null;
 let server: RunningServer | null = null;
 let bootstrap: BootstrapInfo | null = null;
+
+// One shutdown path for a window close, a POSIX signal and a logind shutdown.
+const shutdown = createShutdownController({
+  getServer: () => server,
+  stopServer: (running) => stopServer(running, logger),
+  quit: () => app.quit(),
+  logger,
+});
+
+/** Set by before-quit so the window close is a real quit rather than a hide. */
 let isQuitting = false;
+let tray: TrayHandle | null = null;
+/** Last report from the renderer; the neutral default keeps the menu populated. */
+let trayState: TrayState = EMPTY_TRAY_STATE;
+/** What the renderer asked for through `setKeepAwake`, before the hidden-window force. */
+let requestedKeepAwake = false;
 
 app.setName('Tuffcode');
+// Linux associates the window with its .desktop entry through this name, which must
+// match electron-builder's desktopName and land before `ready`.
+if (process.platform === 'linux') app.setDesktopName('tuffcode.desktop');
 
 // The single-instance lock is keyed on `userData`, so an override has to land before
 // `requestSingleInstanceLock()` below. Tests and parallel worktrees set this to a temp
@@ -82,14 +122,29 @@ function rendererIndexFile(): string {
     : resolve(app.getAppPath(), '../web/dist/index.html');
 }
 
+/**
+ * Linux window icon: the dev tree keeps the PNG in resources, and a packaged build may
+ * carry a copy beside the app resources. Windows keeps using the ICO from packaging.
+ */
+function linuxWindowIcon(): string | undefined {
+  if (process.platform !== 'linux') return undefined;
+  const candidates = [
+    join(currentDir, '../../resources/icon.png'),
+    join(process.resourcesPath, 'icon.png'),
+  ];
+  return candidates.find((path) => existsSync(path));
+}
+
 function createWindow(theme: ResolvedTheme): BrowserWindow {
   const { backgroundColor, titleBarOverlay } = windowChromeOptions(theme);
+  const icon = linuxWindowIcon();
   const window = new BrowserWindow({
     width: 1100,
     height: 780,
     minWidth: 400,
     minHeight: 360,
     backgroundColor,
+    ...(icon === undefined ? {} : { icon }),
     show: false,
     titleBarStyle: 'hidden',
     titleBarOverlay,
@@ -108,6 +163,17 @@ function createWindow(theme: ResolvedTheme): BrowserWindow {
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null;
   });
+  // With the setting on, the close button hides the window and the server keeps running.
+  // Explicit Quit sets `isQuitting` in before-quit, so it is never intercepted.
+  window.on('close', (event) => {
+    logger.info('window close requested', { isQuitting, keepInTray: trayState.keepInTray });
+    if (isQuitting || !trayState.keepInTray) return;
+    event.preventDefault();
+    window.hide();
+    refreshKeepAwake();
+  });
+  window.on('show', refreshKeepAwake);
+  window.on('hide', refreshKeepAwake);
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', (event, url) => {
     if (url !== window.webContents.getURL()) event.preventDefault();
@@ -128,27 +194,149 @@ function setKeepAwake(on: boolean): void {
   }
 }
 
-/** A notification click restores the window and lets the renderer route itself. */
-function focusForNotification(route: string | undefined): void {
+/**
+ * The renderer's keep-awake request, plus a forced blocker while a turn runs and the
+ * window is hidden: a long run must not be suspended just because the UI is in the tray.
+ */
+function refreshKeepAwake(): void {
+  const window = mainWindow;
+  const hidden = window !== null && !window.isDestroyed() && !window.isVisible();
+  const forced = hidden && trayState.runningThreadIds.length > 0;
+  setKeepAwake(requestedKeepAwake || forced);
+}
+
+/** Shows a hidden, minimized or unfocused window; tray Open and a second launch use it. */
+function showMainWindow(): void {
   const window = mainWindow;
   if (window === null || window.isDestroyed()) return;
-  if (window.isMinimized()) window.restore();
+  // `restore()` is harmless when the window is not minimized, and it de-iconifies a
+  // window the WM minimized outside Electron's own state.
+  window.restore();
+  window.show();
   window.focus();
-  if (route !== undefined) {
-    window.webContents.send(MENU_ACTION_CHANNEL, `${NAVIGATE_ACTION_PREFIX}${route}`);
+  refreshKeepAwake();
+}
+
+/** A notification click restores the window and lets the renderer route itself. */
+function focusForNotification(route: string | undefined): void {
+  showMainWindow();
+  const window = mainWindow;
+  if (window === null || window.isDestroyed() || route === undefined) return;
+  window.webContents.send(MENU_ACTION_CHANNEL, `${NAVIGATE_ACTION_PREFIX}${route}`);
+}
+
+/** The PNG the tray uses: the desktop resource, then the web icons in dev and packaged. */
+function trayIconPath(): string | null {
+  const candidates = [
+    join(currentDir, '../../resources/icon.png'),
+    resolve(app.getAppPath(), '../web/public/icons/icon-192.png'),
+    join(process.resourcesPath, 'web', 'icons', 'icon-192.png'),
+  ];
+  return candidates.find((path) => existsSync(path)) ?? null;
+}
+
+/**
+ * Creates a fresh pairing code through the same endpoint the settings screen uses and
+ * puts its URL on the clipboard. The tray never carries the URL itself.
+ */
+async function copyPairingLink(): Promise<void> {
+  const info = bootstrap;
+  if (info === null) return;
+  try {
+    const response = await fetch(`http://127.0.0.1:${info.port}/pair/create`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${info.token}`,
+        'content-type': 'application/json',
+      },
+    });
+    if (!response.ok) throw new Error(`pair/create answered HTTP ${response.status}`);
+    const payload: unknown = await response.json();
+    const url =
+      typeof payload === 'object' && payload !== null ? Reflect.get(payload, 'url') : undefined;
+    if (typeof url !== 'string' || url.length === 0) {
+      throw new Error('pair/create returned no url');
+    }
+    clipboard.writeText(url);
+  } catch (error) {
+    logger.warn('copy pairing link failed', {
+      reason: error instanceof Error ? error.message : String(error),
+    });
   }
 }
+
+function setupTray(): void {
+  const icon = trayIconPath();
+  if (icon === null) {
+    logger.warn('tray icon not found');
+    return;
+  }
+  try {
+    tray = createTray({
+      icon,
+      initial: trayState,
+      open: showMainWindow,
+      copyPairingLink: () => void copyPairingLink(),
+      stopAllRuns: (threadIds) => {
+        const window = mainWindow;
+        if (window === null || window.isDestroyed()) return;
+        window.webContents.send(TRAY_STOP_ALL_CHANNEL, [...threadIds]);
+      },
+      quit: () => app.quit(),
+    });
+  } catch (error) {
+    logger.warn('tray unavailable', {
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
+/** Electron drops a notification's click handler when the JS object is collected. */
+const MAX_LIVE_NOTIFICATIONS = 20;
+const NOTIFICATION_SHOW_TIMEOUT_MS = 5_000;
+const liveNotifications = createRetainer<Notification>(MAX_LIVE_NOTIFICATIONS);
 
 const notificationDelivery: NotificationDelivery = {
   isSupported: () => Notification.isSupported(),
   show: (options, route) => {
     const notification = new Notification(options);
+    const id = liveNotifications.retain(notification);
+    const { promise, resolve } = Promise.withResolvers<NotificationShowOutcome>();
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const settle = (outcome: NotificationShowOutcome): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(outcome);
+    };
+    timer = setTimeout(() => {
+      settle({ shown: false, error: 'the notification daemon did not answer' });
+    }, NOTIFICATION_SHOW_TIMEOUT_MS);
+
+    notification.on('show', () => settle({ shown: true }));
+    notification.on('failed', (_event, error) => {
+      liveNotifications.release(id);
+      // Electron logs the libnotify detail itself and passes an empty string here.
+      settle({
+        shown: false,
+        error: error.length > 0 ? error : 'the notification daemon did not show it',
+      });
+    });
     notification.on('click', () => {
+      liveNotifications.release(id);
       focusForNotification(route);
     });
+    notification.on('close', () => liveNotifications.release(id));
     notification.show();
+    return promise;
   },
 };
+
+function windowFromEvent(event: IpcMainInvokeEvent): BrowserWindow | null {
+  const window = BrowserWindow.fromWebContents(event.sender);
+  return window === null || window.isDestroyed() ? null : window;
+}
 
 function registerIpcHandlers(): void {
   ipcMain.handle(BOOTSTRAP_CHANNEL, (): BootstrapInfo => {
@@ -192,14 +380,15 @@ function registerIpcHandlers(): void {
   ipcMain.on(NOTIFY_CHANNEL, (_event, raw: unknown) => {
     const request = parseNotifyRequest(raw);
     if (request === null) return;
-    const result = deliverNotification(request, notificationDelivery);
-    if (result.error !== undefined) {
-      logger.warn('notification failed', { reason: result.error });
-    }
+    void deliverNotification(request, notificationDelivery).then((result) => {
+      if (result.error !== undefined) {
+        logger.warn('notification failed', { reason: result.error });
+      }
+    });
   });
 
   // Invoked by the Settings test button so the renderer can report what happened.
-  ipcMain.handle(NOTIFY_TEST_CHANNEL, (_event, raw: unknown): NotifyTestResult => {
+  ipcMain.handle(NOTIFY_TEST_CHANNEL, async (_event, raw: unknown): Promise<NotifyTestResult> => {
     const request = parseNotifyRequest(raw);
     if (request === null) {
       return {
@@ -208,7 +397,7 @@ function registerIpcHandlers(): void {
         error: 'The notification request was rejected.',
       };
     }
-    const result = deliverNotification(request, notificationDelivery);
+    const result = await deliverNotification(request, notificationDelivery);
     if (result.error !== undefined) {
       logger.warn('test notification failed', { reason: result.error });
     }
@@ -216,13 +405,24 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.on(KEEP_AWAKE_CHANNEL, (_event, on: unknown) => {
-    setKeepAwake(on === true);
+    requestedKeepAwake = on === true;
+    refreshKeepAwake();
+  });
+
+  ipcMain.on(TRAY_STATE_CHANNEL, (_event, raw: unknown) => {
+    const report = parseTrayReport(raw);
+    if (report === null) return;
+    trayState = report;
+    tray?.update(report);
+    refreshKeepAwake();
   });
 
   ipcMain.on(OPEN_EXTERNAL_CHANNEL, (_event, url: unknown) => {
     if (!isExternalUrl(url)) return;
     void shell.openExternal(url).catch((error: unknown) => {
-      logger.warn('open external failed', { reason: error instanceof Error ? error.message : String(error) });
+      logger.warn('open external failed', {
+        reason: error instanceof Error ? error.message : String(error),
+      });
     });
   });
 
@@ -235,6 +435,23 @@ function registerIpcHandlers(): void {
       BrowserWindow.getFocusedWindow() ?? BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
     if (target === null || target.isDestroyed()) return;
     applyThemeChrome(target, resolved);
+  });
+
+  // Caption controls for the frameless window; each handler resolves after the window
+  // transition so the renderer can keep the button disabled meanwhile.
+  ipcMain.handle(WINDOW_MINIMIZE_CHANNEL, (event): void => {
+    windowFromEvent(event)?.minimize();
+  });
+
+  ipcMain.handle(WINDOW_TOGGLE_MAXIMIZE_CHANNEL, (event): void => {
+    const target = windowFromEvent(event);
+    if (target === null) return;
+    if (target.isMaximized()) target.unmaximize();
+    else target.maximize();
+  });
+
+  ipcMain.handle(WINDOW_CLOSE_CHANNEL, (event): void => {
+    windowFromEvent(event)?.close();
   });
 }
 
@@ -294,7 +511,7 @@ async function startServerProcess(): Promise<RunningServer | null> {
   }
 }
 
-function readBootstrap(port: number): BootstrapInfo | null {
+function readBootstrap(port: number, secrets: SecretStatus): BootstrapInfo | null {
   try {
     const connection = readServerConnection(serverJsonPath(), port);
     return {
@@ -303,6 +520,7 @@ function readBootstrap(port: number): BootstrapInfo | null {
       version: app.getVersion(),
       platform: process.platform,
       home: tuffcodeHome(),
+      secrets,
     };
   } catch (error) {
     showStartupError(
@@ -328,6 +546,20 @@ async function bootstrapApplication(): Promise<void> {
   const window = createWindow(readPersistedTheme(dbPath()));
   mainWindow = window;
   createApplicationMenu(window);
+  setupTray();
+
+  // Register after ready, because Electron installs its own POSIX handlers during
+  // startup, and with the window in hand, because Windows delivers a logoff or restart
+  // as a window session end. The installer registers only what this platform can
+  // deliver and logs the list once.
+  installShutdownSources({
+    platform: process.platform,
+    process,
+    powerMonitor,
+    window,
+    request: shutdown.request,
+    logger,
+  });
 
   const running = await starting;
   if (running === null) {
@@ -335,9 +567,10 @@ async function bootstrapApplication(): Promise<void> {
     return;
   }
   server = running;
-  attachSecretBridge(running.child, createSecretStore(), logger);
+  const secretStore = createSecretStore();
+  attachSecretBridge(running.child, secretStore, logger);
 
-  const info = readBootstrap(running.port);
+  const info = readBootstrap(running.port, secretStore.status());
   if (info === null) {
     server = null;
     await stopServer(running, logger).catch(() => undefined);
@@ -358,7 +591,7 @@ async function bootstrapApplication(): Promise<void> {
   }
 
   void running.exited.then((code) => {
-    if (isQuitting) return;
+    if (shutdown.isShuttingDown()) return;
     logger.warn('server exited unexpectedly', { code });
   });
 
@@ -369,40 +602,164 @@ async function bootstrapApplication(): Promise<void> {
   logger.info('main process ready', { port: running.port });
 }
 
-const hasSingleInstanceLock = app.requestSingleInstanceLock();
+/**
+ * `tuffcode connect` and `tuffcode serve` answer before any window or server process
+ * exists. `connect` runs in this process so safeStorage can seal the session
+ * credential, except on a headless Linux host where Electron cannot start; `serve`
+ * always runs as plain Node so it works headless and outlives the desktop lifecycle.
+ * All of them use the same `packages/server/dist/cli.js` bundle.
+ */
+async function runCliMode(argv: readonly string[]): Promise<void> {
+  const entry = resolveCliEntry({
+    envEntry: process.env['TUFFCODE_CLI_ENTRY'],
+    packaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath(),
+  });
+  if (!existsSync(entry)) {
+    process.stderr.write(
+      `error: the CLI bundle is missing at ${entry}.\nBuild it first:\n  ${serverBuildCommand()}\n`,
+    );
+    await flushAndExit(1);
+    return;
+  }
+  // Electron's event loop cannot start without a display, so a displayless Linux host
+  // replaces this process with the same binary running as Node before the loop begins.
+  if (requiresNodeReExec(process.platform, process.env)) {
+    reExecAsNode(entry, argv);
+    return;
+  }
+  // Chromium's own logging would otherwise interleave with the JSON document a
+  // script consumes; the CLI reports its own errors.
+  app.commandLine.appendSwitch('log-level', '3');
+  const io = {
+    stdout: (text: string): void => {
+      process.stdout.write(text);
+    },
+    stderr: (text: string): void => {
+      process.stderr.write(text);
+    },
+  };
 
-if (!hasSingleInstanceLock) {
-  app.quit();
+  if (argv[0] === 'serve' || !shouldRunCliInProcess(argv[0], process.platform, process.env)) {
+    const child = spawnCli({ entry, argv, env: process.env });
+    let interruptions = 0;
+    const onInterrupt = (): void => {
+      interruptions += 1;
+      // The child is in the same console group, so the first Ctrl+C reaches it. A
+      // second one forces the exit if the signal did not land.
+      if (interruptions > 1) child.kill();
+    };
+    process.on('SIGINT', onInterrupt);
+    process.on('SIGTERM', onInterrupt);
+    try {
+      await flushAndExit(await child.exited);
+    } finally {
+      process.off('SIGINT', onInterrupt);
+      process.off('SIGTERM', onInterrupt);
+    }
+    return;
+  }
+
+  // safeStorage requires the app to be ready, and this mode never opens a window.
+  await app.whenReady();
+  const code = await runCliInProcess({
+    entry,
+    argv,
+    io,
+    credentials: createSafeStorageCredentials(),
+  });
+  await flushAndExit(code);
+}
+
+/** `app.exit` is immediate, so a piped JSON document must reach the OS first. */
+async function flushAndExit(code: number): Promise<void> {
+  await Promise.all([flushStream(process.stdout), flushStream(process.stderr)]);
+  app.exit(code);
+}
+
+function flushStream(stream: NodeJS.WriteStream): Promise<void> {
+  const { promise, resolve: settle } = Promise.withResolvers<void>();
+  try {
+    stream.write('', () => settle());
+  } catch {
+    settle();
+  }
+  return promise;
+}
+
+/**
+ * Replaces this Electron process with the same binary running the CLI bundle as Node.
+ * execve keeps the caller's streams and turns the CLI's exit code into the process exit
+ * code, and it happens before Electron's event loop, which cannot start without a
+ * display. It never returns on success.
+ */
+function reExecAsNode(entry: string, argv: readonly string[]): void {
+  try {
+    process.execve?.(process.execPath, [process.execPath, entry, ...argv], {
+      ...process.env,
+      ELECTRON_RUN_AS_NODE: '1',
+    });
+  } catch (error) {
+    process.stderr.write(
+      `error: the CLI cannot start without a display: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    app.exit(1);
+    return;
+  }
+  process.stderr.write('error: the CLI cannot start without a display on this runtime.\n');
+  app.exit(1);
+}
+
+const cliArgv = cliInvocation(process.argv, app.isPackaged);
+
+if (cliArgv !== undefined) {
+  void runCliMode(cliArgv).catch(async (error: unknown) => {
+    process.stderr.write(`error: ${error instanceof Error ? error.message : String(error)}\n`);
+    await flushAndExit(1);
+  });
 } else {
-  app.on('second-instance', () => {
-    if (mainWindow === null) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  });
+  const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
-  app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
-  });
+  if (!hasSingleInstanceLock) {
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      // A hidden tray window still holds the lock, so a second launch reopens it instead
+      // of starting a second server.
+      showMainWindow();
+    });
 
-  app.on('before-quit', (event) => {
-    if (isQuitting || server === null) return;
-    event.preventDefault();
-    isQuitting = true;
-    const running = server;
-    server = null;
-    void stopServer(running, logger).finally(() => {
+    app.on('window-all-closed', () => {
+      if (process.platform === 'darwin') return;
+      // With keep-in-tray on, the close button only hides the window; the tray owns the
+      // app lifecycle and Quit is the only path that ends the server.
+      if (trayState.keepInTray) return;
       app.quit();
     });
-  });
 
-  void app
-    .whenReady()
-    .then(bootstrapApplication)
-    .catch((error: unknown) => {
-      showStartupError(
-        'Tuffcode could not start',
-        error instanceof Error ? error.message : String(error),
-      );
-      app.quit();
+    app.on('before-quit', (event) => {
+      // Explicit Quit always stops the server, from the tray, a hidden window or the menu.
+      // The shared controller owns the drain; this flag only stops the close handler
+      // from hiding the window on the way out.
+      isQuitting = true;
+      if (shutdown.interceptQuit()) event.preventDefault();
     });
+
+    app.on('will-quit', () => {
+      tray?.destroy();
+      tray = null;
+    });
+
+    void app
+      .whenReady()
+      .then(() => bootstrapApplication())
+      .catch((error: unknown) => {
+        showStartupError(
+          'Tuffcode could not start',
+          error instanceof Error ? error.message : String(error),
+        );
+        app.quit();
+      });
+  }
 }

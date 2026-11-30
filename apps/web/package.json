@@ -31,10 +31,12 @@
     "shiki": "catalog:",
     "sonner": "catalog:",
     "tailwind-merge": "catalog:",
+    "uqr": "0.1.3",
     "zustand": "catalog:"
   },
   "devDependencies": {
     "@tailwindcss/vite": "catalog:",
+    "jsqr": "1.4.0",
     "tailwindcss": "catalog:"
   }
 }

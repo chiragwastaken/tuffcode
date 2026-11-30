@@ -1,0 +1,424 @@
+name: Nightly
+
+on:
+  schedule:
+    # 03:00 UTC daily.
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# A nightly supersedes the previous one, and a superseded run must not race the
+# newer one onto the same tag.
+concurrency:
+  group: nightly
+  cancel-in-progress: true
+
+env:
+  # `nightly` is the update channel, not a git tag: electron-updater's GitHub
+  # provider only sees releases whose tag is valid semver with a prerelease, so
+  # each build gets its own `v<version>-nightly.<date>.<sha>` tag and the
+  # channel files are `nightly.yml` and `nightly-linux.yml`.
+  NIGHTLY_CHANNEL: nightly
+
+jobs:
+  linux:
+    name: Nightly Linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # The stamp is written before any build so the packaged package.json
+      # version, and therefore app.getVersion() and /health, carries it.
+      - name: Stamp the nightly version
+        shell: bash
+        run: |
+          base=$(node -p "require('./apps/desktop/package.json').version.split('-')[0]")
+          # The day comes from the commit, not the wall clock: both jobs and a
+          # re-run of the same commit must produce the same stamp. With
+          # `date -u` a run crossing midnight UTC built the two platforms under
+          # different versions and published one tag carrying two manifests.
+          day=$(git log -1 --date=format:%Y%m%d --format=%cd)
+          stamp="${base}-nightly.${day}.${GITHUB_SHA:0:7}"
+          STAMP="$stamp" node -e "
+            const fs = require('node:fs');
+            const file = 'apps/desktop/package.json';
+            const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+            pkg.version = process.env.STAMP;
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
+          "
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          echo "nightly version $stamp"
+
+      - name: Build server and renderer
+        run: |
+          pnpm build:server
+          pnpm --filter @tuffcode/desktop run build
+
+      # The linux targets and artifact names are CLI overrides so this works on
+      # main today. PR #50 moves them into electron-builder.yml with the same
+      # names, so the assets do not move when it lands. --publish never keeps
+      # electron-builder away from GitHub; the publish job owns the tag.
+      # PR #50 moves the icon set, the maintainer and the homepage into the
+      # config. Until it lands, a linux build fails three ways on this tree:
+      # the icon falls back to win.icon (icon.ico) and the icon tool rejects it
+      # with 'Unsupported input format ".ico"'; deb needs a maintainer and a
+      # project homepage (run 46290054223). Each override applies only while the
+      # config lacks the value, so #50 wins when it lands and nothing here has
+      # to be deleted.
+      - name: Build AppImage and deb
+        run: |
+          extra=()
+          [ -d apps/desktop/resources/icons ] \
+            || extra+=(-c.linux.icon="$PWD/apps/web/public/icons/icon-512.png")
+          grep -q '^[[:space:]]*maintainer:' apps/desktop/electron-builder.yml \
+            || extra+=(-c.linux.maintainer='chiragwastaken <chiragdesign7275@gmail.com>')
+          [ -n "$(node -p "require('./apps/desktop/package.json').homepage || ''")" ] \
+            || extra+=(-c.extraMetadata.homepage='https://github.com/tuffcode-net/tuffcode')
+          pnpm --filter @tuffcode/desktop exec electron-builder --linux AppImage deb --publish never \
+            "${extra[@]}" \
+            -c.publish.channel=$NIGHTLY_CHANNEL \
+            -c.linux.executableName=tuffcode \
+            -c.appImage.artifactName='Tuffcode-${version}-${arch}.AppImage' \
+            -c.deb.artifactName='Tuffcode_${version}_${arch}.deb'
+
+      - name: Write SHA256SUMS-linux
+        run: |
+          cd apps/desktop/dist
+          sha256sum Tuffcode-*.AppImage Tuffcode_*.deb > SHA256SUMS-linux
+          cat SHA256SUMS-linux
+          sha256sum -c SHA256SUMS-linux
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces, which the packaged
+      # Chromium sandbox needs on a runner that cannot use the setuid helper.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns > /dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      # Smoke: run the AppImage itself (extracted, so no libfuse2 needed), wait
+      # for the server handshake under TUFFCODE_HOME, and require /health to
+      # report the stamp.
+      - name: Smoke the AppImage
+        shell: bash
+        run: |
+          artifact=$(ls apps/desktop/dist/Tuffcode-*.AppImage | head -1)
+          echo "smoke $artifact, expecting $STAMP"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          xvfb-run -a -s "-screen 0 1920x1080x24" node - "$artifact" "$STAMP" <<'NODE'
+          const { spawn } = require('node:child_process');
+          const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+          const { tmpdir } = require('node:os');
+          const { join } = require('node:path');
+
+          const [artifact, expected] = process.argv.slice(2);
+          const home = mkdtempSync(join(tmpdir(), 'nightly-home-'));
+          const data = mkdtempSync(join(tmpdir(), 'nightly-data-'));
+          const child = spawn(artifact, [], {
+            env: {
+              ...process.env,
+              TUFFCODE_HOME: home,
+              LOCALAPPDATA: data,
+              APPDATA: data,
+              USERPROFILE: home,
+              HOME: home,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let output = '';
+          child.stdout.on('data', (chunk) => (output += chunk));
+          child.stderr.on('data', (chunk) => (output += chunk));
+
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          (async () => {
+            const deadline = Date.now() + 120_000;
+            let info;
+            while (Date.now() < deadline) {
+              try {
+                info = JSON.parse(readFileSync(join(home, 'server.json'), 'utf8'));
+                break;
+              } catch {
+                if (child.exitCode !== null) break;
+                await sleep(200);
+              }
+            }
+            if (info === undefined) {
+              console.error('smoke: server.json never appeared');
+              console.error(output);
+              child.kill('SIGKILL');
+              process.exit(1);
+            }
+            const response = await fetch('http://127.0.0.1:' + info.port + '/health', {
+              signal: AbortSignal.timeout(10_000),
+            });
+            const body = await response.json();
+            console.log('smoke: /health', JSON.stringify(body));
+            if (response.status !== 200 || body.ok !== true) {
+              console.error('smoke: /health is not ok');
+              child.kill('SIGKILL');
+              process.exit(1);
+            }
+            if (body.version !== expected) {
+              console.error('smoke: version ' + body.version + ' != ' + expected);
+              child.kill('SIGKILL');
+              process.exit(1);
+            }
+            console.log('smoke ok: ' + artifact + ' reports ' + body.version);
+            child.kill('SIGTERM');
+            await sleep(3_000);
+            if (child.exitCode === null) child.kill('SIGKILL');
+            rmSync(home, { recursive: true, force: true });
+            rmSync(data, { recursive: true, force: true });
+            process.exit(0);
+          })();
+          NODE
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-linux
+          path: |
+            apps/desktop/dist/Tuffcode-*.AppImage
+            apps/desktop/dist/Tuffcode_*.deb
+            apps/desktop/dist/SHA256SUMS-linux
+            apps/desktop/dist/nightly-linux.yml
+          if-no-files-found: error
+
+  windows:
+    name: Nightly Windows
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.3.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Stamp the nightly version
+        shell: bash
+        run: |
+          base=$(node -p "require('./apps/desktop/package.json').version.split('-')[0]")
+          # The day comes from the commit, not the wall clock: both jobs and a
+          # re-run of the same commit must produce the same stamp. With
+          # `date -u` a run crossing midnight UTC built the two platforms under
+          # different versions and published one tag carrying two manifests.
+          day=$(git log -1 --date=format:%Y%m%d --format=%cd)
+          stamp="${base}-nightly.${day}.${GITHUB_SHA:0:7}"
+          STAMP="$stamp" node -e "
+            const fs = require('node:fs');
+            const file = 'apps/desktop/package.json';
+            const pkg = JSON.parse(fs.readFileSync(file, 'utf8'));
+            pkg.version = process.env.STAMP;
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + '\n');
+          "
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          echo "nightly version $stamp"
+
+      # build:win is --publish never but hardcodes the default channel, so the
+      # installer is built the same way with the nightly channel manifest.
+      # shell: bash is required: the default shell on windows-latest is pwsh,
+      # which treats the backslash continuation as an argument and fails with
+      # 'Unknown argument: \' (run 46289861339).
+      - name: Build NSIS installer
+        shell: bash
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          pnpm -w run build:server
+          pnpm --filter @tuffcode/desktop run build
+          pnpm --filter @tuffcode/desktop exec electron-builder --win nsis --publish never \
+            -c.publish.channel=$NIGHTLY_CHANNEL
+
+      - name: Write SHA256SUMS-windows
+        shell: bash
+        run: |
+          cd apps/desktop/dist
+          sha256sum Tuffcode-Setup-*.exe > SHA256SUMS-windows
+          cat SHA256SUMS-windows
+          sha256sum -c SHA256SUMS-windows
+
+      # Windows smoke is deliberately narrower than the Linux one. An
+      # unattended NSIS install on a runner is not reliable (oneClick is false,
+      # perMachine is false, and the installer expects an interactive desktop),
+      # so this step proves exactly three things and says so: the installer
+      # exists at a plausible size, its version resource carries the nightly
+      # marker so the file cannot be mistaken for a stable build, and its
+      # Authenticode state is consistent with the signing secrets present. It
+      # does not prove the app installs, starts, or answers /health on Windows.
+      # The Linux job proves the packaged server answers /health, and both
+      # artifacts come from the same commit.
+      - name: Check the installer and its signature state
+        shell: pwsh
+        env:
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+        run: |
+          $installer = Get-ChildItem apps/desktop/dist/Tuffcode-Setup-*.exe | Select-Object -First 1
+          if (-not $installer) { throw "no Tuffcode-Setup-*.exe in apps/desktop/dist" }
+          if ($installer.Length -lt 50MB) { throw "$($installer.Name) is $($installer.Length) bytes, too small for an NSIS package" }
+          $fileVersion = $installer.VersionInfo.FileVersion
+          $productVersion = $installer.VersionInfo.ProductVersion
+          Write-Host "installer $($installer.Name), $($installer.Length) bytes"
+          Write-Host "FileVersion=$fileVersion ProductVersion=$productVersion stamp=$env:STAMP"
+          if (($fileVersion -notlike "*nightly*") -and ($productVersion -notlike "*nightly*")) {
+            throw "neither FileVersion nor ProductVersion carries the nightly marker, so this installer reads as stable (stamp $env:STAMP)"
+          }
+          $signature = Get-AuthenticodeSignature -FilePath $installer.FullName
+          Write-Host "signature status $($signature.Status)"
+          if ($signature.Status -notin @('Valid', 'NotSigned')) {
+            throw "signature status $($signature.Status) is neither Valid nor NotSigned; a signed build whose bytes changed after signing shows up here"
+          }
+          if ($env:CSC_LINK -and $signature.Status -ne 'Valid') {
+            throw "CSC_LINK is set but the installer signature status is $($signature.Status)"
+          }
+          Write-Host "installer ok: exists, nightly metadata, signature $($signature.Status)"
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-windows
+          path: |
+            apps/desktop/dist/Tuffcode-Setup-*.exe
+            apps/desktop/dist/nightly.yml
+            apps/desktop/dist/*.blockmap
+            apps/desktop/dist/SHA256SUMS-windows
+          if-no-files-found: error
+
+  publish:
+    name: Publish nightly prerelease
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # gh release resolves the repository from the checkout, and --target needs
+      # the commit locally, so the publish job checks out with full history even
+      # though it builds nothing. Same bug as release run 46203587641.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Each job writes its own checksum file, SHA256SUMS-linux or
+      # SHA256SUMS-windows, and separate directories keep the names unique.
+      - name: Download both artifact sets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Resolve the nightly tag
+        run: |
+          version=$(awk '/^version:/{print $2}' dist/nightly-linux/nightly-linux.yml)
+          case "$version" in
+            *-nightly.*) ;;
+            *) echo "::error::version $version is not a nightly version"; exit 1 ;;
+          esac
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          echo "nightly version $version, tag v$version"
+
+      # electron-updater's GitHub provider only lists releases whose tag is valid
+      # semver with a prerelease identifier, so each build gets its own tag. A
+      # rolling `nightly` tag would be invisible to the updater.
+      - name: Create the nightly prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "release $TAG already exists; reusing it for the asset upload"
+          else
+            gh release create "$TAG" --repo "$REPO" --prerelease --target "$GITHUB_SHA" \
+              --title "Nightly $TAG" --notes "Automated nightly build $TAG from $GITHUB_SHA."
+          fi
+
+      # The nightly tag is created by this workflow, so assert it exists on the
+      # remote after creation and before anything is uploaded.
+      - name: Assert the nightly tag exists on the remote
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null \
+            || { echo "::error::nightly tag $TAG does not exist on the remote"; exit 1; }
+          echo "nightly tag $TAG exists"
+
+      - name: Upload nightly assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$TAG" --repo "$REPO" --clobber \
+            dist/nightly-linux/* dist/nightly-windows/*
+
+      # Verify what the release serves, not the local copies: download the assets
+      # back and check both per-platform checksum files against them.
+      - name: Verify the prerelease and its checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq '.isDraft')
+          pre=$(gh release view "$TAG" --repo "$REPO" --json isPrerelease --jq '.isPrerelease')
+          echo "nightly release $TAG draft=$draft prerelease=$pre"
+          [ "$draft" = "false" ] || { echo "::error::nightly release is a draft"; exit 1; }
+          [ "$pre" = "true" ] || { echo "::error::nightly release is not a prerelease"; exit 1; }
+          if ! grep -Eqx 'v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9a-f]{7}' <<<"$TAG"; then
+            echo "::error::tag $TAG is not a semver prerelease the updater can see"
+            exit 1
+          fi
+          assets=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+          printf '%s\n' "$assets"
+          for name in nightly.yml nightly-linux.yml SHA256SUMS-linux SHA256SUMS-windows; do
+            grep -qx "$name" <<<"$assets" || { echo "::error::missing $name"; exit 1; }
+          done
+          grep -Eq '^Tuffcode-Setup-.*\.exe$' <<<"$assets" || { echo "::error::missing installer"; exit 1; }
+          grep -Eq '^Tuffcode-.*\.AppImage$' <<<"$assets" || { echo "::error::missing AppImage"; exit 1; }
+          grep -Eq '^Tuffcode_.*\.deb$' <<<"$assets" || { echo "::error::missing deb"; exit 1; }
+          rm -rf downloaded && mkdir downloaded && cd downloaded
+          gh release download "$TAG" --repo "$REPO" --clobber
+          sha256sum -c SHA256SUMS-linux
+          sha256sum -c SHA256SUMS-windows
+
+      # One nightly at a time: the previous per-version release and its tag are
+      # deleted only after the new one is verified, so the releases list stays
+      # flat and a failed publish never leaves zero nightlies.
+      - name: Delete superseded nightly releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh release list --repo "$REPO" --limit 100 --json tagName --jq '.[].tagName' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.' | grep -vx "$TAG" \
+            | while read -r old; do
+                echo "deleting superseded nightly $old"
+                gh release delete "$old" --repo "$REPO" --yes --cleanup-tag
+              done || true

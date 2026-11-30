@@ -7,6 +7,7 @@ import {
   readClientConfig,
   type ChatRequestBody,
 } from './client.js';
+import { RetryBudget } from '../retry.js';
 
 const request: ChatRequestBody = {
   model: 'test-model',
@@ -111,7 +112,9 @@ describe('OpenAIClient', () => {
     const stream = await client.stream(request, new AbortController().signal);
     expect(stream).toBeDefined();
     expect(calls).toHaveLength(2);
-    expect(sleeps).toEqual([500]);
+    expect(sleeps).toHaveLength(1);
+    expect(sleeps[0]).toBeGreaterThanOrEqual(0);
+    expect(sleeps[0]).toBeLessThan(1000);
     expect(calls[0]?.url).toBe('http://127.0.0.1:1234/v1/chat/completions');
     const headers = calls[0]?.init.headers as Record<string, string>;
     expect(headers.authorization).toBe('Bearer key');
@@ -295,7 +298,7 @@ describe('OpenAIClient', () => {
     expect(bodies).toHaveLength(2);
   });
 
-  it('retries a 502 twice with doubling backoff and then streams', async () => {
+  it('retries a 502 twice with bounded jitter and then streams', async () => {
     const delays: number[] = [];
     let calls = 0;
     const client = new OpenAIClient(
@@ -316,28 +319,92 @@ describe('OpenAIClient', () => {
 
     expect(stream).toBeDefined();
     expect(calls).toBe(3);
-    expect(delays).toEqual([500, 1000]);
+    expect(delays).toHaveLength(2);
+    expect(delays[0]).toBeGreaterThanOrEqual(0);
+    expect(delays[0]).toBeLessThan(1000);
+    expect(delays[1]).toBeGreaterThanOrEqual(0);
+    expect(delays[1]).toBeLessThan(2000);
   });
 
-  it('gives up after three retryable failures', async () => {
+  it('gives up after ten attempts on a retryable 500 and names the count', async () => {
     let calls = 0;
     const client = new OpenAIClient(
       { baseUrl: 'http://x/v1', headers: {}, secret: null },
       {
         fetchFn: async () => {
           calls += 1;
-          return response(502);
+          return response(500);
         },
         sleep: async () => {},
         logger,
       },
     );
 
-    await expect(client.stream(request, new AbortController().signal)).rejects.toMatchObject({
-      status: 502,
-      retryable: true,
-    });
-    expect(calls).toBe(3);
+    try {
+      await client.stream(request, new AbortController().signal);
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(OpenAIRequestError);
+      const failure = error as OpenAIRequestError;
+      expect(failure.status).toBe(500);
+      expect(failure.retryable).toBe(true);
+      expect(failure.message).toContain('after 10 attempts');
+    }
+    expect(calls).toBe(10);
+  });
+
+  it('retries a reset connection instead of throwing it out', async () => {
+    let calls = 0;
+    const client = new OpenAIClient(
+      { baseUrl: 'http://x/v1', headers: {}, secret: null },
+      {
+        fetchFn: async () => {
+          calls += 1;
+          if (calls === 1) {
+            const error = new TypeError('fetch failed');
+            (error as Error & { cause?: unknown }).cause = { code: 'ECONNRESET' };
+            throw error;
+          }
+          return response(200);
+        },
+        sleep: async () => {},
+        logger,
+      },
+    );
+
+    const stream = await client.stream(request, new AbortController().signal);
+
+    expect(stream).toBeDefined();
+    expect(calls).toBe(2);
+  });
+
+  it('names the transport class on an undici socket failure', async () => {
+    let calls = 0;
+    const client = new OpenAIClient(
+      { baseUrl: 'http://x/v1', headers: {}, secret: null },
+      {
+        fetchFn: async () => {
+          calls += 1;
+          const error = new TypeError('fetch failed');
+          (error as Error & { cause?: unknown }).cause = { code: 'UND_ERR_SOCKET' };
+          throw error;
+        },
+        sleep: async () => {},
+        logger,
+      },
+    );
+
+    try {
+      await client.stream(request, new AbortController().signal);
+      expect.unreachable();
+    } catch (error) {
+      const failure = error as OpenAIRequestError;
+      expect(failure.errorClass).toBe('network');
+      expect(failure.retryable).toBe(true);
+      expect(failure.message).toContain('UND_ERR_SOCKET');
+      expect(failure.message).toContain('after 10 attempts');
+    }
+    expect(calls).toBe(10);
   });
 
   it('honors Retry-After over the default backoff', async () => {
@@ -362,6 +429,115 @@ describe('OpenAIClient', () => {
     await client.stream(request, new AbortController().signal);
 
     expect(delays).toEqual([2000]);
+  });
+
+  it('does not clamp a 60 second Retry-After', async () => {
+    const delays: number[] = [];
+    let calls = 0;
+    const client = new OpenAIClient(
+      { baseUrl: 'http://x/v1', headers: {}, secret: null },
+      {
+        fetchFn: async () => {
+          calls += 1;
+          return calls === 1 ? response(429, '', { 'retry-after': '60' }) : response(200);
+        },
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        logger,
+      },
+    );
+
+    await client.stream(request, new AbortController().signal);
+
+    expect(delays).toEqual([60000]);
+  });
+
+  it('parses Retry-After as an HTTP date', async () => {
+    const delays: number[] = [];
+    let calls = 0;
+    const client = new OpenAIClient(
+      { baseUrl: 'http://x/v1', headers: {}, secret: null },
+      {
+        fetchFn: async () => {
+          calls += 1;
+          if (calls > 1) return response(200);
+          const at = new Date(Date.now() + 45000).toUTCString();
+          return response(429, '', { 'retry-after': at });
+        },
+        sleep: async (ms) => {
+          delays.push(ms);
+        },
+        logger,
+      },
+    );
+
+    await client.stream(request, new AbortController().signal);
+
+    expect(delays).toHaveLength(1);
+    expect(delays[0]).toBeGreaterThan(40000);
+    expect(delays[0]).toBeLessThanOrEqual(45000);
+  });
+
+  it('counts the token-field retry toward the ten attempts', async () => {
+    let calls = 0;
+    const client = new OpenAIClient(
+      { baseUrl: 'http://x/v1', headers: {}, secret: null, maxTokens: 64 },
+      {
+        fetchFn: async () => {
+          calls += 1;
+          return calls === 1 ? response(400, TOKEN_FIELD_ERROR) : response(500);
+        },
+        sleep: async () => {},
+        logger,
+      },
+    );
+
+    await expect(
+      client.stream({ ...request, model: 'mock-model' }, new AbortController().signal),
+    ).rejects.toThrow('after 10 attempts');
+    expect(calls).toBe(10);
+  });
+
+  it('shares one pool across a retry and a later restart', async () => {
+    const budget = new RetryBudget();
+    let calls = 0;
+    const client = new OpenAIClient(
+      { baseUrl: 'http://x/v1', headers: {}, secret: null },
+      {
+        fetchFn: async () => {
+          calls += 1;
+          return response(502);
+        },
+        sleep: async () => {},
+        logger,
+      },
+    );
+
+    await expect(
+      client.stream(request, new AbortController().signal, budget),
+    ).rejects.toThrow('after 10 attempts');
+    expect(calls).toBe(10);
+    expect(budget.extraRetriesSpent).toBe(7);
+
+    let restarted = 0;
+    const restartClient = new OpenAIClient(
+      { baseUrl: 'http://x/v1', headers: {}, secret: null },
+      {
+        fetchFn: async () => {
+          restarted += 1;
+          return response(502);
+        },
+        sleep: async () => {},
+        logger,
+      },
+    );
+
+    await expect(
+      restartClient.stream(request, new AbortController().signal, budget),
+    ).rejects.toThrow('after 5 attempts');
+    expect(restarted).toBe(5);
+    expect(budget.extraRetriesSpent).toBe(9);
   });
 
   it('does not retry a 400 that is not about the output token field', async () => {

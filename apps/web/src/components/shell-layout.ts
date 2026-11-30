@@ -1,11 +1,41 @@
 import type { Project, Thread } from '@tuffcode/contracts';
 
-/** Width reserved for the native caption buttons (Windows 11 x64 titleBarOverlay). */
-export const WINDOW_CONTROLS_INSET_WIN32 = 140;
+/** The part of the titlebar the window controls overlay leaves to the page. */
+export interface TitlebarArea {
+  x: number;
+  width: number;
+  height: number;
+}
 
-/** Right inset the header must keep free of controls for the platform's window chrome. */
-export function windowControlsInset(platform: string | null | undefined): number {
-  return platform === 'win32' ? WINDOW_CONTROLS_INSET_WIN32 : 0;
+/** A caption strip wider than this is bad geometry, not a real overlay. */
+const MAX_INSET_PX = 480;
+const MAX_INSET_VIEWPORT_FRACTION = 0.5;
+
+/**
+ * Right inset the header must keep free for the native caption buttons. A zero-sized
+ * titlebar area is the pre-layout answer Chromium gives before the overlay geometry is
+ * applied, so it reserves nothing rather than the whole window. The result is clamped to
+ * a fraction of the viewport so bad geometry can never push the topbar off screen.
+ */
+export function windowControlsInset(
+  area: TitlebarArea | null | undefined,
+  viewportWidth: number,
+): number {
+  if (area === null || area === undefined) return 0;
+  if (area.width <= 0 || area.height <= 0) return 0;
+  const gap = viewportWidth - (area.x + area.width);
+  if (!Number.isFinite(gap) || gap <= 0) return 0;
+  const limit = Math.min(MAX_INSET_PX, viewportWidth * MAX_INSET_VIEWPORT_FRACTION);
+  return Math.min(Math.round(gap), Math.floor(limit));
+}
+
+/** The CSS value for the inset, or null when the property should be cleared. */
+export function windowControlsInsetStyle(
+  area: TitlebarArea | null | undefined,
+  viewportWidth: number,
+): string | null {
+  const inset = windowControlsInset(area, viewportWidth);
+  return inset === 0 ? null : `${inset}px`;
 }
 
 export type RootView =

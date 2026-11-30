@@ -21,6 +21,8 @@ export interface E2EWorkspace {
   localAppData: string;
   appData: string;
   userData: string;
+  xdgDataHome: string;
+  xdgConfigHome: string;
   projectPath: string;
 }
 
@@ -37,7 +39,10 @@ function stringEnv(source: NodeJS.ProcessEnv): Record<string, string> {
  * the developer's profile: TUFFCODE_HOME, LOCALAPPDATA, and TUFFCODE_USER_DATA are
  * redirected. `APPDATA` is redirected too, but Chromium ignores it for `userData`
  * (it uses the shell known-folder API), which is why `TUFFCODE_USER_DATA` exists.
- * USERPROFILE and HOME stay untouched because Electron aborts when they move.
+ * On posix the XDG data and config roots move into the workspace as well, because
+ * product code resolves logs, the database, worktrees and attachments from
+ * `XDG_DATA_HOME` there, not from `LOCALAPPDATA`. USERPROFILE and HOME stay
+ * untouched because Electron aborts when they move.
  */
 export function createWorkspace(): E2EWorkspace {
   const root = mkdtempSync(join(tmpdir(), 'tuffcode-e2e-'));
@@ -45,8 +50,18 @@ export function createWorkspace(): E2EWorkspace {
   const localAppData = join(root, 'localappdata');
   const appData = join(root, 'appdata');
   const userData = join(root, 'userdata');
+  const xdgDataHome = join(root, 'xdg-data');
+  const xdgConfigHome = join(root, 'xdg-config');
   const projectPath = join(root, 'project');
-  for (const dir of [home, localAppData, appData, userData, projectPath]) {
+  for (const dir of [
+    home,
+    localAppData,
+    appData,
+    userData,
+    xdgDataHome,
+    xdgConfigHome,
+    projectPath,
+  ]) {
     mkdirSync(dir, { recursive: true });
   }
 
@@ -66,7 +81,16 @@ export function createWorkspace(): E2EWorkspace {
   execFileSync('git', ['init', '--bare', origin], { stdio: 'ignore' });
   git(['remote', 'add', 'origin', origin]);
 
-  return { root, home, localAppData, appData, userData, projectPath };
+  return {
+    root,
+    home,
+    localAppData,
+    appData,
+    userData,
+    xdgDataHome,
+    xdgConfigHome,
+    projectPath,
+  };
 }
 
 export interface AppSession {
@@ -126,6 +150,16 @@ async function removeWorkspace(root: string): Promise<void> {
   }
 }
 
+/**
+ * The Chromium sandbox needs an opt out only for root on Linux: images ship
+ * `chrome-sandbox` root owned 0755 without the setuid bit, so Electron aborts before
+ * the first window. An unprivileged Linux user keeps the sandbox, and no other
+ * platform needs the switch.
+ */
+export function needsNoSandbox(platform: NodeJS.Platform, uid: number | undefined): boolean {
+  return platform === 'linux' && uid === 0;
+}
+
 async function launchOnce(workspace: E2EWorkspace): Promise<{
   app: ElectronApplication;
   page: Page;
@@ -133,10 +167,21 @@ async function launchOnce(workspace: E2EWorkspace): Promise<{
   pageErrors: string[];
 }> {
   killOrphanCrashpad(workspace.root);
+  const sandboxArgs = needsNoSandbox(process.platform, process.getuid?.())
+    ? ['--no-sandbox', '--disable-setuid-sandbox']
+    : [];
+  const xdgEnv: Record<string, string> =
+    process.platform === 'win32'
+      ? {}
+      : {
+          XDG_DATA_HOME: workspace.xdgDataHome,
+          XDG_CONFIG_HOME: workspace.xdgConfigHome,
+        };
   const app = await electron.launch({
     // Software rendering only: GPU init is flaky on Windows builders and no test
-    // asserts pixels. The renderer sandbox stays enabled.
-    args: ['--disable-gpu', 'apps/desktop'],
+    // asserts pixels. The renderer sandbox stays enabled except for root on Linux,
+    // which cannot use the setuid helper and would abort before the first window.
+    args: [...sandboxArgs, '--disable-gpu', 'apps/desktop'],
     cwd: repoRoot,
     env: {
       ...stringEnv(process.env),
@@ -144,6 +189,11 @@ async function launchOnce(workspace: E2EWorkspace): Promise<{
       LOCALAPPDATA: workspace.localAppData,
       APPDATA: workspace.appData,
       TUFFCODE_USER_DATA: workspace.userData,
+      // Git localizes its stderr and the specs assert English fragments plus the hint
+      // line, so pin the child locale instead of inheriting the developer's.
+      LC_ALL: 'C',
+      LANG: 'C',
+      ...xdgEnv,
     },
     timeout: 60_000,
   });
