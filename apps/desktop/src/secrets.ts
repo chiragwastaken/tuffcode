@@ -13,11 +13,34 @@ import { secretsPath } from '@tuffcode/shared';
 
 export type Secrets = Record<string, string>;
 
-export class SecretsUnavailableError extends Error {
-  constructor() {
-    super('OS encryption is unavailable, so Tuffcode refuses to store secrets on disk.');
-    this.name = 'SecretsUnavailableError';
+const KEYRING_REMEDY =
+  process.platform === 'linux'
+    ? 'Start and unlock a keyring (gnome-keyring or KWallet), then restart Tuffcode.'
+    : 'Unlock the OS credential store, then restart Tuffcode.';
+
+function unavailableMessage(backend: string): string {
+  if (backend === 'basic_text') {
+    return `The secret backend is "${backend}", which does not protect secrets. ${KEYRING_REMEDY}`;
   }
+  return `The secret backend "${backend}" cannot encrypt secrets. ${KEYRING_REMEDY}`;
+}
+
+export class SecretsUnavailableError extends Error {
+  readonly backend: string;
+
+  constructor(backend: string) {
+    super(unavailableMessage(backend));
+    this.name = 'SecretsUnavailableError';
+    this.backend = backend;
+  }
+}
+
+/** What the renderer needs to explain a disabled secret store. Never contains a secret. */
+export interface SecretStatus {
+  available: boolean;
+  backend: string;
+  /** The user-facing remedy when unavailable, or null when secrets work. */
+  error: string | null;
 }
 
 export class SecretsCorruptError extends Error {
@@ -29,6 +52,7 @@ export class SecretsCorruptError extends Error {
 
 interface SecretBackend {
   isEncryptionAvailable(): boolean;
+  getSelectedStorageBackend(): string;
   encryptString(value: string): Buffer;
   decryptString(value: Buffer): string;
 }
@@ -39,6 +63,7 @@ export interface SecretStoreOptions {
 }
 
 export interface SecretStore {
+  status(): SecretStatus;
   available(): boolean;
   read(): Secrets;
   write(secrets: Secrets): void;
@@ -49,6 +74,9 @@ export interface SecretStore {
 
 const electronBackend: SecretBackend = {
   isEncryptionAvailable: () => safeStorage.isEncryptionAvailable(),
+  // safeStorage documents this as Linux-only; other platforms keep their old behavior.
+  getSelectedStorageBackend: () =>
+    process.platform === 'linux' ? safeStorage.getSelectedStorageBackend() : 'os',
   encryptString: (value) => safeStorage.encryptString(value),
   decryptString: (value) => safeStorage.decryptString(value),
 };
@@ -59,16 +87,32 @@ function isSecrets(value: unknown): value is Secrets {
 }
 
 /**
- * safeStorage-backed secret store (D12). Never writes plaintext: if OS encryption is
- * unavailable the write is refused instead of silently falling back.
+ * safeStorage-backed secret store (D12). Never writes plaintext: a missing keyring or the
+ * Linux `basic_text` backend is refused instead of silently storing a weakly protected
+ * value, and the error names the backend and the remedy.
  */
 export function createSecretStore(options: SecretStoreOptions = {}): SecretStore {
   const filePath = options.filePath ?? secretsPath();
   const backend = options.backend ?? electronBackend;
+  // Read once: safeStorage selects the backend for the life of the process.
+  const selectedBackend = backend.getSelectedStorageBackend();
+
+  const status = (): SecretStatus => {
+    const available = backend.isEncryptionAvailable() && selectedBackend !== 'basic_text';
+    return {
+      available,
+      backend: selectedBackend,
+      error: available ? null : unavailableMessage(selectedBackend),
+    };
+  };
+
+  const ensureAvailable = (): void => {
+    if (!status().available) throw new SecretsUnavailableError(selectedBackend);
+  };
 
   const read = (): Secrets => {
     if (!existsSync(filePath)) return {};
-    if (!backend.isEncryptionAvailable()) throw new SecretsUnavailableError();
+    ensureAvailable();
 
     let decrypted: string;
     try {
@@ -88,7 +132,7 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
   };
 
   const write = (secrets: Secrets): void => {
-    if (!backend.isEncryptionAvailable()) throw new SecretsUnavailableError();
+    ensureAvailable();
 
     const encrypted = backend.encryptString(JSON.stringify(secrets));
     const temporaryPath = `${filePath}.tmp`;
@@ -104,7 +148,8 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
   };
 
   return {
-    available: () => backend.isEncryptionAvailable(),
+    status,
+    available: () => status().available,
     read,
     write,
     get: (key) => read()[key],

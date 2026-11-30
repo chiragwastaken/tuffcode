@@ -495,6 +495,16 @@ CREATE TABLE remote_state (
 );
 `;
 
+/**
+ * Turn linkage: the turn that produced a message or a checkpoint. The column is
+ * nullable and never backfilled, so a row written before this migration keeps a null
+ * turn id instead of one guessed from its message id.
+ */
+const TURN_LINKAGE_SQL = `
+ALTER TABLE messages ADD COLUMN turn_id TEXT;
+ALTER TABLE checkpoints ADD COLUMN turn_id TEXT;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -585,5 +595,10 @@ export const MIGRATIONS: readonly Migration[] = [
     version: 18,
     name: 'remote-access',
     sql: REMOTE_ACCESS_SQL,
+  },
+  {
+    version: 19,
+    name: 'turn-linkage',
+    sql: TURN_LINKAGE_SQL,
   },
 ];
