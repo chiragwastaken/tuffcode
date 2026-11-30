@@ -26,6 +26,7 @@ function fakeSecrets(initial: Record<string, string> = {}): FakeSecrets {
   const store = new Map(Object.entries(initial));
   return {
     available: true,
+    backend: 'safeStorage',
     store,
     get: async (key) => store.get(key) ?? null,
     set: async (key, value) => {
