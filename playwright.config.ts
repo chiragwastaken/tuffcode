@@ -54,10 +54,14 @@ export default defineConfig({
   workers: 1,
   forbidOnly: Boolean(process.env['CI']),
   retries: 0,
-  timeout: 120_000,
+  // 120s fits one app startup. The session fixture relaunches an app that produced no
+  // window at all (see e2e/fixtures.ts), so the ceiling has to cover two startup
+  // budgets plus the spec's own work.
+  timeout: 180_000,
   // Every test drives a real Electron app on a shared machine, so a hover transition
   // or a pane remount can miss a 15s window while another build saturates the CPU.
-  // The budget is global on purpose: no per-assertion weakening and no retries.
+  // The budget is global on purpose: no per-assertion weakening and no spec retries.
+  // Only an app that never produced a window is relaunched, inside the fixture.
   expect: { timeout: 30_000 },
   reporter: [['list'], ['html', { open: 'never' }]],
   use: { trace: 'retain-on-failure', screenshot: 'only-on-failure' },

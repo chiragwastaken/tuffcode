@@ -97,7 +97,11 @@ test('the dock terminal runs the thread shell, reports its cwd, and reopens', as
     await typeLine(page, `Write-Output ('cwdsame=' + ((Get-Location).Path -eq '${expected}'))`);
   } else {
     const expected = quotePosix(thread.worktreePath);
-    await typeLine(page, `[ "$(pwd -P)" = ${expected} ] && echo cwdsame=True || echo cwdsame=False`);
+    // The pty echoes the typed line, so the success literal must not appear in the
+    // command: `&& echo cwdsame=True` would let the poll match the echo before the
+    // shell evaluates pwd. Nesting the comparison inside the substitution leaves
+    // `cwdsame=True` only in the shell's output.
+    await typeLine(page, `echo "cwdsame=$( [ "$(pwd -P)" = ${expected} ] && echo True || echo False )"`);
   }
   await expect.poll(async () => terminalText(page)).toContain('cwdsame=True');
 
