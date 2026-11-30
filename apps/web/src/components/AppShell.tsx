@@ -21,7 +21,7 @@ import {
 import { useAppStore } from '../store/app-store';
 import type { RpcClient } from '../rpc/client';
 import { useRpc } from '../rpc/rpc-context';
-import { selectThread } from '../store/device-registry';
+import { selectProjects, selectThread } from '../store/device-registry';
 import { InspectorPanel } from './inspector/InspectorPanel';
 import {
   EMPTY_DOCK,
@@ -87,7 +87,7 @@ export async function reconnectFromShell(
   rpc: Pick<RpcClient, 'reconnect' | 'request'>,
 ): Promise<void> {
   rpc.reconnect();
-  if (useAppStore.getState().projects.length > 0) return;
+  if (selectProjects(useAppStore.getState()).length > 0) return;
   await useAppStore.getState().loadInitial(rpc).catch(() => undefined);
 }
 
