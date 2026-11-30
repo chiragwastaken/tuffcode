@@ -263,10 +263,9 @@ class ClaudeAdapter implements AdapterSession {
             let decision = classifyTuffcodeTool(toolName, input, ctx.permissionMode);
             if (decision === null && ctx.toolProfile !== undefined && mapped !== null) {
               if (mapped === 'web_search') {
-                decision =
-                  ctx.permissionMode === 'read-only' || ctx.permissionMode === 'full-auto'
-                    ? 'allow'
-                    : 'approve';
+                // A search is a read, so a child may run it in every mode. Parent turns
+                // never reach this branch and still ask through requestApproval.
+                decision = 'allow';
               } else if (mapped === 'web_fetch') {
                 decision = classifyExtraTool(mapped, input, ctx.permissionMode);
               } else if ((TOOL_NAMES as readonly string[]).includes(mapped)) {

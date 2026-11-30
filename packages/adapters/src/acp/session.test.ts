@@ -809,6 +809,44 @@ describe('ACP adapter session over an in-process fake agent', () => {
     expect(reason).toContain('ask mode');
   });
 
+  it('denies an explorer edit in accept-edits only because the profile forbids it', async () => {
+    const { session, observed } = await openFakeSession({
+      permission: {
+        toolCall: {
+          toolCallId: 'call-edit',
+          title: 'Edit source',
+          name: 'edit',
+          kind: 'edit',
+          rawInput: { path: 'src/a.ts' },
+        },
+        options: [
+          { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+          { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+        ],
+      },
+    });
+
+    const events = await collect(
+      session.send(
+        'hello',
+        turnContext({
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
+        }),
+      ),
+    );
+
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+    expect(observed.permissionOutcome).toEqual({
+      outcome: 'selected',
+      optionId: 'reject-once',
+    });
+    const reason =
+      (observed.permissionResponse?._meta as { reason?: string } | undefined)?.reason ?? '';
+    expect(reason).toContain('edit may touch only these paths: **/*.md');
+    expect(reason).toContain('src/a.ts');
+  });
+
   it('auto-allows in full-auto mode without asking', async () => {
     const { session, observed } = await openFakeSession({
       permission: {

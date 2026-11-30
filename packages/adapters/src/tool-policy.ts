@@ -238,7 +238,7 @@ export function profileAllows(
     // Every path-like spelling the model may send is checked. A single preferred key
     // would validate one value while the runtime writes another.
     const targets: string[] = [];
-    for (const key of ['path', 'file_path', 'filePaths', 'file_paths']) {
+    for (const key of ['path', 'file_path', 'filePaths', 'file_paths', 'notebook_path']) {
       const value = args[key];
       if (typeof value === 'string' && value.length > 0) {
         targets.push(value);

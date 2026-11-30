@@ -577,6 +577,102 @@ describe('createClaudeAdapter', () => {
     expect(message).toContain('#535');
   });
 
+  it('allows a worker NotebookEdit inside its worktree and denies one outside', async () => {
+    const outcomes: ClaudePermissionResult[] = [];
+    const adapter = await createClaudeAdapter(provider, deps, {
+      queryFn: ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          yield initMessage('sess_child');
+          for (const notebookPath of ['src/a.ipynb', '/etc/passwd.ipynb']) {
+            outcomes.push(
+              await options.canUseTool(
+                'NotebookEdit',
+                {
+                  notebook_path: notebookPath,
+                  new_source: 'print(1)',
+                  cell_id: 'cell-1',
+                  cell_type: 'code',
+                  edit_mode: 'replace',
+                },
+                { signal: options.abortController.signal, toolUseID: `toolu_${notebookPath}` },
+              ),
+            );
+          }
+        },
+      }),
+    });
+
+    await drain(
+      adapter.send('hi', {
+        ...turnContext(),
+        permissionMode: 'accept-edits',
+        toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+      }),
+    );
+
+    expect(outcomes[0]).toMatchObject({ behavior: 'allow' });
+    expect(outcomes[1]).toMatchObject({ behavior: 'deny' });
+    const refused = outcomes[1]?.behavior === 'deny' ? outcomes[1].message : '';
+    expect(refused).toContain('edit may touch only these paths: **');
+    expect(refused).toContain('/etc/passwd.ipynb');
+  });
+
+  it('allows a child WebSearch in read-only, ask and accept-edits', async () => {
+    for (const mode of ['read-only', 'ask', 'accept-edits'] as const) {
+      const outcomes: ClaudePermissionResult[] = [];
+      const adapter = await createClaudeAdapter(provider, deps, {
+        queryFn: ({ options }) => ({
+          async *[Symbol.asyncIterator]() {
+            yield initMessage(`sess_${mode}`);
+            outcomes.push(
+              await options.canUseTool(
+                'WebSearch',
+                { query: 'tuffcode' },
+                { signal: options.abortController.signal, toolUseID: 'toolu_search' },
+              ),
+            );
+          },
+        }),
+      });
+      await drain(
+        adapter.send('hi', {
+          ...turnContext(),
+          permissionMode: mode,
+          toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
+        }),
+      );
+      expect(outcomes[0]).toMatchObject({ behavior: 'allow' });
+    }
+  });
+
+  it('still asks for a parent WebSearch', async () => {
+    const outcomes: ClaudePermissionResult[] = [];
+    const adapter = await createClaudeAdapter(provider, deps, {
+      queryFn: ({ options }) => ({
+        async *[Symbol.asyncIterator]() {
+          yield initMessage('sess_parent');
+          outcomes.push(
+            await options.canUseTool(
+              'WebSearch',
+              { query: 'tuffcode' },
+              { signal: options.abortController.signal, toolUseID: 'toolu_search' },
+            ),
+          );
+          yield assistantText('ok');
+        },
+      }),
+    });
+
+    const events: AdapterEvent[] = [];
+    for await (const event of adapter.send('hi', turnContext())) {
+      events.push(event);
+      if (event.type === 'approval.requested') adapter.approve(event.approvalId, 'allow');
+    }
+
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(true);
+    expect(outcomes[0]).toMatchObject({ behavior: 'allow' });
+  });
+
   it('allows a worker Bash in full-auto', async () => {
     const outcomes: ClaudePermissionResult[] = [];
     const adapter = await createClaudeAdapter(provider, deps, {
