@@ -170,7 +170,10 @@ export function RemoteWarningBanner() {
     <div
       role={hint ? 'status' : 'alert'}
       className={[
-        'fixed inset-x-0 top-0 z-50 flex flex-wrap items-start gap-3 border-b px-4 py-2',
+        // The banner is a fixed overlay above the shell, so it must not swallow clicks meant for
+        // the window controls or the settings page underneath it. The wrapper passes pointer
+        // events through and the Dismiss button takes them back.
+        'pointer-events-none fixed inset-x-0 top-0 z-50 flex flex-wrap items-start gap-3 border-b px-4 py-2',
         hint
           ? 'border-warning/40 bg-warning-surface text-warning-foreground'
           : 'border-error/40 bg-error-surface text-error-foreground',
@@ -182,7 +185,13 @@ export function RemoteWarningBanner() {
         </p>
         <p className="text-2xs leading-5 break-words">{warning.message}</p>
       </div>
-      <Button type="button" size="sm" variant="ghost" onClick={dismissRemoteWarning}>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="pointer-events-auto"
+        onClick={dismissRemoteWarning}
+      >
         Dismiss
       </Button>
     </div>
