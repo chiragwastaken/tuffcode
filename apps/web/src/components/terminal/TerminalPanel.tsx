@@ -29,7 +29,81 @@ export interface TerminalPanelProps {
 
 type OpenState = { status: 'idle' } | { status: 'opening' } | { status: 'error'; error: string };
 
+export type TerminalOpenState = OpenState;
+
 const IDLE: OpenState = { status: 'idle' };
+
+export interface TerminalOpenerHooks {
+  /** Opens one pty for the current thread. */
+  open(): Promise<{ terminalId: string }>;
+  /** Closes a pty whose result arrived after the panel moved on. */
+  close(terminalId: string): void;
+  /** Adopts a pty that is still wanted. */
+  opened(terminalId: string): void;
+  state(state: OpenState): void;
+  error(cause: unknown): string;
+}
+
+export interface TerminalOpener {
+  /**
+   * One spawn at a time: a second caller joins the in-flight promise instead of
+   * opening another pty, so a mount that races a request cannot drop its result.
+   */
+  spawn(): Promise<string | null>;
+  /** Invalidates in-flight work for a previous thread; the next spawn starts fresh. */
+  reset(): void;
+  /** Stops publishing results after unmount. */
+  dispose(): void;
+}
+
+export function createTerminalOpener(hooks: TerminalOpenerHooks): TerminalOpener {
+  let generation = 0;
+  let inFlight: Promise<string | null> | null = null;
+  let live = true;
+
+  function spawn(): Promise<string | null> {
+    const current = inFlight;
+    if (current !== null) return current;
+    const started = generation;
+    hooks.state({ status: 'opening' });
+    const promise = hooks
+      .open()
+      .then(({ terminalId }) => {
+        // A newer thread (or an unmount) owns the panel now; never leak the pty.
+        if (!live || started !== generation) {
+          hooks.close(terminalId);
+          return null;
+        }
+        hooks.opened(terminalId);
+        hooks.state(IDLE);
+        return terminalId;
+      })
+      .catch((cause: unknown) => {
+        if (live && started === generation) {
+          hooks.state({ status: 'error', error: hooks.error(cause) });
+        }
+        return null;
+      })
+      .finally(() => {
+        if (inFlight === promise) inFlight = null;
+      });
+    inFlight = promise;
+    return promise;
+  }
+
+  return {
+    spawn,
+    reset(): void {
+      generation += 1;
+      inFlight = null;
+    },
+    dispose(): void {
+      live = false;
+      generation += 1;
+      inFlight = null;
+    },
+  };
+}
 
 function terminalTabTitle(index: number): string {
   return `Terminal ${index + 1}`;
@@ -46,9 +120,7 @@ export function TerminalPanel({ threadId, className }: TerminalPanelProps) {
   const fontSizeRef = useRef(fontSize);
   fontSizeRef.current = fontSize;
   const ownedRef = useRef<Set<string>>(new Set<string>());
-  const generationRef = useRef(0);
   const mountedRef = useRef(true);
-  const spawningRef = useRef(false);
   const pendingCdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -67,46 +139,46 @@ export function TerminalPanel({ threadId, className }: TerminalPanelProps) {
     [rpc],
   );
 
+  // The opener runs outside React's render cycle, so it reads the current thread and
+  // rpc from refs rather than from the closure that created it.
+  const rpcRef = useRef(rpc);
+  rpcRef.current = rpc;
+  const threadIdRef = useRef(threadId);
+  threadIdRef.current = threadId;
+  const openerRef = useRef<TerminalOpener | null>(null);
+  if (openerRef.current === null) {
+    openerRef.current = createTerminalOpener({
+      open: () => {
+        const size = measureTerminalSize(bodyRef.current, fontSizeRef.current);
+        return rpcRef.current.request('terminal.open', {
+          threadId: threadIdRef.current,
+          cols: size.cols,
+          rows: size.rows,
+        });
+      },
+      close: (terminalId) => {
+        void rpcRef.current.request('terminal.close', { terminalId }).catch(() => {});
+      },
+      opened: (terminalId) => {
+        ownedRef.current.add(terminalId);
+        dispatch({ type: 'open', terminalId });
+      },
+      state: (state) => {
+        if (mountedRef.current) setOpenState(state);
+      },
+      error: (cause) => terminalErrorMessage(cause),
+    });
+  }
+  const opener = openerRef.current;
+
   const spawn = useCallback(async (): Promise<void> => {
-    if (spawningRef.current) return;
-    spawningRef.current = true;
-    const generation = generationRef.current;
-    setOpenState({ status: 'opening' });
-    const size = measureTerminalSize(bodyRef.current, fontSizeRef.current);
-    let openedId: string | null = null;
-
-    try {
-      const { terminalId } = await rpc.request('terminal.open', {
-        threadId,
-        cols: size.cols,
-        rows: size.rows,
-      });
-      const cdPath = pendingCdRef.current;
+    const terminalId = await opener.spawn();
+    const pending = pendingCdRef.current;
+    if (pending !== null && terminalId !== null) {
       pendingCdRef.current = null;
-
-      // A newer spawn (or unmount) owns the panel now; never leak the pty.
-      if (!mountedRef.current || generation !== generationRef.current) {
-        void rpc.request('terminal.close', { terminalId }).catch(() => {});
-        return;
-      }
-
-      ownedRef.current.add(terminalId);
-      openedId = terminalId;
-      dispatch({ type: 'open', terminalId });
-      setOpenState(IDLE);
-      if (cdPath !== null) sendCd(terminalId, cdPath);
-    } catch (cause) {
-      if (!mountedRef.current || generation !== generationRef.current) return;
-      setOpenState({ status: 'error', error: terminalErrorMessage(cause) });
-    } finally {
-      spawningRef.current = false;
-      const pending = pendingCdRef.current;
-      if (pending !== null && openedId !== null) {
-        pendingCdRef.current = null;
-        sendCd(openedId, pending);
-      }
+      sendCd(terminalId, pending);
     }
-  }, [rpc, sendCd, threadId]);
+  }, [opener, sendCd]);
 
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = tabs.activeId;
@@ -132,20 +204,24 @@ export function TerminalPanel({ threadId, className }: TerminalPanelProps) {
   }, [sendCd, spawn]);
 
   // One terminal per thread: reset the strip and close every pty on change or unmount.
+  // The mount does not bump the opener generation: a request effect that spawned just
+  // before this effect must keep its result. Only the cleanup invalidates in-flight work.
   useEffect(() => {
-    generationRef.current += 1;
     const owned = ownedRef.current;
     dispatch({ type: 'reset' });
     void spawn();
 
     return () => {
-      generationRef.current += 1;
+      opener.reset();
       for (const terminalId of owned) {
         void rpc.request('terminal.close', { terminalId }).catch(() => {});
       }
       owned.clear();
     };
-  }, [rpc, spawn]);
+  }, [opener, rpc, spawn]);
+
+  // Unmount is the only place that stops the opener from publishing results.
+  useEffect(() => () => opener.dispose(), [opener]);
 
   const closeTerminal = useCallback(
     (terminalId: string) => {
