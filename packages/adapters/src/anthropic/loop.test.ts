@@ -7,6 +7,7 @@ import type {
   AdapterDeps,
   AdapterEvent,
   AdapterLogger,
+  SteerInput,
   TurnContext,
   TurnRetryBudget,
 } from '@tuffcode/contracts';
@@ -374,6 +375,67 @@ describe('runTurn', () => {
     expect(client.budgets).toHaveLength(2);
     expect(client.budgets[0]).toBe(budget);
     expect(client.budgets[1]).toBe(budget);
+  });
+
+  it('joins a steer to the user message that carries two tool results', async () => {
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          { id: 'toolu_a', name: 'memory', args: { action: 'search', query: 'first' } },
+          { id: 'toolu_b', name: 'memory', args: { action: 'search', query: 'second' } },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async (_name, args) => ({
+        output: args.query === 'first' ? 'first result' : 'second result',
+        isError: false,
+      }),
+    };
+    const messages: AnthropicMessage[] = [{ role: 'user', content: 'go' }];
+    const drainCalls: number[] = [];
+    let pending: SteerInput[] = [{ steerId: 'str_1', text: 'also check the docs' }];
+    const events = await collect(
+      runTurn({
+        ctx: context(),
+        client,
+        messages,
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+        drainSteers: () => {
+          // The count proves the drain runs after the first request, never before it.
+          drainCalls.push(client.requests.length);
+          const drained = pending;
+          pending = [];
+          return drained;
+        },
+      }),
+    );
+
+    expect(drainCalls).toEqual([1]);
+    expect(client.requests).toHaveLength(2);
+    const second = client.requests[1]?.messages ?? [];
+    // Anthropic rejects two user messages in a row, so the steer is a text block in
+    // the message that already answers both tool calls, never a message of its own.
+    expect(second.map((message) => message.role)).toEqual(['user', 'assistant', 'user']);
+    expect(second[2]).toEqual({
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'toolu_a', content: 'first result' },
+        { type: 'tool_result', tool_use_id: 'toolu_b', content: 'second result' },
+        { type: 'text', text: 'also check the docs' },
+      ],
+    });
+    expect(events.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'complete',
+    });
   });
 
   it('runs two read-only calls of one step concurrently and keeps results in call order', async () => {
