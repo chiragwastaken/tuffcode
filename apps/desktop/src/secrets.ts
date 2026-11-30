@@ -7,6 +7,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { safeStorage } from 'electron';
 import { secretsPath } from '@tuffcode/shared';
@@ -55,6 +56,8 @@ interface SecretBackend {
   getSelectedStorageBackend(): string;
   encryptString(value: string): Buffer;
   decryptString(value: Buffer): string;
+  encryptStringAsync(value: string): Promise<Buffer>;
+  decryptStringAsync(value: Buffer): Promise<{ shouldReEncrypt: boolean; result: string }>;
 }
 
 export interface SecretStoreOptions {
@@ -70,6 +73,12 @@ export interface SecretStore {
   get(key: string): string | undefined;
   set(key: string, value: string): void;
   delete(key: string): void;
+  /** Non-blocking variants used by the utility-process bridge. */
+  readAsync(): Promise<Secrets>;
+  writeAsync(secrets: Secrets): Promise<void>;
+  getAsync(key: string): Promise<string | undefined>;
+  setAsync(key: string, value: string): Promise<void>;
+  deleteAsync(key: string): Promise<void>;
 }
 
 const electronBackend: SecretBackend = {
@@ -79,6 +88,8 @@ const electronBackend: SecretBackend = {
     process.platform === 'linux' ? safeStorage.getSelectedStorageBackend() : 'os',
   encryptString: (value) => safeStorage.encryptString(value),
   decryptString: (value) => safeStorage.decryptString(value),
+  encryptStringAsync: (value) => safeStorage.encryptStringAsync(value),
+  decryptStringAsync: (value) => safeStorage.decryptStringAsync(value),
 };
 
 function isSecrets(value: unknown): value is Secrets {
@@ -147,6 +158,56 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
     }
   };
 
+  const readAsync = async (): Promise<Secrets> => {
+    if (!existsSync(filePath)) return {};
+    ensureAvailable();
+
+    let decrypted: string;
+    try {
+      const encrypted = await readFile(filePath);
+      decrypted = (await backend.decryptStringAsync(encrypted)).result;
+    } catch (error) {
+      throw new SecretsCorruptError(filePath, { cause: error });
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(decrypted);
+    } catch (error) {
+      throw new SecretsCorruptError(filePath, { cause: error });
+    }
+    if (!isSecrets(parsed)) throw new SecretsCorruptError(filePath);
+    return parsed;
+  };
+
+  const writeSecrets = async (secrets: Secrets): Promise<void> => {
+    ensureAvailable();
+
+    const encrypted = await backend.encryptStringAsync(JSON.stringify(secrets));
+    const temporaryPath = `${filePath}.tmp`;
+    await mkdir(dirname(filePath), { recursive: true });
+    try {
+      await writeFile(temporaryPath, encrypted, { mode: 0o600 });
+      await chmod(temporaryPath, 0o600);
+      await rename(temporaryPath, filePath);
+    } catch (error) {
+      await rm(temporaryPath, { force: true });
+      throw error;
+    }
+  };
+
+  // Two overlapping set/delete calls would otherwise both read the same file and the
+  // later rename would drop the other key. Every async mutation runs through this queue.
+  let writeQueue: Promise<void> = Promise.resolve();
+  function enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const run = writeQueue.then(work, work);
+    writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   return {
     status,
     available: () => status().available,
@@ -164,5 +225,21 @@ export function createSecretStore(options: SecretStoreOptions = {}): SecretStore
       delete secrets[key];
       write(secrets);
     },
+    readAsync,
+    writeAsync: (secrets) => enqueue(() => writeSecrets(secrets)),
+    getAsync: async (key) => (await readAsync())[key],
+    setAsync: (key, value) =>
+      enqueue(async () => {
+        const secrets = await readAsync();
+        secrets[key] = value;
+        await writeSecrets(secrets);
+      }),
+    deleteAsync: (key) =>
+      enqueue(async () => {
+        const secrets = await readAsync();
+        if (!(key in secrets)) return;
+        delete secrets[key];
+        await writeSecrets(secrets);
+      }),
   };
 }

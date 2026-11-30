@@ -270,6 +270,35 @@ const MISSING_KEY_ERROR = 'The secret request is missing its key.';
 const MISSING_VALUE_ERROR = 'The secret request is missing its value.';
 const GET_FAILED_ERROR = 'The secret could not be read.';
 const SET_FAILED_ERROR = 'The secret could not be stored.';
+const TIMEOUT_ERROR = 'The secret store did not answer in time. Unlock the keyring and try again.';
+const SECRET_TIMEOUT_MS = 15_000;
+
+/** Resolves with `work`, or rejects with the timeout error without blocking the loop. */
+function withTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
+  const { promise, resolve, reject } = Promise.withResolvers<T>();
+  const timer = setTimeout(() => {
+    reject(new Error(TIMEOUT_ERROR));
+  }, timeoutMs);
+  timer.unref();
+  void work.then(
+    (value) => {
+      clearTimeout(timer);
+      resolve(value);
+    },
+    (error: unknown) => {
+      clearTimeout(timer);
+      reject(error);
+    },
+  );
+  return promise;
+}
+
+function failureReply(id: string, error: unknown, fallback: string): SecretReply {
+  if (error instanceof Error && error.message === TIMEOUT_ERROR) {
+    return { id, ok: false, error: TIMEOUT_ERROR };
+  }
+  return { id, ok: false, error: fallback };
+}
 
 function readId(message: unknown): string | null {
   if (typeof message !== 'object' || message === null || Array.isArray(message)) return null;
@@ -297,12 +326,13 @@ function unavailableReply(
   return { id, ok: false, error: status.error ?? UNAVAILABLE_ERROR };
 }
 
-function resolveRequest(
+async function resolveRequest(
   id: string,
   message: Record<string, unknown>,
   secretStore: SecretStore,
   logger: SecretBridgeLogger | undefined,
-): SecretReply {
+  timeoutMs: number,
+): Promise<SecretReply> {
   const { type } = message;
 
   if (type === 'secret.get') {
@@ -315,11 +345,11 @@ function resolveRequest(
     if (unavailable !== null) return unavailable;
 
     try {
-      const value = secretStore.get(key);
+      const value = await withTimeout(secretStore.getAsync(key), timeoutMs);
       return value === undefined ? { id, ok: true } : { id, ok: true, value };
     } catch (error) {
       logger?.warn('secret read failed', { id, error: errorName(error) });
-      return { id, ok: false, error: GET_FAILED_ERROR };
+      return failureReply(id, error, GET_FAILED_ERROR);
     }
   }
 
@@ -334,11 +364,11 @@ function resolveRequest(
     if (unavailable !== null) return unavailable;
 
     try {
-      secretStore.set(key, value);
+      await withTimeout(secretStore.setAsync(key, value), timeoutMs);
       return { id, ok: true };
     } catch (error) {
       logger?.warn('secret write failed', { id, error: errorName(error) });
-      return { id, ok: false, error: SET_FAILED_ERROR };
+      return failureReply(id, error, SET_FAILED_ERROR);
     }
   }
 
@@ -351,19 +381,26 @@ function resolveRequest(
  * are accepted; everything else is answered with `ok: false`. Values are never logged and
  * never echoed back, and no reply is sent for a message that has no usable id.
  */
-export function handleChildMessage(
+export async function handleChildMessage(
   child: SecretBridgeChild,
   message: unknown,
   secretStore: SecretStore,
   logger?: SecretBridgeLogger,
-): SecretReply | null {
+  timeoutMs = SECRET_TIMEOUT_MS,
+): Promise<SecretReply | null> {
   const id = readId(message);
   if (id === null) {
     logger?.warn('ignored a secret message without a usable id');
     return null;
   }
 
-  const reply = resolveRequest(id, message as Record<string, unknown>, secretStore, logger);
+  const reply = await resolveRequest(
+    id,
+    message as Record<string, unknown>,
+    secretStore,
+    logger,
+    timeoutMs,
+  );
   try {
     // Electron's utilityProcess message port has no targetOrigin; the rule targets window.postMessage.
     // oxlint-disable-next-line unicorn/require-post-message-target-origin
@@ -381,6 +418,10 @@ export function attachSecretBridge(
   logger?: SecretBridgeLogger,
 ): void {
   host.on('message', (message) => {
-    handleChildMessage(host, message, secretStore, logger);
+    // The reply is posted when the async store call settles; other messages and IPC
+    // keep running while a locked keyring prompt is open.
+    void handleChildMessage(host, message, secretStore, logger).catch((error: unknown) => {
+      logger?.warn('secret request failed', { error: errorName(error) });
+    });
   });
 }

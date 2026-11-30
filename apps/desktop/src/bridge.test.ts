@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   attachSecretBridge,
   createRetainer,
@@ -77,37 +77,58 @@ function createStore(initial: Record<string, string> = {}, options: StoreOptions
     delete: (key) => {
       values.delete(key);
     },
+    readAsync: async () => Object.fromEntries(values),
+    writeAsync: async () => undefined,
+    getAsync: async (key) => {
+      if (options.failGet !== undefined) throw options.failGet;
+      return values.get(key);
+    },
+    setAsync: async (key, value) => {
+      if (options.failSet !== undefined) throw options.failSet;
+      values.set(key, value);
+    },
+    deleteAsync: async (key) => {
+      values.delete(key);
+    },
   };
   return { store, values };
 }
 
 describe('handleChildMessage', () => {
-  it('returns a stored secret for secret.get', () => {
+  it('returns a stored secret for secret.get', async () => {
     const { child, messages } = createChild();
     const { store } = createStore({ openai: 'sk-test' });
 
-    const reply = handleChildMessage(child, { id: 'r1', type: 'secret.get', key: 'openai' }, store);
+    const reply = await handleChildMessage(
+      child,
+      { id: 'r1', type: 'secret.get', key: 'openai' },
+      store,
+    );
 
     expect(reply).toEqual({ id: 'r1', ok: true, value: 'sk-test' });
     expect(messages).toEqual([{ id: 'r1', ok: true, value: 'sk-test' }]);
   });
 
-  it('answers secret.get for a missing key without a value property', () => {
+  it('answers secret.get for a missing key without a value property', async () => {
     const { child, messages } = createChild();
     const { store } = createStore();
 
-    const reply = handleChildMessage(child, { id: 'r2', type: 'secret.get', key: 'openai' }, store);
+    const reply = await handleChildMessage(
+      child,
+      { id: 'r2', type: 'secret.get', key: 'openai' },
+      store,
+    );
 
     expect(reply).toEqual({ id: 'r2', ok: true });
     expect(reply).not.toHaveProperty('value');
     expect(messages).toEqual([{ id: 'r2', ok: true }]);
   });
 
-  it('stores a secret for secret.set and never echoes the value', () => {
+  it('stores a secret for secret.set and never echoes the value', async () => {
     const { child, messages } = createChild();
     const { store, values } = createStore();
 
-    const reply = handleChildMessage(
+    const reply = await handleChildMessage(
       child,
       { id: 'r3', type: 'secret.set', key: 'openai', value: 'sk-test' },
       store,
@@ -119,11 +140,11 @@ describe('handleChildMessage', () => {
     expect(messages).toEqual([{ id: 'r3', ok: true }]);
   });
 
-  it('rejects an unknown message type', () => {
+  it('rejects an unknown message type', async () => {
     const { child, messages } = createChild();
     const { store } = createStore();
 
-    const reply = handleChildMessage(
+    const reply = await handleChildMessage(
       child,
       { id: 'r4', type: 'secret.delete', key: 'openai' },
       store,
@@ -134,47 +155,51 @@ describe('handleChildMessage', () => {
     expect(messages).toEqual([reply]);
   });
 
-  it('rejects a request without a key', () => {
+  it('rejects a request without a key', async () => {
     const { child } = createChild();
     const { store } = createStore();
 
-    expect(handleChildMessage(child, { id: 'r5', type: 'secret.get' }, store)).toMatchObject({
+    expect(await handleChildMessage(child, { id: 'r5', type: 'secret.get' }, store)).toMatchObject({
       id: 'r5',
       ok: false,
     });
     expect(
-      handleChildMessage(child, { id: 'r6', type: 'secret.set', value: 'sk-test' }, store),
+      await handleChildMessage(child, { id: 'r6', type: 'secret.set', value: 'sk-test' }, store),
     ).toMatchObject({ id: 'r6', ok: false });
   });
 
-  it('rejects a secret.set without a string value', () => {
+  it('rejects a secret.set without a string value', async () => {
     const { child } = createChild();
     const { store, values } = createStore();
 
     expect(
-      handleChildMessage(child, { id: 'r7', type: 'secret.set', key: 'openai' }, store),
+      await handleChildMessage(child, { id: 'r7', type: 'secret.set', key: 'openai' }, store),
     ).toMatchObject({ id: 'r7', ok: false });
     expect(
-      handleChildMessage(child, { id: 'r8', type: 'secret.set', key: 'openai', value: 42 }, store),
+      await handleChildMessage(
+        child,
+        { id: 'r8', type: 'secret.set', key: 'openai', value: 42 },
+        store,
+      ),
     ).toMatchObject({ id: 'r8', ok: false });
     expect(values.size).toBe(0);
   });
 
-  it('ignores a message without a usable id', () => {
+  it('ignores a message without a usable id', async () => {
     const { child, messages } = createChild();
     const { store } = createStore();
     const { logger, calls } = createLogger();
 
     expect(
-      handleChildMessage(child, { type: 'secret.get', key: 'openai' }, store, logger),
+      await handleChildMessage(child, { type: 'secret.get', key: 'openai' }, store, logger),
     ).toBeNull();
-    expect(handleChildMessage(child, null, store, logger)).toBeNull();
-    expect(handleChildMessage(child, 'secret.get', store, logger)).toBeNull();
+    expect(await handleChildMessage(child, null, store, logger)).toBeNull();
+    expect(await handleChildMessage(child, 'secret.get', store, logger)).toBeNull();
     expect(messages).toEqual([]);
     expect(calls).toHaveLength(3);
   });
 
-  it('refuses reads and writes when the secret backend is unavailable', () => {
+  it('refuses reads and writes when the secret backend is unavailable', async () => {
     const unavailable =
       'The secret backend is "basic_text", which does not protect secrets. Start and unlock a keyring (gnome-keyring or KWallet), then restart Tuffcode.';
     const { child, messages } = createChild();
@@ -183,12 +208,12 @@ describe('handleChildMessage', () => {
       { available: false, backend: 'basic_text', unavailableError: unavailable },
     );
 
-    const getReply = handleChildMessage(
+    const getReply = await handleChildMessage(
       child,
       { id: 'r9', type: 'secret.get', key: 'openai' },
       store,
     );
-    const setReply = handleChildMessage(
+    const setReply = await handleChildMessage(
       child,
       { id: 'r10', type: 'secret.set', key: 'anthropic', value: 'sk-other' },
       store,
@@ -202,19 +227,19 @@ describe('handleChildMessage', () => {
     expect(messages).toEqual([getReply, setReply]);
   });
 
-  it('never puts a secret value in a reply or a log line', () => {
+  it('never puts a secret value in a reply or a log line', async () => {
     const secret = 'sk-super-secret-sentinel';
     const { child, messages } = createChild();
     const { store } = createStore({}, { failSet: new Error(secret) });
     const { logger, calls } = createLogger();
 
-    handleChildMessage(
+    await handleChildMessage(
       child,
       { id: 'r11', type: 'secret.set', key: 'openai', value: secret },
       store,
       logger,
     );
-    handleChildMessage(
+    await handleChildMessage(
       child,
       { id: 'r12', type: 'secret.set', key: 'openai', value: secret },
       createStore().store,
@@ -225,12 +250,12 @@ describe('handleChildMessage', () => {
     expect(JSON.stringify(calls)).not.toContain(secret);
   });
 
-  it('reports store failures without leaking their messages', () => {
+  it('reports store failures without leaking their messages', async () => {
     const { child } = createChild();
     const { store } = createStore({}, { failGet: new Error('sk-leaked-in-error') });
     const { logger, calls } = createLogger();
 
-    const reply = handleChildMessage(
+    const reply = await handleChildMessage(
       child,
       { id: 'r13', type: 'secret.get', key: 'openai' },
       store,
@@ -242,7 +267,88 @@ describe('handleChildMessage', () => {
     expect(JSON.stringify(calls)).not.toContain('sk-leaked-in-error');
   });
 
-  it('does not throw when the child cannot receive the reply', () => {
+  it('keeps answering while a secret write waits on the keyring', async () => {
+    const { child, messages } = createChild();
+    const gate = Promise.withResolvers<void>();
+    const base = createStore({ other: 'ok' }).store;
+    const store: SecretStore = {
+      ...base,
+      setAsync: async () => {
+        await gate.promise;
+      },
+    };
+
+    const slow = handleChildMessage(
+      child,
+      { id: 'slow', type: 'secret.set', key: 'openai', value: 'sk-test' },
+      store,
+    );
+    const fast = await handleChildMessage(
+      child,
+      { id: 'fast', type: 'secret.get', key: 'other' },
+      store,
+    );
+
+    expect(fast).toEqual({ id: 'fast', ok: true, value: 'ok' });
+    expect(messages).toEqual([{ id: 'fast', ok: true, value: 'ok' }]);
+
+    gate.resolve();
+    await expect(slow).resolves.toEqual({ id: 'slow', ok: true });
+    expect(messages).toEqual([
+      { id: 'fast', ok: true, value: 'ok' },
+      { id: 'slow', ok: true },
+    ]);
+  });
+
+  it('reports success for a slow write that completes before the timeout', async () => {
+    const { child, messages } = createChild();
+    const base = createStore({}).store;
+    const values = new Map<string, string>();
+    const gate = Promise.withResolvers<void>();
+    const store: SecretStore = {
+      ...base,
+      setAsync: async (key, value) => {
+        await gate.promise;
+        values.set(key, value);
+      },
+    };
+
+    const pending = handleChildMessage(
+      child,
+      { id: 'slow-write', type: 'secret.set', key: 'openai', value: 'sk-test' },
+      store,
+      undefined,
+      100,
+    );
+    gate.resolve();
+
+    await expect(pending).resolves.toEqual({ id: 'slow-write', ok: true });
+    expect(values.get('openai')).toBe('sk-test');
+    expect(messages).toEqual([{ id: 'slow-write', ok: true }]);
+  });
+
+  it('returns a timeout reply instead of hanging on a stuck store', async () => {
+    const { child, messages } = createChild();
+    const base = createStore({ openai: 'sk-test' }).store;
+    const store: SecretStore = {
+      ...base,
+      getAsync: () => new Promise<string | undefined>(() => undefined),
+    };
+
+    const reply = await handleChildMessage(
+      child,
+      { id: 'stuck', type: 'secret.get', key: 'openai' },
+      store,
+      undefined,
+      10,
+    );
+
+    expect(reply).toMatchObject({ id: 'stuck', ok: false });
+    expect(reply).toHaveProperty('error', expect.stringMatching(/Unlock the keyring/));
+    expect(messages).toEqual([reply]);
+  });
+
+  it('does not throw when the child cannot receive the reply', async () => {
     const { logger, calls } = createLogger();
     const child: SecretBridgeChild = {
       postMessage: () => {
@@ -251,15 +357,19 @@ describe('handleChildMessage', () => {
     };
     const { store } = createStore({ openai: 'sk-test' });
 
-    expect(() =>
-      handleChildMessage(child, { id: 'r14', type: 'secret.get', key: 'openai' }, store, logger),
-    ).not.toThrow();
+    const reply = await handleChildMessage(
+      child,
+      { id: 'r14', type: 'secret.get', key: 'openai' },
+      store,
+      logger,
+    );
+    expect(reply).toMatchObject({ id: 'r14', ok: true, value: 'sk-test' });
     expect(calls).toHaveLength(1);
   });
 });
 
 describe('attachSecretBridge', () => {
-  it('routes server messages through the secret store', () => {
+  it('routes server messages through the secret store', async () => {
     const messages: unknown[] = [];
     const listeners: Array<(message: unknown) => void> = [];
     const host = {
@@ -276,7 +386,9 @@ describe('attachSecretBridge', () => {
 
     expect(listeners).toHaveLength(1);
     listeners[0]?.({ id: 'r15', type: 'secret.get', key: 'openai' });
-    expect(messages).toEqual([{ id: 'r15', ok: true, value: 'sk-test' }]);
+    await vi.waitFor(() => {
+      expect(messages).toEqual([{ id: 'r15', ok: true, value: 'sk-test' }]);
+    });
   });
 });
 
