@@ -34,6 +34,7 @@ import {
   PARALLEL_TOOL_LIMIT,
   profileAllows,
   RepeatedToolCallGuard,
+  resolveChildApproval,
   resolveToolOptions,
 } from '../tool-policy.js';
 import { isExtraToolName } from '../extra-tools.js';
@@ -138,9 +139,9 @@ function planToolCall(
       decision: null,
     };
   }
-  // A child's profile is the outer boundary and its verdict is final: a profile-allowed
-  // call must not become an approval, because nothing answers a child's approval.
-  const profiled = ctx.toolProfile !== undefined;
+  // A child's profile is the outer boundary, but it is not the whole ladder: a
+  // profile-allowed call still follows the permission mode, so read-only refuses
+  // whatever the profile says and a profile-forbidden call refuses in every mode.
   if (ctx.toolProfile !== undefined) {
     const verdict = profileAllows(name, args ?? {}, ctx.toolProfile, ctx.cwd);
     if (!verdict.allowed) {
@@ -154,9 +155,9 @@ function planToolCall(
   }
   let decision: PermissionDecision;
   if (name === SUBAGENT_TOOL_NAME) {
-    decision = profiled ? 'allow' : classifySubagentTool(ctx.permissionMode, args ?? {});
+    decision = classifySubagentTool(ctx.permissionMode, args ?? {});
   } else if (isExtraToolName(name)) {
-    decision = profiled ? 'allow' : classifyExtraTool(name, args ?? {}, ctx.permissionMode);
+    decision = classifyExtraTool(name, args ?? {}, ctx.permissionMode);
   } else if (!isToolName(name)) {
     return {
       args,
@@ -172,7 +173,7 @@ function planToolCall(
       decision: null,
     };
   } else {
-    decision = profiled ? 'allow' : classifyTool(name, args ?? {}, ctx.permissionMode);
+    decision = classifyTool(name, args ?? {}, ctx.permissionMode);
   }
   if (decision === 'deny') {
     return {
@@ -181,6 +182,23 @@ function planToolCall(
       result: { output: 'tool is not allowed in ' + ctx.permissionMode + ' mode', isError: true },
       decision,
     };
+  }
+  // A child turn has no approval surface. Resolve an approval from the parent's
+  // mode: accept-edits and full-auto already grant it, ask fails closed with a name.
+  if (ctx.toolProfile !== undefined) {
+    const resolved = resolveChildApproval(decision, ctx.permissionMode, name);
+    decision = resolved.decision;
+    if (decision === 'deny') {
+      return {
+        args,
+        parseError,
+        result: {
+          output: resolved.reason ?? 'tool is not allowed in ' + ctx.permissionMode + ' mode',
+          isError: true,
+        },
+        decision,
+      };
+    }
   }
   return { args, parseError, result: null, decision };
 }

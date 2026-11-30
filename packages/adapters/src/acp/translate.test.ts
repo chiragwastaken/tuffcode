@@ -4,7 +4,7 @@ import type {
   PermissionOption,
   RequestPermissionRequest,
   SessionUpdate,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import type { AdapterEvent } from '@tuffcode/contracts';
 import {
   buildPromptBlocks,

@@ -10,7 +10,7 @@ import type {
   ToolCallContent,
   ToolCallStatus,
   ToolKind,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import type { AdapterEvent, ApprovalChoice, PermissionMode, TurnAttachment } from '@tuffcode/contracts';
 
 /**

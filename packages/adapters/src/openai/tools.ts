@@ -162,7 +162,7 @@ export function isDestructiveCommand(command: string): boolean {
 const EXTRA_TOOL_ACTIONS: Record<ExtraToolName, readonly string[]> = {
   mcp: ['list', 'call'],
   memory: ['search', 'add'],
-  config: ['provider.add', 'provider.model.add', 'mcp.add', 'settings.set'],
+  config: ['list', 'provider.add', 'provider.model.add', 'mcp.add', 'settings.set'],
   todo: ['init', 'start', 'done', 'drop', 'rm', 'append', 'view'],
   skill: [],
   web_fetch: [],
@@ -178,7 +178,8 @@ const ACTIONLESS_EXTRA_TOOLS: Partial<Record<ExtraToolName, true>> = {
  * Server tools are classified by what they do, not only by mode: a memory search changes
  * nothing, so it never needs approval, while the write actions follow the same ladder as
  * the file tools. `mcp list` spawns the configured binaries, so a read-only turn refuses
- * it. `config` writes settings and provider rows, so accept-edits still asks.
+ * it. `config list` only reads rows, so it never asks; `config` writes settings and
+ * provider rows, so accept-edits still asks.
  */
 export function classifyExtraTool(
   name: ExtraToolName,
@@ -196,10 +197,16 @@ export function classifyExtraTool(
     if (mode === 'read-only') return 'deny';
     return mode === 'ask' || mode === 'accept-edits' ? 'approve' : 'allow';
   }
-  const action = typeof args.action === 'string' ? args.action : '';
+  // Normalize before comparing: the runner trims, so a trailing space must not make a
+  // write look like an unknown action the classifier waves through. Unknown actions,
+  // including a case variant, deny for every extra tool; the runner's own error is a
+  // tool result, never a way around the permission ladder.
+  const action = typeof args.action === 'string' ? args.action.trim() : '';
   if (ACTIONLESS_EXTRA_TOOLS[name] !== true && !EXTRA_TOOL_ACTIONS[name].includes(action)) {
     return 'deny';
   }
+  // Reading the configured providers and servers changes nothing, so it never asks.
+  if (name === 'config' && action === 'list') return 'allow';
   if (name === 'memory' && action === 'search') return 'allow';
   if (name === 'mcp' && action === 'list') return mode === 'read-only' ? 'deny' : 'allow';
   if (mode === 'read-only') return 'deny';

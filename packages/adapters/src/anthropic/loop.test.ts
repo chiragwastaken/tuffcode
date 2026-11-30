@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdapterDeps, AdapterEvent, AdapterLogger, TurnContext } from '@tuffcode/contracts';
+import { SUBAGENT_TOOL_PROFILES } from '@tuffcode/prompt';
 import type { AnthropicMessage, AnthropicRequestBody, MessagesStreamer } from './client.js';
 import { compactHistory, mapStopReason, runTurn } from './loop.js';
 import { createToolSessionState } from '../openai/tools.js';
@@ -922,6 +923,181 @@ describe('runTurn', () => {
     );
 
     expect(client.requests[0]?.toolOptions?.extra).toBe(false);
+  });
+
+  it('denies a worker bash in accept-edits naming execute', async () => {
+    let approvals = 0;
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          { id: 'toolu_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => {
+          approvals += 1;
+          return 'allow';
+        },
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: true });
+    const output = finished?.type === 'tool.finished' ? finished.output : '';
+    expect(output).toContain('execute');
+    expect(output).toContain('accept-edits');
+    expect(output).toContain('#535');
+    expect(approvals).toBe(0);
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
+  it('runs a worker edit in accept-edits', async () => {
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          { id: 'toolu_write', name: 'write', args: { path: 'src/a.ts', content: 'body' } },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'accept-edits',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: false });
+    expect(await readFile(join(root, 'src/a.ts'), 'utf8')).toBe('body');
+  });
+
+  it('runs a worker bash in full-auto', async () => {
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          { id: 'toolu_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'full-auto',
+          toolProfile: SUBAGENT_TOOL_PROFILES.worker,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: false });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain('ok');
+  });
+
+  it('denies a worker bash in ask mode immediately without asking', async () => {
+    let approvals = 0;
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          { id: 'toolu_bash', name: 'bash', args: { command: 'echo ok' } },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ permissionMode: 'ask', toolProfile: SUBAGENT_TOOL_PROFILES.worker }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => {
+          approvals += 1;
+          return 'allow';
+        },
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: true });
+    const output = finished?.type === 'tool.finished' ? finished.output : '';
+    expect(output).toContain('bash');
+    expect(output).toContain('cannot request approval');
+    expect(output).toContain('#535');
+    expect(approvals).toBe(0);
+    expect(events.some((event) => event.type === 'approval.requested')).toBe(false);
+  });
+
+  it('refuses a profile-allowed web_fetch in read-only mode without calling the runner', async () => {
+    let calls = 0;
+    const withRunner: AdapterDeps = {
+      ...deps,
+      extraTool: async () => {
+        calls += 1;
+        return 'fetched';
+      },
+    };
+    const client = new FakeClient([
+      streamOf(
+        multiToolUseEvents([
+          {
+            id: 'toolu_web',
+            name: 'web_fetch',
+            args: { url: 'https://example.com', max_chars: 1000 },
+          },
+        ]),
+      ),
+      streamOf(fixture('text-stream')),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({
+          permissionMode: 'read-only',
+          toolProfile: SUBAGENT_TOOL_PROFILES.explorer,
+        }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps: withRunner,
+        signal: new AbortController().signal,
+        maxTokens: 256,
+        requestApproval: async () => 'allow',
+      }),
+    );
+    const finished = events.find((event) => event.type === 'tool.finished');
+    expect(finished).toMatchObject({ isError: true });
+    expect(finished?.type === 'tool.finished' ? finished.output : '').toContain(
+      'not allowed in read-only mode',
+    );
+    expect(calls).toBe(0);
   });
 });
 

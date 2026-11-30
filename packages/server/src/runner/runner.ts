@@ -11,8 +11,8 @@ import {
   type Thread,
   type ThreadStatus,
   type TurnContext,
+  type TurnToolOptions,
 } from '@tuffcode/contracts';
-import { SUBAGENT_TOOL_PROFILES } from '@tuffcode/prompt';
 import { newId, resolveWithin, type Logger } from '@tuffcode/shared';
 import { persistAttachments, readStoredAttachment } from '../attachments/store.js';
 import { captureStandingRules } from '../brain/rules.js';
@@ -22,16 +22,16 @@ import type { ContextSectionInput } from '../context/usage.js';
 import type { ProviderRecord, Repos, TurnStatus } from '../db/repos/index.js';
 import { badRequest, conflict, notFound, RpcError } from '../errors.js';
 import type { EventBus } from '../events.js';
-import { planPrompt } from '../prompt/service.js';
+import { planBrain, planPrompt } from '../prompt/service.js';
 import { deriveTitle, isPlaceholderTitle } from '../titles.js';
 import {
   HANDOFF_TOKEN_BUDGET,
   buildHandoffDigest,
   handoffChildren,
-  isCouncilThread,
-  subagentChildFor,
+  offeredToolOptions,
+  promptToolOptions,
   turnReasoningEffort,
-  turnToolPolicy,
+  turnToolPolicyFor,
 } from './turn-options.js';
 import type { Secrets } from '../secrets/bridge.js';
 
@@ -63,6 +63,8 @@ export interface Runner {
   disposeAll(): Promise<void>;
   recoverOrphanedRuns(): void;
   listActive(): ActiveRunInfo[];
+  /** Server tools the cached session can execute, or undefined when none is cached. */
+  serverToolsFor(threadId: string): TurnToolOptions | undefined;
 }
 
 interface CachedSession {
@@ -662,20 +664,11 @@ export function createRunner(deps: RunnerDeps): Runner {
       const now = new Date(createdAt);
       const settings = deps.settings();
       const limits = threadLimits(repos, thread, settings);
-      const { assembly, brain, reviewCommentIds } = planPrompt(repos, {
-        thread,
-        project,
-        message: text,
-        settings,
-        now,
-      });
-      // Token counts only: prompt text can contain user content and never belongs in logs.
-      logger.debug('prompt assembled', {
-        threadId: thread.id,
-        turnId,
-        sections: assembly.sections.map(({ name, tokens }) => ({ name, tokens })),
-        total: assembly.total,
-      });
+      const policy = turnToolPolicyFor(repos, thread, settings);
+      // Brain selection is independent of the adapter, and the turn row records it, so
+      // it runs before the session is built. The assembled prompt waits for the session
+      // because only the adapter knows which server tools it can actually run.
+      const brain = planBrain(repos, { thread, project, message: text, settings, now });
 
       recordTurnStart(repos, {
         threadId: thread.id,
@@ -747,6 +740,27 @@ export function createRunner(deps: RunnerDeps): Runner {
         sessions.set(thread.id, { session: created, adapterKey });
       }
 
+      // The adapter session now knows which server tools it can execute, so the prompt
+      // can be planned against the tools this turn actually offers. A subagent profile
+      // that withholds config also withholds the skill that tells the model to use it.
+      const toolOptions = offeredToolOptions(policy.toolOptions, session.serverTools);
+      const { assembly, reviewCommentIds } = planPrompt(repos, {
+        thread,
+        project,
+        message: text,
+        settings,
+        now,
+        toolOptions: promptToolOptions(policy, session.serverTools),
+        brain,
+      });
+      // Token counts only: prompt text can contain user content and never belongs in logs.
+      logger.debug('prompt assembled', {
+        threadId: thread.id,
+        turnId,
+        sections: assembly.sections.map(({ name, tokens }) => ({ name, tokens })),
+        total: assembly.total,
+      });
+
       // The current user message already lives in the prompt sections, so its row is
       // excluded from the conversation half of the estimate.
       const excludeMessageId = userMessageId(turnId);
@@ -786,14 +800,6 @@ export function createRunner(deps: RunnerDeps): Runner {
             handoffChildren(repos, thread.id),
           )
         : null;
-      const subagentChild = subagentChildFor(repos, thread.id);
-      const policy = turnToolPolicy({
-        settings,
-        council: isCouncilThread(repos, thread),
-        ...(subagentChild === undefined
-          ? {}
-          : { profile: SUBAGENT_TOOL_PROFILES[subagentChild.type] }),
-      });
       const effort = turnReasoningEffort(thread, provider.config);
       const ctx: TurnContext = {
         turnId,
@@ -809,7 +815,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         vision: threadVision(repos, thread),
         signal: controller.signal,
         ...(policy.toolAllowlist === undefined ? {} : { toolAllowlist: policy.toolAllowlist }),
-        toolOptions: policy.toolOptions,
+        toolOptions,
         ...(policy.profile === undefined ? {} : { toolProfile: policy.profile }),
         ...(effort === undefined ? {} : { reasoningEffort: effort }),
         maxOutputTokens: limits.maxOutputTokens,
@@ -1111,5 +1117,7 @@ export function createRunner(deps: RunnerDeps): Runner {
         turnId: run.turnId,
         adapterKey: run.adapterKey,
       })),
+
+    serverToolsFor: (threadId) => sessions.get(threadId)?.session.serverTools,
   };
 }

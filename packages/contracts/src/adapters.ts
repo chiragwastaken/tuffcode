@@ -82,6 +82,12 @@ export interface AdapterSession {
   readonly id: string;
   readonly providerId: string;
   readonly capabilities: AdapterCapabilities;
+  /**
+   * The server-owned tools this session can actually execute. The runner intersects
+   * this with the per-turn policy before planning a prompt, so no turn is told about a
+   * tool its adapter cannot call. A vendor CLI with no tool channel reports all false.
+   */
+  readonly serverTools: TurnToolOptions;
   send(text: string, ctx: TurnContext): AsyncIterable<AdapterEvent>;
   approve(approvalId: string, decision: ApprovalChoice): void;
   interrupt(): Promise<void>;

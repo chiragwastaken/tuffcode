@@ -194,6 +194,7 @@ function fakeRunner(): FakeRunner {
     },
     disposeAll: () => Promise.resolve(),
     recoverOrphanedRuns: () => undefined,
+    serverToolsFor: () => undefined,
   };
 }
 
