@@ -45,6 +45,8 @@ import {
 import { isExtraToolName } from '../extra-tools.js';
 import { redactToolInput } from '../redact.js';
 import { executeWithRetry, raceInterrupt } from '../tool-retry.js';
+import { RetryBudget } from '../retry.js';
+import { StreamInterrupted } from '../stream.js';
 
 const LF = String.fromCharCode(10);
 
@@ -274,6 +276,9 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
   const turnId = ctx.turnId;
   const toolOptions = resolveToolOptions(ctx, deps);
   const repeatGuard = new RepeatedToolCallGuard();
+  const retryBudget = ctx.retryBudget ?? new RetryBudget();
+  /** A request is replayed only while nothing it asked for has run. */
+  let toolsExecuted = false;
   const system = systemPrompt(ctx);
   let reason: 'complete' | 'interrupted' | 'error' = 'complete';
 
@@ -316,162 +321,206 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
         }
       }
 
-      let stream: ReadableStream<Uint8Array>;
-      try {
-        stream = await client.stream(
-          {
-            model: ctx.model,
-            messages,
-            max_tokens: ctx.maxOutputTokens ?? options.maxTokens,
-            ...(system.length > 0 ? { system } : {}),
-            ...(ctx.systemPromptStatic === undefined
-              ? {}
-              : { systemStatic: ctx.systemPromptStatic }),
-            ...(ctx.toolAllowlist !== undefined ? { toolAllowlist: ctx.toolAllowlist } : {}),
-            toolOptions,
-            ...(ctx.toolProfile !== undefined ? { toolProfile: ctx.toolProfile } : {}),
-            ...(ctx.reasoningEffort !== undefined ? { reasoningEffort: ctx.reasoningEffort } : {}),
-          },
-          signal,
-          ctx.retryBudget,
-          { turnId: ctx.turnId, threadId: ctx.threadId, requestKind: 'turn' },
-        );
-      } catch (error) {
-        if (signal.aborted || isAbortError(error)) {
-          reason = 'interrupted';
-          break;
-        }
-        const retryable = error instanceof AnthropicRequestError ? error.retryable : true;
-        yield { type: 'error', message: 'anthropic: ' + errorMessage(error), retryable };
-        reason = 'error';
-        break;
-      }
-
-      const textParts: string[] = [];
-      const calls = new Map<number, ToolUseAccumulator>();
+      let textParts: string[] = [];
+      let calls = new Map<number, ToolUseAccumulator>();
       /** Thinking blocks by stream index; they precede tool_use in the echoed assistant turn. */
-      const thinking = new Map<number, AnthropicThinkingBlock | AnthropicRedactedThinkingBlock>();
+      let thinking = new Map<
+        number,
+        AnthropicThinkingBlock | AnthropicRedactedThinkingBlock
+      >();
       let stopReason: string | null = null;
       let inputTokens: number | undefined;
       let outputTokens: number | undefined;
       let streamError: { message: string; retryable: boolean } | null = null;
 
-      try {
-        for await (const event of streamAnthropicSse(stream, {
-          signal,
-          logger: deps.logger,
-        })) {
-          if (signal.aborted) break;
-          const record = asRecord(event.data);
-          if (record === null) continue;
-          const type = typeof record.type === 'string' ? record.type : event.event;
+      let streamAttempt = 1;
 
-          if (type === 'message_start') {
-            const message = asRecord(record.message);
-            const usage = message === null ? null : asRecord(message.usage);
-            if (usage !== null) {
-              if (typeof usage.input_tokens === 'number') inputTokens = usage.input_tokens;
-              if (typeof usage.output_tokens === 'number') outputTokens = usage.output_tokens;
-            }
-            continue;
-          }
-
-          if (type === 'content_block_start') {
-            const block = asRecord(record.content_block);
-            if (block === null) continue;
-            const index = typeof record.index === 'number' ? record.index : calls.size;
-            if (block.type === 'thinking') {
-              thinking.set(index, {
-                type: 'thinking',
-                thinking: typeof block.thinking === 'string' ? block.thinking : '',
-                signature: typeof block.signature === 'string' ? block.signature : '',
-              });
-            } else if (block.type === 'redacted_thinking' && typeof block.data === 'string') {
-              thinking.set(index, { type: 'redacted_thinking', data: block.data });
-            } else if (block.type === 'tool_use') {
-              calls.set(index, {
-                id: typeof block.id === 'string' ? block.id : '',
-                name: typeof block.name === 'string' ? block.name : '',
-                json: '',
-              });
-            } else if (
-              block.type === 'text' &&
-              typeof block.text === 'string' &&
-              block.text.length > 0
-            ) {
-              textParts.push(block.text);
-              yield { type: 'text.delta', turnId, text: block.text };
-            }
-            continue;
-          }
-
-          if (type === 'content_block_delta') {
-            const delta = asRecord(record.delta);
-            if (delta === null) continue;
-            if (
-              delta.type === 'text_delta' &&
-              typeof delta.text === 'string' &&
-              delta.text.length > 0
-            ) {
-              textParts.push(delta.text);
-              yield { type: 'text.delta', turnId, text: delta.text };
-            } else if (
-              delta.type === 'thinking_delta' &&
-              typeof delta.thinking === 'string' &&
-              delta.thinking.length > 0
-            ) {
-              const index = typeof record.index === 'number' ? record.index : -1;
-              const block = thinking.get(index);
-              if (block?.type === 'thinking') block.thinking += delta.thinking;
-              yield { type: 'reasoning.delta', turnId, text: delta.thinking };
-            } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
-              const index = typeof record.index === 'number' ? record.index : -1;
-              const block = thinking.get(index);
-              if (block?.type === 'thinking') block.signature += delta.signature;
-            } else if (
-              delta.type === 'input_json_delta' &&
-              typeof delta.partial_json === 'string'
-            ) {
-              const index = typeof record.index === 'number' ? record.index : 0;
-              const call = calls.get(index);
-              if (call !== undefined) call.json += delta.partial_json;
-            }
-            continue;
-          }
-
-          if (type === 'message_delta') {
-            const delta = asRecord(record.delta);
-            if (delta !== null && typeof delta.stop_reason === 'string') {
-              stopReason = delta.stop_reason;
-            }
-            const usage = asRecord(record.usage);
-            if (usage !== null && typeof usage.output_tokens === 'number') {
-              outputTokens = usage.output_tokens;
-            }
-            continue;
-          }
-
-          if (type === 'error') {
-            const error = asRecord(record.error);
-            const errorType = error !== null && typeof error.type === 'string' ? error.type : '';
-            const detail =
-              error !== null && typeof error.message === 'string' ? error.message : 'stream error';
-            streamError = {
-              message: 'anthropic: ' + detail,
-              retryable: errorType === 'overloaded_error' || errorType === 'rate_limit_error',
-            };
+      for (;;) {
+        let stream: ReadableStream<Uint8Array>;
+        try {
+          stream = await client.stream(
+            {
+              model: ctx.model,
+              messages,
+              max_tokens: ctx.maxOutputTokens ?? options.maxTokens,
+              ...(system.length > 0 ? { system } : {}),
+              ...(ctx.systemPromptStatic === undefined
+                ? {}
+                : { systemStatic: ctx.systemPromptStatic }),
+              ...(ctx.toolAllowlist !== undefined ? { toolAllowlist: ctx.toolAllowlist } : {}),
+              toolOptions,
+              ...(ctx.toolProfile !== undefined ? { toolProfile: ctx.toolProfile } : {}),
+              ...(ctx.reasoningEffort !== undefined
+                ? { reasoningEffort: ctx.reasoningEffort }
+                : {}),
+            },
+            signal,
+            retryBudget,
+            { turnId: ctx.turnId, threadId: ctx.threadId, requestKind: 'turn' },
+          );
+        } catch (error) {
+          if (signal.aborted || isAbortError(error)) {
+            reason = 'interrupted';
             break;
           }
-        }
-      } catch (error) {
-        if (signal.aborted || isAbortError(error)) {
-          reason = 'interrupted';
+          const retryable = error instanceof AnthropicRequestError ? error.retryable : true;
+          yield { type: 'error', message: 'anthropic: ' + errorMessage(error), retryable };
+          reason = 'error';
           break;
         }
-        yield { type: 'error', message: 'anthropic: ' + errorMessage(error), retryable: true };
-        reason = 'error';
+
+        // A replay starts from a clean slate: the failed attempt never reached the
+        // assistant message or executed a tool, so only its partial deltas are lost.
+        textParts = [];
+        calls = new Map();
+        thinking = new Map();
+        stopReason = null;
+        inputTokens = undefined;
+        outputTokens = undefined;
+        streamError = null;
+
+        try {
+          for await (const event of streamAnthropicSse(stream, { signal, logger: deps.logger })) {
+            if (signal.aborted) break;
+            const record = asRecord(event.data);
+            if (record === null) continue;
+            const type = typeof record.type === 'string' ? record.type : event.event;
+
+            if (type === 'message_start') {
+              const message = asRecord(record.message);
+              const usage = message === null ? null : asRecord(message.usage);
+              if (usage !== null) {
+                if (typeof usage.input_tokens === 'number') inputTokens = usage.input_tokens;
+                if (typeof usage.output_tokens === 'number') outputTokens = usage.output_tokens;
+              }
+              continue;
+            }
+
+            if (type === 'content_block_start') {
+              const block = asRecord(record.content_block);
+              if (block === null) continue;
+              const index = typeof record.index === 'number' ? record.index : calls.size;
+              if (block.type === 'thinking') {
+                thinking.set(index, {
+                  type: 'thinking',
+                  thinking: typeof block.thinking === 'string' ? block.thinking : '',
+                  signature: typeof block.signature === 'string' ? block.signature : '',
+                });
+              } else if (block.type === 'redacted_thinking' && typeof block.data === 'string') {
+                thinking.set(index, { type: 'redacted_thinking', data: block.data });
+              } else if (block.type === 'tool_use') {
+                calls.set(index, {
+                  id: typeof block.id === 'string' ? block.id : '',
+                  name: typeof block.name === 'string' ? block.name : '',
+                  json: '',
+                });
+              } else if (
+                block.type === 'text' &&
+                typeof block.text === 'string' &&
+                block.text.length > 0
+              ) {
+                textParts.push(block.text);
+                yield { type: 'text.delta', turnId, text: block.text };
+              }
+              continue;
+            }
+
+            if (type === 'content_block_delta') {
+              const delta = asRecord(record.delta);
+              if (delta === null) continue;
+              if (
+                delta.type === 'text_delta' &&
+                typeof delta.text === 'string' &&
+                delta.text.length > 0
+              ) {
+                textParts.push(delta.text);
+                yield { type: 'text.delta', turnId, text: delta.text };
+              } else if (
+                delta.type === 'thinking_delta' &&
+                typeof delta.thinking === 'string' &&
+                delta.thinking.length > 0
+              ) {
+                const index = typeof record.index === 'number' ? record.index : -1;
+                const block = thinking.get(index);
+                if (block?.type === 'thinking') block.thinking += delta.thinking;
+                yield { type: 'reasoning.delta', turnId, text: delta.thinking };
+              } else if (delta.type === 'signature_delta' && typeof delta.signature === 'string') {
+                const index = typeof record.index === 'number' ? record.index : -1;
+                const block = thinking.get(index);
+                if (block?.type === 'thinking') block.signature += delta.signature;
+              } else if (
+                delta.type === 'input_json_delta' &&
+                typeof delta.partial_json === 'string'
+              ) {
+                const index = typeof record.index === 'number' ? record.index : 0;
+                const call = calls.get(index);
+                if (call !== undefined) call.json += delta.partial_json;
+              }
+              continue;
+            }
+
+            if (type === 'message_delta') {
+              const delta = asRecord(record.delta);
+              if (delta !== null && typeof delta.stop_reason === 'string') {
+                stopReason = delta.stop_reason;
+              }
+              const usage = asRecord(record.usage);
+              if (usage !== null && typeof usage.output_tokens === 'number') {
+                outputTokens = usage.output_tokens;
+              }
+              continue;
+            }
+
+            if (type === 'error') {
+              const error = asRecord(record.error);
+              const errorType = error !== null && typeof error.type === 'string' ? error.type : '';
+              const detail =
+                error !== null && typeof error.message === 'string'
+                  ? error.message
+                  : 'stream error';
+              streamError = {
+                message: 'anthropic: ' + detail,
+                retryable: errorType === 'overloaded_error' || errorType === 'rate_limit_error',
+              };
+              break;
+            }
+          }
+        } catch (error) {
+          if (signal.aborted || isAbortError(error)) {
+            reason = 'interrupted';
+            break;
+          }
+          if (error instanceof StreamInterrupted && !toolsExecuted) {
+            streamAttempt += 1;
+            // A restart is another attempt of the same request, not a fresh one:
+            // the first `minAttempts - 1` restarts use its floor, later ones spend
+            // from the turn's shared pool.
+            const allowed =
+              streamAttempt <= retryBudget.maxAttempts &&
+              (streamAttempt <= retryBudget.minAttempts || retryBudget.spendExtra());
+            if (allowed) {
+              deps.logger.warn('anthropic stream interrupted, restarting', {
+                turnId,
+                attempt: streamAttempt,
+                reason: errorMessage(error),
+              });
+              yield {
+                type: 'notice',
+                message:
+                  'anthropic: the stream ended before message_stop, so the request is being retried',
+                tone: 'warning',
+              };
+              continue;
+            }
+          }
+          yield { type: 'error', message: 'anthropic: ' + errorMessage(error), retryable: true };
+          reason = 'error';
+          break;
+        }
         break;
       }
+
+      if (reason !== 'complete') break;
 
       if (signal.aborted) {
         reason = 'interrupted';
@@ -742,6 +791,10 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
       if (toolResults.length > 0) {
         messages.push({ role: 'user', content: toolResults });
       }
+
+      // A step that ran tools must not be replayed: the request now carries their
+      // results, and a second run would repeat side effects the user already saw.
+      toolsExecuted = true;
 
       if (signal.aborted) {
         reason = 'interrupted';

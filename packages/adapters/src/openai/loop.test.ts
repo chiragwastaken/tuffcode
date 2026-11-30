@@ -152,6 +152,17 @@ function gate<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
   return { promise, resolve };
 }
 
+/** A body that closes after the given chunks and never sends a finish reason. */
+function truncatedStream(payloads: unknown[]): ReadableStream<Uint8Array> {
+  const text = payloads.map((payload) => 'data: ' + JSON.stringify(payload) + LF + LF).join('');
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(text));
+      controller.close();
+    },
+  });
+}
+
 /** A body whose first read rejects, standing in for a dropped provider connection. */
 function failingStream(message: string): ReadableStream<Uint8Array> {
   return new ReadableStream<Uint8Array>({
@@ -829,6 +840,127 @@ describe('runTurn', () => {
       type: 'turn.finished',
       turnId: 'turn_1',
       reason: 'interrupted',
+    });
+  });
+
+  it('restarts a request that ended before finish_reason when no tool ran', async () => {
+    const budget = new RetryBudget();
+    const client = new FakeClient([
+      truncatedStream([{ choices: [{ delta: { content: 'half' } }] }]),
+      streamOf([{ choices: [{ delta: { content: 'full answer' }, finish_reason: 'stop' }] }]),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(client.requests).toHaveLength(2);
+    expect(budget.extraRetriesSpent).toBe(0);
+    expect(events.filter((event) => event.type === 'error')).toEqual([]);
+    expect(events.filter((event) => event.type === 'notice')).toHaveLength(1);
+    expect(events.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'complete',
+    });
+  });
+
+  it('counts restarts above the attempt floor against the shared pool', async () => {
+    const budget = new RetryBudget(4);
+    const truncated = () => truncatedStream([{ choices: [{ delta: { content: 'half' } }] }]);
+    const client = new FakeClient([
+      truncated(),
+      truncated(),
+      truncated(),
+      streamOf([{ choices: [{ delta: { content: 'full answer' }, finish_reason: 'stop' }] }]),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(client.requests).toHaveLength(4);
+    expect(budget.extraRetriesSpent).toBe(1);
+    expect(events.filter((event) => event.type === 'error')).toEqual([]);
+    expect(events.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'complete',
+    });
+  });
+
+  it('reports an interrupted stream when the retry budget is spent', async () => {
+    const budget = new RetryBudget(1);
+    const client = new FakeClient([
+      truncatedStream([{ choices: [{ delta: { content: 'half' } }] }]),
+      streamOf([{ choices: [{ delta: { content: 'full answer' }, finish_reason: 'stop' }] }]),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(client.requests).toHaveLength(1);
+    expect(budget.extraRetriesSpent).toBe(0);
+    expect(events.find((event) => event.type === 'error')).toMatchObject({
+      type: 'error',
+      retryable: true,
+    });
+    expect(events.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'error',
+    });
+  });
+
+  it('does not replay a request after a tool call has run', async () => {
+    const budget = new RetryBudget();
+    const client = new FakeClient([
+      streamOf(fixture('tool-call-stream')),
+      truncatedStream([{ choices: [{ delta: { content: 'half' } }] }]),
+    ]);
+    const events = await collect(
+      runTurn({
+        ctx: context({ retryBudget: budget }),
+        client,
+        messages: [{ role: 'user', content: 'go' }],
+        state: createToolSessionState(),
+        deps,
+        signal: new AbortController().signal,
+        requestApproval: async () => 'allow',
+      }),
+    );
+
+    expect(client.requests).toHaveLength(2);
+    expect(budget.extraRetriesSpent).toBe(0);
+    expect(events.filter((event) => event.type === 'notice')).toEqual([]);
+    const error = events.find((event) => event.type === 'error');
+    expect(error?.type === 'error' ? error.message : '').toContain('finish_reason');
+    expect(events.at(-1)).toEqual({
+      type: 'turn.finished',
+      turnId: 'turn_1',
+      reason: 'error',
     });
   });
 

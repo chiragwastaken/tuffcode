@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { StreamInterrupted } from '../stream.js';
 import { streamSse } from './sse.js';
 
 const encoder = new TextEncoder();
@@ -14,7 +15,7 @@ function byteStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
 
 async function collect(
   stream: ReadableStream<Uint8Array>,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; idleTimeoutMs?: number } = {},
 ): Promise<unknown[]> {
   const values: unknown[] = [];
   for await (const value of streamSse(stream, options)) values.push(value);
@@ -95,5 +96,22 @@ describe('streamSse', () => {
     const second = await iterator.next();
     expect(second.done).toBe(true);
     expect(cancelled).toBe(true);
+  });
+
+  it('fails a clean EOF that never carried finish_reason', async () => {
+    const text = 'data: {"choices":[{"delta":{"content":"half"}}]}' + LF + LF;
+    await expect(collect(byteStream([encoder.encode(text)]))).rejects.toThrow(StreamInterrupted);
+  });
+
+  it('accepts EOF after finish_reason without a done marker', async () => {
+    const text = 'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}' + LF + LF;
+    await expect(collect(byteStream([encoder.encode(text)]))).resolves.toEqual([
+      { choices: [{ delta: {}, finish_reason: 'stop' }] },
+    ]);
+  });
+
+  it('fails a read that stalls past the idle timeout', async () => {
+    const stalled = new ReadableStream<Uint8Array>({ start() {} });
+    await expect(collect(stalled, { idleTimeoutMs: 20 })).rejects.toThrow(StreamInterrupted);
   });
 });
