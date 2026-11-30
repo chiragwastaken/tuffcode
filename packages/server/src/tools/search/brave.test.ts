@@ -1,12 +1,7 @@
 import { createServer } from 'node:http';
 import { describe, expect, it, vi } from 'vitest';
-import {
-  BRAVE_SEARCH_ENDPOINT,
-  createBraveProvider,
-  parseBravePayload,
-  type SearchFetch,
-} from './brave';
-import { SearchProviderError } from './types';
+import { BRAVE_SEARCH_ENDPOINT, createBraveProvider, parseBravePayload } from './brave';
+import { SearchProviderError, type SearchFetch } from './types';
 
 /** Recorded Brave `web/search` response, including an extra row that must be skipped. */
 const RECORDED = {

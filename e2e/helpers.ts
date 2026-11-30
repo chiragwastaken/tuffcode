@@ -120,6 +120,7 @@ export async function openSettingsSection(
     | 'Remote access'
     | 'Your Tuffcode'
     | 'Capabilities'
+    | 'Web search'
     | 'Notifications'
     | 'Plugins',
 ): Promise<void> {

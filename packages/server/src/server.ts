@@ -280,7 +280,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const logger = options.logger ?? createLogger({ dir: logsDir(), channel: 'server' });
   const adapterLogger = createLogger({ dir: logsDir(), channel: 'adapter' });
   const secrets = createSecretBridge(options.parentPort);
-  const searchHolder = createSearchHolder({ secrets });
+  const searchHolder = createSearchHolder({
+    secrets,
+    settings: () => repos.settings.get(),
+  });
   // The bridge may answer slowly or never (a headless run has no port); the tool stays
   // absent until the read settles, and the read never rejects.
   void searchHolder.refresh().catch(() => undefined);
@@ -483,6 +486,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     subagents,
     mcp,
     peers,
+    search: searchHolder,
     featureHandlers: [
       createTerminalHandlers(terminals),
       createTodoHandlers({ todos }),

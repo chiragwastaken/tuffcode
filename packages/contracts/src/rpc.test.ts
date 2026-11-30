@@ -716,6 +716,22 @@ const fixtures: Record<RpcMethod, MethodFixture> = {
       ],
     },
   },
+  'search.status': {
+    params: {},
+    result: { provider: 'brave', keyConfigured: true, source: 'stored' },
+  },
+  'search.setKey': {
+    params: { provider: 'brave', key: 'brave-key' },
+    result: { provider: 'brave', keyConfigured: true, source: 'stored' },
+  },
+  'search.clearKey': {
+    params: { provider: 'brave' },
+    result: { provider: 'brave', keyConfigured: false, source: null },
+  },
+  'search.test': {
+    params: {},
+    result: { ok: true, hits: 3, detail: '3 hits from brave.' },
+  },
   'settings.get': { params: {}, result: DEFAULT_SETTINGS },
   'settings.set': {
     params: { patch: { theme: 'light', brainEnabled: false } },
@@ -976,6 +992,10 @@ const expectedMethods: RpcMethod[] = [
   'providers.test',
   'providers.upsert',
   'remote.interfaces',
+  'search.clearKey',
+  'search.setKey',
+  'search.status',
+  'search.test',
   'settings.get',
   'settings.set',
   'skills.list',
@@ -1828,6 +1848,7 @@ describe('settings', () => {
         webSearch: true,
         browser: true,
       },
+      searchProvider: 'brave',
       notifications: {
         turnFinished: true,
         approvalNeeded: true,

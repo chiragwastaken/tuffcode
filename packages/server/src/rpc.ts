@@ -61,6 +61,8 @@ import {
   type RemotePrincipal,
 } from './remote-policy.js';
 import { createSubagentHandlers } from './subagents/rpc.js';
+import { createSearchHandlers } from './tools/search/rpc.js';
+import type { SearchHolder } from './tools/search/holder.js';
 import type { Subagents } from './subagents/types.js';
 import {
   createThread,
@@ -90,6 +92,8 @@ export interface RpcDeps {
   mcp?: McpService;
   /** Present once the peer slice is wired; absent leaves its methods unregistered. */
   peers?: PeersService;
+  /** The configured search key; present once the search slice is wired. */
+  search?: SearchHolder;
   featureHandlers: readonly RpcHandlers[];
 }
 
@@ -202,8 +206,10 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   );
 
   define('settings.get', () => deps.repos.settings.get());
-  define('settings.set', ({ patch }) => {
+  define('settings.set', async ({ patch }) => {
     const settings = deps.repos.settings.patch(patch);
+    // A provider change rebuilds the search service so the next turn uses it.
+    if (patch.searchProvider !== undefined) await deps.search?.refresh();
     deps.bus.emit({ kind: 'event', type: 'settings.updated', payload: settings });
     return settings;
   });
@@ -286,6 +292,7 @@ export function createRpcHandlers(deps: RpcDeps): RpcHandlers {
   register(createPromptHandlers({ repos: deps.repos, runner: deps.runner }));
   register(createContextHandlers({ repos: deps.repos, runner: deps.runner }));
   register(createProviderHandlers({ providers: deps.providers }));
+  if (deps.search !== undefined) register(createSearchHandlers({ search: deps.search }));
   register(createCommentHandlers({ repos: deps.repos }));
   register(createBrainRpcHandlers(deps.brain));
   define('brain.graph', (params) => buildBrainGraph(deps.repos.brain, params));

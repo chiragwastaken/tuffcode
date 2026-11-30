@@ -15,6 +15,9 @@ export interface SearchResult {
   date?: string;
 }
 
+/** The fetch seam both providers share; a test passes a stub. */
+export type SearchFetch = (input: string, init?: RequestInit) => Promise<Response>;
+
 /**
  * One web search backend. The key is passed per call, never stored on the provider, so it
  * cannot end up in a cache key, a result, or a log line.
