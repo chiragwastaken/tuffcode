@@ -42,6 +42,7 @@ const session: AdapterSession = {
     skill: true,
     webFetch: true,
     webSearch: true,
+    browser: true,
     mcp: true,
   },
   async *send(text, ctx) {

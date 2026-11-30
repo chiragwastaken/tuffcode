@@ -100,6 +100,7 @@ class FakeAdapter implements AdapterSession {
       skill: true,
       webFetch: true,
       webSearch: true,
+      browser: true,
       mcp: true,
     };
     this.disposeGate = options.holdDispose === true ? Promise.withResolvers<void>() : null;
@@ -1927,6 +1928,7 @@ describe('thread runner', () => {
         skill: false,
         webFetch: false,
         webSearch: false,
+        browser: false,
         mcp: false,
       },
     });
@@ -1943,6 +1945,7 @@ describe('thread runner', () => {
       skill: false,
       webFetch: false,
       webSearch: false,
+      browser: false,
       mcp: false,
     });
     f.adapter.end();

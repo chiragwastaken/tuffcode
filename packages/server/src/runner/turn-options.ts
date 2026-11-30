@@ -155,6 +155,7 @@ export function offeredToolOptions(
     ...(policy.webSearchProvider === undefined
       ? {}
       : { webSearchProvider: policy.webSearchProvider }),
+    browser: policy.browser && server.browser,
     mcp: policy.mcp && server.mcp,
   };
 }

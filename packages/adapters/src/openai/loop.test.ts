@@ -724,6 +724,7 @@ describe('runTurn', () => {
             webFetch: false,
             webSearch: true,
             webSearchProvider: 'brave',
+            browser: false,
             mcp: false,
           },
         }),

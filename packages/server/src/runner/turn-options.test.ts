@@ -36,6 +36,7 @@ class EchoAdapter implements AdapterSession {
     skill: true,
     webFetch: true,
     webSearch: true,
+    browser: true,
     mcp: true,
   };
   readonly contexts: TurnContext[] = [];
@@ -242,6 +243,7 @@ describe('turn tool policy', () => {
     const search = { available: true, provider: 'brave' };
     expect(turnToolPolicy({ settings, council: false, search }).toolOptions).toMatchObject({
       webSearch: true,
+      browser: true,
       webSearchProvider: 'brave',
     });
     const disabled = {

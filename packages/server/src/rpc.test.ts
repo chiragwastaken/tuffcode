@@ -637,6 +637,7 @@ describe('rpc registry', () => {
         skill: true,
         webFetch: true,
         webSearch: true,
+        browser: true,
         mcp: true,
       },
       send: () => ({

@@ -259,6 +259,7 @@ describe('server bootstrap', () => {
         skill: true,
         webFetch: true,
         webSearch: true,
+        browser: true,
         mcp: true,
       },
       send: () => ({

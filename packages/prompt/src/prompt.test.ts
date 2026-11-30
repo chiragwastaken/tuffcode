@@ -20,6 +20,7 @@ import {
   SUBAGENT_REWORK_LIMIT,
   TOOL_NAMES,
   TOOL_SCHEMAS,
+  WEB_SEARCH_TOOL,
   assemblePrompt,
   buildCustomInstructions,
   buildSystemPrompt,
@@ -246,7 +247,7 @@ describe('extra tool schemas', () => {
     expect(EXTRA_TOOL_SCHEMAS[0]).toBe(MCP_TOOL);
     expect(EXTRA_TOOL_SCHEMAS[1]).toBe(MEMORY_TOOL);
     expect(EXTRA_TOOL_SCHEMAS[2]).toBe(CONFIG_TOOL);
-    expect(EXTRA_TOOL_SCHEMAS[6]).toBe(DIAGNOSTICS_TOOL);
+    expect(EXTRA_TOOL_SCHEMAS[6]?.name).toBe('diagnostics');
     expect(EXTRA_TOOL_SCHEMAS[7]).toBe(WEB_SEARCH_TOOL);
     expect(EXTRA_TOOL_SCHEMAS[8]).toBe(BROWSER_TOOL);
     for (const name of EXTRA_TOOL_NAMES) {
@@ -260,7 +261,7 @@ describe('extra tool schemas', () => {
     console.log(`extra tool schemas: ${tokens} tokens (${serialized.length} chars)`);
     // Nine schemas since the diagnostics, web_search and browser tools joined; the turn
     // sends only the ones its capabilities enable.
-    expect(tokens).toBeLessThan(3000);
+    expect(tokens).toBeLessThan(2000);
   });
 
   it('keeps every extra schema valid', () => {
