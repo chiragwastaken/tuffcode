@@ -76,7 +76,7 @@ describe('search holder', () => {
 
     // Brave has no key, so the free provider carries the tool instead of it being absent.
     expect(holder.available()).toBe(true);
-    expect(holder.service()?.chain).toEqual(['duckduckgo']);
+    expect(holder.service()?.chain).toEqual(['duckduckgo', 'mojeek', 'ecosia']);
     expect(holder.status()).toEqual({ provider: 'brave', keyConfigured: false, source: null });
   });
 
@@ -151,6 +151,7 @@ describe('search holder', () => {
     settings.searchProvider = 'exa';
     await holder.refresh();
     expect(holder.available()).toBe(true);
+    // This fake registry only has the keyed providers, so the chain is the one with a key.
     expect(holder.service()?.chain).toEqual(['brave']);
     expect(holder.status()).toEqual({ provider: 'exa', keyConfigured: false, source: null });
     // Fallback off restores the single-provider rule.
