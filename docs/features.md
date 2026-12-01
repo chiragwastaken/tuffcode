@@ -1,8 +1,8 @@
 # Tuffcode feature list
 
-Status as of v0.3.0. `Shipped` means in the released build; `Next` is the round in progress;
-`Later` is deliberately deferred with the reason. This file is the public product list; the
-internal rationale lives in `decisions.md` (local only).
+Status as of the latest `main`, after v0.3.2. `Shipped` means on `main` and in the next release;
+`Next` is the round in progress; `Later` is deliberately deferred with the reason. This file is
+the public product list; the internal rationale lives in `decisions.md` (local only).
 
 ## Shipped
 
@@ -61,6 +61,35 @@ internal rationale lives in `decisions.md` (local only).
   projects, with inline Allow and Deny.
 - The prompt loads AGENTS.md, CLAUDE.md and .tuffcode/rules/*.md under a token budget.
 
+### Shipped after v0.3.2
+- Remote access: a paired phone drives the app (threads, send, stream, stop, approvals), with a
+  default-deny allowlist per method and event, a one-time pairing code, a hashed session cookie,
+  immediate revocation, a service worker with an offline shell, and a listener that exists only
+  while the feature is enabled.
+- Fifteen editor themes with a one-click preview gallery; Dark and Light match the shipped design
+  exactly, every palette meets 4.5:1 for text, and code blocks, diff and terminal follow the theme.
+- Checkpoints include untracked files and no longer move the thread branch; the Changes panel can
+  save one, and a checkpoint as diff base reads as empty right after it was taken.
+- Review comments are carried into the next turn once, newest first, under a token budget, with a
+  `delivered_at` stamp so a sent comment stops repeating without being marked resolved.
+- Every subagent stop leaves a status and a reason; one tool profile per role holds the offered
+  schemas, the executed policy and the prompt in agreement; children share one budget across
+  parents; questions survive a restart; an empty worker checkout is reclaimed.
+- The read-only classifier judges a command by the shell that runs it and fails closed on quoted
+  flags, backslash escapes, command substitution and variable expansion.
+- The Anthropic adapter picks the thinking shape by model generation (adaptive with effort on 4.7
+  and later, a manual budget before).
+- The composer warns before send about images the attachment budget will drop.
+- Renderer minified and split, vendor adapters loaded on first use, `pnpm bench:memory` for
+  reproducible numbers.
+
+### Known gaps
+- Idle RAM is 423 to 473 MB on a quiet host against the 450 MB budget in #30, so that issue stays
+  open with the per-process table. Bundle size and both startup targets are met on an idle host;
+  the loaded-host samples are in the issue.
+- A physical phone, Tailscale and a packaged remote build were not exercised; the mobile proof is
+  Playwright WebKit and Chromium against a server started from the built bundle.
+
 ## Next
 
 These are the highest-value gaps still open, ranked by user value and fit with the local-first
@@ -75,8 +104,6 @@ design.
 
 ## Later
 
-- Lifecycle hooks (pre and post tool, session start, stop) with a manifest and Settings editor.
-- Mid-turn steering and a prompt queue while a turn runs.
 - Pre-commit and PR review gate with findings, check polling, and auto-fix.
 - Repo map (tree-sitter, token-budgeted) for large repositories.
 - Scheduled tasks with a review queue, while the app is running.

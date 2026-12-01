@@ -34,6 +34,8 @@ unverified items.
 - [ ] One logical change, files staged explicitly
 - [ ] No em dashes or en dashes
 - [ ] Tests cover the behavior, not the implementation
+- [ ] No test depends on timing, and any measured budget is written in a comment
+- [ ] Migrations, if any, take the highest version on `main` plus one
 - [ ] No stubs, TODOs, or silent fallbacks
 - [ ] Markdown docs not edited by contributors (report doc changes here instead)
 - [ ] Audit written
