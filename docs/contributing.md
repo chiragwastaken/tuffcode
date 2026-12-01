@@ -38,6 +38,17 @@ Blank issues are disabled; security reports go to private advisories.
   `PRD.md`, `spec.md`, `spec-ui.md`, `plan.md`, `WORKFLOW.md`, `WHAT-HAPPENED-TILL-NOW.md`,
   `.tuffcode-ops/`, `.env*`.
 
+## Tests and migrations
+
+- A test that needs git or a shell uses the fixture helpers rather than spawning per case. The
+  suite builds one repository template and copies it into each test, which is what keeps a loaded
+  CI runner from timing out a hook.
+- Timing budgets are measured and written down in a comment, not guessed. A test that fails only
+  under load is rerun alone before it is called a failure; one that fails alone is a real failure.
+- Migrations are append-only and numbered from the highest version on `main` plus one. A PR that
+  adds version N merges only when `main` tops out at N minus 1. Two PRs sharing a number can both
+  merge cleanly and then silently skip one of them on every database that recorded it.
+
 ## Audits
 
 Every change ships with an audit at `.tuffcode-ops/audits/<batch>-<agent>.md`: files touched,
@@ -57,6 +68,9 @@ planning documents. Contributors report doc changes in the PR body.
   launch with a fresh `TUFFCODE_HOME` and `LOCALAPPDATA`, confirm `/health` reports the tagged
   version, uninstall, and confirm no processes or install directory remain.
 - Record the release URL, asset sizes, and the verification result in the release notes.
+- Run `pnpm bench:memory` against the installed build and record the per-process working set, the
+  initial payload and the start medians in the release notes, so the numbers stay comparable from
+  release to release.
 
 ## Verification commands
 
@@ -67,4 +81,5 @@ pnpm test         # Vitest unit and integration
 pnpm test:e2e     # Playwright Electron
 pnpm build:server
 pnpm build:win    # NSIS installer
+pnpm bench:memory # per-process working set, chunk sizes, start medians
 ```
