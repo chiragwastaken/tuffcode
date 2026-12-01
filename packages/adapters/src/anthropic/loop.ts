@@ -268,9 +268,6 @@ function planToolCall(
   return { args, parseError, result: null, decision };
 }
 
-/** A turn that keeps calling tools without finishing is stopped with a visible reason. */
-const MAX_TOOL_STEPS = 60;
-
 export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEvent> {
   const { ctx, client, messages, state, deps, signal } = options;
   const turnId = ctx.turnId;
@@ -288,19 +285,6 @@ export async function* runTurn(options: RunTurnOptions): AsyncIterable<AdapterEv
         reason = 'interrupted';
         break;
       }
-      if (iteration >= MAX_TOOL_STEPS) {
-        yield {
-          type: 'error',
-          message:
-            'anthropic: stopped after ' +
-            String(MAX_TOOL_STEPS) +
-            ' tool steps without a final answer',
-          retryable: false,
-        };
-        reason = 'error';
-        break;
-      }
-
       // A steer joins the user message that already answers the previous step's tool
       // calls. Anthropic rejects two user messages in a row, so the text is a block in
       // that message, never a message of its own. Iteration 0 is skipped because the
