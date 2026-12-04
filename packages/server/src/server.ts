@@ -37,6 +37,7 @@ import {
 import { searchMemory } from './brain/search.js';
 import { createBrainStore } from './brain/store.js';
 import { createBrowserBridge, type Browser } from './browser/bridge.js';
+import { decideBrowserOrigin } from './browser/policy.js';
 import { createRunningBudget } from './budget.js';
 import { createCommandHandlers } from './commands/handlers.js';
 import { recoverOrphanedGoals } from './council/recover.js';
@@ -396,8 +397,53 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       if (result.method !== 'read') throw new Error('the browser read failed');
       return result.data;
     },
-    browserNavigate: async (url) => {
-      const result = await browser.call({ method: 'navigate', url });
+    browserNavigate: async (input) => {
+      // The origin rule is mode aware, so it is decided here where the thread's mode is
+      // known: a public origin always allows, a private one needs an approval unless the
+      // user already granted one, and read-only refuses it outright. The desktop view
+      // cannot make this call (it never sees the mode), so an allowed navigation carries
+      // `approved` and is not asked a second time.
+      const settings = repos.settings.get();
+      const decision = await decideBrowserOrigin({
+        url: input.url,
+        mode: input.mode,
+        userInitiated: false,
+        settings: settings.browser,
+      });
+      if (decision === 'deny') {
+        throw new Error(
+          `the browser origin policy refuses ${input.url}: ${
+            input.mode === 'read-only'
+              ? 'a read-only turn cannot open a private network address'
+              : 'the origin is on the deny list'
+          }`,
+        );
+      }
+      if (decision === 'approve') {
+        // The card lives on the pane, so this call is still attempted: the desktop view
+        // raises the card and refuses the navigation. The outcome decides what the model
+        // reads, because telling it "approval required" after a page loaded would be a lie.
+        const attempted = await browser
+          .call({ method: 'navigate', url: input.url })
+          .catch(() => null);
+        if (attempted !== null && attempted.method === 'navigate') {
+          return {
+            url: attempted.url,
+            title: attempted.title,
+          };
+        }
+        if (browser.isTakenOver()) {
+          throw new Error(
+            'the user has taken over the browser; wait for them to release it before navigating',
+          );
+        }
+        throw new Error(
+          `approval required for ${input.url}: the Browser pane is showing a private address ` +
+            'card. Wait for the user to allow it, then retry; or add the origin in Settings > ' +
+            'Capabilities to allow it for this session.',
+        );
+      }
+      const result = await browser.call({ method: 'navigate', url: input.url, approved: true });
       if (result.method !== 'navigate') throw new Error('the browser navigation failed');
       return { url: result.url, title: result.title };
     },
@@ -407,8 +453,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return {
         action: result.action,
         ref: result.ref,
-        role: result.role,
-        name: result.name,
+        role: result.outcome.role ?? input.role,
+        name: result.outcome.name ?? input.name,
+        outcome: {
+          ok: result.outcome.ok,
+          ...(result.outcome.reason === undefined ? {} : { reason: result.outcome.reason }),
+        },
+      };
+    },
+    browserWait: async (input) => {
+      const result = await browser.call({ method: 'wait', ...input });
+      if (result.method !== 'wait') throw new Error('the browser wait failed');
+      return {
+        ok: result.outcome.ok,
+        ...(result.outcome.reason === undefined ? {} : { reason: result.outcome.reason }),
+        state: result.outcome.state,
       };
     },
     emit: (event) => bus.emit(event),

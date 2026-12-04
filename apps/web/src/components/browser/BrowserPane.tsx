@@ -61,6 +61,8 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
   const [draft, setDraft] = useState(initialUrl ?? '');
   const [error, setError] = useState<string | null>(null);
   const [denial, setDenial] = useState<string | null>(null);
+  /** The URL the native view is actually showing, reported by main. */
+  const [viewUrl, setViewUrl] = useState<string | null>(null);
   const [approval, setApproval] = useState<BrowserApprovalRequest | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const surfaceRef = useRef<HTMLDivElement>(null);
@@ -111,6 +113,34 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
   const current = index >= 0 ? (history[index] ?? null) : null;
   const settings = useAppStore((state) => state.settings);
 
+  /**
+   * The native view's own page. The agent can navigate without the pane's URL bar, so the
+   * pane mirrors the view state instead of treating its own history as the page. Without
+   * this the surface stays unmounted on an agent-only navigation, its bounds are never
+   * reported, and the native view is 0x0: real input then lands outside the page.
+   */
+  useEffect(() => {
+    if (view === undefined) return;
+    let disposed = false;
+    const sync = (): void => {
+      void view.getState().then(
+        (state) => {
+          if (disposed || state === null) return;
+          const url = state.pageUrl;
+          if (typeof url !== 'string' || url.length === 0) return;
+          setViewUrl(url);
+        },
+        () => undefined,
+      );
+    };
+    sync();
+    const timer = setInterval(sync, 700);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+    };
+  }, [view]);
+
   const navigate = useCallback(
     (raw: string) => {
       const url = normalizeBrowserUrl(raw);
@@ -153,7 +183,7 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
   // The renderer reports CSS pixels, which are DIPs; main converts once before
   // applying them. Resize, dock drag and zoom all surface as a new rect.
   useEffect(() => {
-    if (view === undefined || current === null) return;
+    if (view === undefined || (current === null && viewUrl === null)) return;
     const surface = surfaceRef.current;
     if (surface === null) return;
     const report = (): void => {
@@ -171,7 +201,7 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
       window.removeEventListener('scroll', report, true);
       view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
     };
-  }, [view, current]);
+  }, [view, current, viewUrl]);
 
   useEffect(() => {
     if (view === undefined) return;
@@ -360,15 +390,15 @@ export function BrowserPane({ initialUrl }: BrowserPaneProps) {
           </div>
         </div>
       ) : null}
-      {current === null ? (
+      {current === null && viewUrl === null ? (
         <div className="flex flex-1 items-center justify-center p-6">
           <EmptyState icon={Globe} title="Browse the web" description="Type a URL to open a site. Local dev servers work too." />
         </div>
       ) : view === undefined ? (
         <>
           <iframe
-            key={`${current}#${reloadKey}`}
-            src={current}
+            key={`${current ?? viewUrl}#${reloadKey}`}
+            src={current ?? viewUrl ?? ''}
             title="Browser"
             data-testid="browser-frame"
             sandbox="allow-scripts allow-forms allow-same-origin"

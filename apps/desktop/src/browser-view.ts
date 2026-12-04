@@ -7,6 +7,7 @@ import {
   originOf,
   type BrowserHostLookup,
 } from '@tuffcode/shared';
+import { viewport } from './browser-cdp';
 import type {
   BrowserApprovalDecision,
   BrowserApprovalRequest,
@@ -18,6 +19,42 @@ import type {
   BrowserViewBounds,
   BrowserViewState,
 } from './bridge';
+
+
+/**
+ * The protocol channel for the page. Electron detaches its debugger when DevTools opens,
+ * and `attach` throws if a target is already claimed, so an attach failure is treated as
+ * "DevTools owns the target": the command is retried once after a detach, and a page
+ * whose DevTools stays open reports a clear reason instead of a raw protocol error.
+ */
+async function sendCdp(
+  target: {
+    isAttached(): boolean;
+    attach(version?: string): void;
+    detach(): void;
+    sendCommand(method: string, params?: unknown): Promise<unknown>;
+  },
+  method: string,
+  params?: Record<string, unknown>,
+): Promise<unknown> {
+  if (!target.isAttached()) {
+    try {
+      target.attach('1.3');
+    } catch {
+      // DevTools holds the target; close it and take the channel back.
+      target.detach();
+      target.attach('1.3');
+    }
+  }
+  return target.sendCommand(method, params ?? {});
+}
+
+/** `Page.captureScreenshot` answers `{ data }`; anything else is an empty capture. */
+function readScreenshot(value: unknown): string | null {
+  if (typeof value !== 'object' || value === null || !('data' in value)) return null;
+  const data: unknown = value.data;
+  return typeof data === 'string' ? data : null;
+}
 
 const systemLookup: BrowserHostLookup = async (hostname) =>
   (await lookup(hostname, { all: true, verbatim: true })).map((entry) => entry.address);
@@ -175,24 +212,37 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
   /** A one-off approval is session-only and short, so the retry cannot be blocked. */
   const ONE_OFF_APPROVAL_MS = 5 * 60 * 1000;
 
-  async function navigate(url: string, userInitiated: boolean): Promise<void> {
+  /**
+   * One navigation. `userInitiated` is the pane's URL bar (the user typed the origin);
+   * `approved` is the server's mode-aware origin policy answering `allow` for an agent
+   * navigation, which the desktop cannot recompute because it never sees the thread's
+   * permission mode. Both consume the one-shot entry the request listener reads, so the
+   * private-host rule is still applied to every redirect and every link click.
+   */
+  async function navigate(
+    url: string,
+    access: { userInitiated?: boolean; approved?: boolean } = {},
+  ): Promise<void> {
     const origin = originOf(url);
     if (origin === null) {
       deny(`only http and https addresses are allowed: ${url}`);
       throw new Error('only http and https addresses are allowed');
     }
-    const decision = await decide(url);
-    if (decision === 'deny') {
-      deny(`origin is denied: ${origin}`);
-      throw new Error(`navigation denied for ${origin}`);
+    if (access.approved !== true) {
+      const decision = await decide(url);
+      if (decision === 'deny') {
+        deny(`origin is denied: ${origin}`);
+        throw new Error(`navigation denied for ${origin}`);
+      }
+      if (decision === 'approve' && access.userInitiated !== true) {
+        pending = { origin, url };
+        options.onApproval?.({ origin, url });
+        throw new Error(`approval required for ${origin}`);
+      }
+      access = { ...access, approved: true };
     }
-    if (decision === 'approve' && !userInitiated) {
-      pending = { origin, url };
-      options.onApproval?.({ origin, url });
-      throw new Error(`approval required for ${origin}`);
-    }
-    // The URL bar is the user typing the origin; the request listener consumes this once.
-    if (userInitiated) userUrls.add(url);
+    // The request listener consumes this once, so the retry cannot be blocked.
+    userUrls.add(url);
     await contents.loadURL(url);
   }
 
@@ -271,7 +321,7 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
   }
 
   const page: BrowserPage = {
-    loadURL: (url) => navigate(url, false),
+    loadURL: (url, access) => navigate(url, { approved: access?.approved === true }),
     getURL: () => contents.getURL(),
     getTitle: () => contents.getTitle(),
     isLoading: () => contents.isLoading(),
@@ -279,11 +329,36 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
     canGoForward: () => contents.canGoForward(),
     on,
     evaluate: (script) => contents.executeJavaScript(script, true),
+    cdp: () => ({
+      sendCommand: (method, params) =>
+        sendCdp(contents.debugger, method, params) as Promise<unknown>,
+    }),
+    capture: async () => {
+      // The protocol capture is a PNG of the visible viewport, so the model sees what
+      // the user sees. It never becomes a file and never reaches the log.
+      const shot = await sendCdp(contents.debugger, 'Page.captureScreenshot', { format: 'png' });
+      const data = readScreenshot(shot);
+      const size = await viewport({
+        sendCommand: (method, params) =>
+          sendCdp(contents.debugger, method, params) as Promise<unknown>,
+      });
+      return {
+        data: data ?? '',
+        mediaType: 'image/png',
+        width: size?.width ?? 0,
+        height: size?.height ?? 0,
+      };
+    },
     consoleEntries: () => [...consoleEntries],
     requestEntries: () => [...requestEntries],
     destroy: () => {
       if (!disposed) {
         disposed = true;
+        try {
+          if (contents.debugger.isAttached()) contents.debugger.detach();
+        } catch {
+          // A destroyed contents has no debugger left to detach.
+        }
         contents.close();
       }
     },
@@ -321,7 +396,7 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
 
   return {
     page: () => page,
-    navigateAsUser: (url) => navigate(url, true),
+    navigateAsUser: (url) => navigate(url, { userInitiated: true }),
     decideApproval,
     clearCookies: () => contents.session.clearStorageData({ storages: ['cookies'] }),
     setBounds: (next) => {
@@ -339,6 +414,8 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
       visible: bounds !== null && !obscured && bounds.width > 0 && bounds.height > 0,
       obscured,
       bounds,
+      pageUrl: disposed ? '' : contents.getURL(),
+      pageTitle: disposed ? '' : contents.getTitle(),
       denial,
       approval: pending,
     }),

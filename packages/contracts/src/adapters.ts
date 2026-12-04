@@ -248,6 +248,11 @@ export interface ExtraToolResult {
   output: string;
   isError: boolean;
   retryable?: boolean;
+  /**
+   * Images this tool produced, carried to the model in the same turn only. A screenshot
+   * of a signed-in page is as sensitive as a secret: never persisted, never logged.
+   */
+  images?: ToolResultImage[];
 }
 
 export type ExtraToolRunner = (

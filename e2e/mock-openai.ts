@@ -450,9 +450,39 @@ async function handleChat(
     return;
   }
 
-  if (prompt.includes('browser-form-submit')) {
+  if (prompt.includes('browser-form-snapshot')) {
+    // A fresh snapshot of the page the allowed origin just loaded. Ref order comes from
+    // the accessibility tree of this fixture: link More, button Send, textbox Password.
     const toolResults = messages.filter((message) => message.role === 'tool').length;
     if (toolResults === 2) {
+      streamToolCall(response, 'call_browser_snap2', 'browser', { action: 'snapshot' });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Snapshotted.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-form-wait')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 6) {
+      streamToolCall(response, 'call_browser_wait', 'browser', {
+        action: 'wait',
+        waitFor: 'load',
+        timeoutMs: 5000,
+      });
+      response.end();
+      return;
+    }
+    await streamText(response, 'Waited.');
+    response.end();
+    return;
+  }
+
+  if (prompt.includes('browser-form-submit')) {
+    const toolResults = messages.filter((message) => message.role === 'tool').length;
+    if (toolResults === 3) {
       streamToolCall(response, 'call_browser_click', 'browser', {
         action: 'click',
         ref: '@e2',
@@ -469,7 +499,7 @@ async function handleChat(
 
   if (prompt.includes('browser-form-allow')) {
     const toolResults = messages.filter((message) => message.role === 'tool').length;
-    if (toolResults === 3) {
+    if (toolResults === 4) {
       streamToolCall(response, 'call_browser_click_allow', 'browser', {
         action: 'click',
         ref: '@e2',
@@ -486,11 +516,11 @@ async function handleChat(
 
   if (prompt.includes('browser-form-password')) {
     const toolResults = messages.filter((message) => message.role === 'tool').length;
-    if (toolResults === 4) {
+    if (toolResults === 5) {
       streamToolCall(response, 'call_browser_type', 'browser', {
         action: 'type',
         ref: '@e3',
-        role: 'input',
+        role: 'textbox',
         name: 'Password',
         text: 'hunter2',
       });
@@ -504,7 +534,7 @@ async function handleChat(
 
   if (prompt.includes('browser-form-scroll')) {
     const toolResults = messages.filter((message) => message.role === 'tool').length;
-    if (toolResults === 5) {
+    if (toolResults === 7) {
       streamToolCall(response, 'call_browser_scroll', 'browser', {
         action: 'scroll',
         ref: '@e4',

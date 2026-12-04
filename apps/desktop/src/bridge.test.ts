@@ -711,6 +711,7 @@ function fakeBrowserPage(): {
   const consoleEntries: Array<{ level: string; text: string }> = [];
   const requestEntries: Array<{ method: string; url: string; status: number }> = [];
   let isDestroyed = false;
+  const cdpCalls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
   const page: BrowserPage = {
     loadURL: async (url) => {
       loaded.push(url);
@@ -727,15 +728,34 @@ function fakeBrowserPage(): {
       list.push(listener);
       listeners.set(event, list);
     },
-    evaluate: async () => ({
-      url: state.url,
-      title: state.title,
-      nodes: [
-        { role: 'heading', name: 'Example Domain' },
-        { role: 'link', name: 'More information...' },
-      ],
-      truncated: false,
+    evaluate: async () => null,
+    cdp: () => ({
+      sendCommand: async (method, params) => {
+        cdpCalls.push({ method, params });
+        if (method === 'Accessibility.getFullAXTree') {
+          return {
+            nodes: [
+              { role: { value: 'RootWebArea' }, name: { value: 'Example Domain' } },
+              {
+                role: { value: 'heading' },
+                name: { value: 'Example Domain' },
+                backendDOMNodeId: 3,
+              },
+              {
+                role: { value: 'link' },
+                name: { value: 'More information...' },
+                backendDOMNodeId: 4,
+              },
+            ],
+          };
+        }
+        if (method === 'DOM.getFlattenedDocument') {
+          return { nodes: [{ nodeId: 1, nodeName: 'BODY' }] };
+        }
+        return {};
+      },
     }),
+    capture: async () => ({ data: 'cG5n', mediaType: 'image/png', width: 800, height: 600 }),
     consoleEntries: () => [...consoleEntries],
     requestEntries: () => [...requestEntries],
     destroy: () => {
@@ -907,8 +927,8 @@ describe('browser bridge', () => {
             url: '',
             title: '',
             nodes: [
-              { role: 'heading', name: 'Example Domain' },
-              { role: 'link', name: 'More information...' },
+              { role: 'heading', name: 'Example Domain', backendId: 3 },
+              { role: 'link', name: 'More information...', backendId: 4 },
             ],
             truncated: false,
           },
