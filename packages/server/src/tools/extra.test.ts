@@ -1090,8 +1090,10 @@ describe('extra tools', () => {
     const h = harness({
       browserRead: async () => ({ action: 'url', url: '', title: '' }),
     });
-    await expect(h.run('browser', { action: 'hover' }, 'C:/work')).resolves.toBe(
-      'unknown browser action: hover',
+    // `hover` is a real interaction now, so the unknown action is a word the tool does
+    // not declare at all.
+    await expect(h.run('browser', { action: 'drag' }, 'C:/work')).resolves.toBe(
+      'unknown browser action: drag',
     );
     await expect(
       h.run('browser', { action: 'click', ref: '@e1', role: 'button', name: 'Send' }, 'C:/work'),
