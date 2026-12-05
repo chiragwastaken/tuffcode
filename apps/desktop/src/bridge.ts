@@ -358,7 +358,9 @@ export function parsePickFileRequest(value: unknown): PickFileRequest | null {
   const record = value as Record<string, unknown>;
   const raw = Array.isArray(record['extensions']) ? record['extensions'] : [];
   const extensions = raw
-    .filter((entry): entry is string => typeof entry === 'string' && /^[A-Za-z0-9]{1,10}$/.test(entry))
+    .filter(
+      (entry): entry is string => typeof entry === 'string' && /^[A-Za-z0-9]{1,10}$/.test(entry),
+    )
     .slice(0, 10);
   if (extensions.length === 0) return null;
   const title = typeof record['title'] === 'string' ? record['title'].slice(0, 80) : undefined;
@@ -576,7 +578,6 @@ export function attachSecretBridge(
   });
 }
 
-
 /** The page state the browser bridge reports; it never carries page content. */
 export interface BrowserState {
   url: string;
@@ -617,7 +618,7 @@ export type BrowserNodeState =
 export interface BrowserSnapshotNode {
   role: string;
   name: string;
-  /** Backend node id, so an action resolves this exact node instead of an index. */
+  /** Backend node id. The server registry stores it so an action re-resolves this exact node. */
   backendId?: number;
   /** The frame that owns the node; a ref is only valid inside its own frame. */
   frameId?: string;
@@ -677,7 +678,18 @@ export interface BrowserActRequest {
   key?: string;
   /** False keeps the field's existing text instead of replacing it. */
   replace?: boolean;
+  /** Server-supplied from the snapshot registry, never from the model. */
   frameId?: string;
+  /** Server-supplied backend node id from the snapshot registry, for exact re-resolution. */
+  backendId?: number;
+  /**
+   * The snapshot-time risk flags the classifier graded. Execution refuses when the live
+   * node's flags differ, so a page that mutates into a form cannot ride a safe grading.
+   */
+  expectedSubmit?: boolean;
+  expectedPassword?: boolean;
+  expectedForm?: boolean;
+  expectedUnclassified?: boolean;
 }
 
 export interface BrowserActOutcome {
@@ -745,8 +757,6 @@ export interface BrowserPage {
   canGoBack(): boolean;
   canGoForward(): boolean;
   on(event: BrowserPageEvent, listener: () => void): void;
-  /** Runs one read-only script in the page and returns its JSON-safe value. */
-  evaluate(script: string): Promise<unknown>;
   /** The DevTools protocol channel for this page, used for accessibility and input. */
   cdp(): Cdp;
   /** One PNG of the visible viewport, for a vision model. */
@@ -894,6 +904,7 @@ export function parseBrowserCall(value: unknown): BrowserCall | null {
     const text = record['text'];
     const key = record['key'];
     const frameId = record['frameId'];
+    const backendId = record['backendId'];
     return {
       method: 'act',
       action,
@@ -902,8 +913,27 @@ export function parseBrowserCall(value: unknown): BrowserCall | null {
       name: name.slice(0, 120),
       ...(typeof text === 'string' ? { text: text.slice(0, 4_000) } : {}),
       ...(typeof key === 'string' ? { key: key.slice(0, 32) } : {}),
-      ...(record['replace'] === false ? { replace: false } : {}),
+      ...(record['replace'] === false
+        ? { replace: false }
+        : record['replace'] === true
+          ? { replace: true }
+          : {}),
       ...(typeof frameId === 'string' ? { frameId: frameId.slice(0, 64) } : {}),
+      ...(typeof backendId === 'number' && Number.isInteger(backendId) && backendId > 0
+        ? { backendId }
+        : {}),
+      ...(typeof record['expectedSubmit'] === 'boolean'
+        ? { expectedSubmit: record['expectedSubmit'] }
+        : {}),
+      ...(typeof record['expectedPassword'] === 'boolean'
+        ? { expectedPassword: record['expectedPassword'] }
+        : {}),
+      ...(typeof record['expectedForm'] === 'boolean'
+        ? { expectedForm: record['expectedForm'] }
+        : {}),
+      ...(typeof record['expectedUnclassified'] === 'boolean'
+        ? { expectedUnclassified: record['expectedUnclassified'] }
+        : {}),
     };
   }
   if (record['method'] === 'wait') {

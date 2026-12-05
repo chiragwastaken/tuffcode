@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_REMOTE_SETTINGS,
+  browserRefRegistry,
   remoteListenerChanged,
   type RemoteSettings,
   type ServerEvent,
@@ -59,11 +60,7 @@ import { TerminalService } from './pty/service.js';
 import { createRpcHandlers, type RpcHandlers } from './rpc.js';
 import { createRunner, type Runner } from './runner/runner.js';
 import { SECRETS_BACKEND_ENV_VAR, envSecretsSelected } from '@tuffcode/contracts';
-import {
-  createSecretBridge,
-  type SecretPort,
-  type Secrets,
-} from './secrets/bridge.js';
+import { createSecretBridge, type SecretPort, type Secrets } from './secrets/bridge.js';
 import { createSkillHandlers } from './skills/handlers.js';
 import { createSubagents } from './subagents/service.js';
 import { backfillTitles } from './titles.js';
@@ -423,9 +420,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         // The card lives on the pane, so this call is still attempted: the desktop view
         // raises the card and refuses the navigation. The outcome decides what the model
         // reads, because telling it "approval required" after a page loaded would be a lie.
+        let probeError: unknown = null;
         const attempted = await browser
           .call({ method: 'navigate', url: input.url })
-          .catch(() => null);
+          .catch((error: unknown) => {
+            probeError = error;
+            return null;
+          });
         if (attempted !== null && attempted.method === 'navigate') {
           return {
             url: attempted.url,
@@ -437,9 +438,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             'the user has taken over the browser; wait for them to release it before navigating',
           );
         }
+        // Only the desktop's own approval refusal is reported as a pending card. Any
+        // other failure (a denied origin the server has not seen yet, a load error)
+        // is reported as itself, so the model does not wait on a card nobody raised.
+        const probeReason = probeError instanceof Error ? probeError.message : 'navigation failed';
+        if (!probeReason.startsWith('approval required')) {
+          throw new Error(`browser navigation to ${input.url} failed: ${probeReason}`);
+        }
         throw new Error(
-          `approval required for ${input.url}: the Browser pane is showing a private address ` +
-            'card. Wait for the user to allow it, then retry; or add the origin in Settings > ' +
+          `approval required for ${input.url}: the Browser pane has a private address ` +
+            'card waiting. Open the pane and wait for the user to allow it, then retry; or add the origin in Settings > ' +
             'Capabilities to allow it for this session.',
         );
       }
@@ -448,7 +456,32 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return { url: result.url, title: result.title };
     },
     browserAct: async (input) => {
-      const result = await browser.call({ method: 'act', ...input });
+      // Identity and risk grading come from the snapshot registry, never from the
+      // model: the desktop re-resolves the exact backend node and refuses when its
+      // live risk flags no longer match what the classifier approved.
+      const entry = browserRefRegistry.entry(input.ref);
+      const result = await browser.call({
+        method: 'act',
+        action: input.action,
+        ref: input.ref,
+        role: input.role,
+        name: input.name,
+        ...(input.text === undefined ? {} : { text: input.text }),
+        ...(input.key === undefined ? {} : { key: input.key }),
+        ...(input.replace === undefined ? {} : { replace: input.replace }),
+        ...(entry === undefined
+          ? input.frameId === undefined
+            ? {}
+            : { frameId: input.frameId }
+          : {
+              ...(entry.backendId === undefined ? {} : { backendId: entry.backendId }),
+              ...(entry.frameId === undefined ? {} : { frameId: entry.frameId }),
+              expectedSubmit: entry.submit,
+              expectedPassword: entry.password,
+              expectedForm: entry.form,
+              expectedUnclassified: entry.unclassified === true,
+            }),
+      });
       if (result.method !== 'act') throw new Error('the browser action failed');
       return {
         action: result.action,
@@ -681,7 +714,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     pruneResolvedRemoteWarnings(recentWarnings);
     const boundPort = remotePort ?? remote.port;
     const publicHost = publicHostname(remote.publicUrl);
-    if (process.platform === 'linux' && publicHost !== undefined && !publicHostIsLocal(publicHost)) {
+    if (
+      process.platform === 'linux' &&
+      publicHost !== undefined &&
+      !publicHostIsLocal(publicHost)
+    ) {
       emitWarning({
         code: 'remote-firewall-hint',
         message: `Remote access is listening on ${remote.bindHost}:${boundPort}, but ${publicHost} is not an address of this machine. If a phone cannot connect, ${firewallAllowHint(boundPort)}.`,

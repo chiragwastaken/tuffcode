@@ -499,7 +499,13 @@ export const WEB_SEARCH_TOOL: ExtraToolSchema = {
 };
 
 /** The read actions: page observations, plus one screenshot for a vision model. */
-export const BROWSER_READ_ACTIONS = ['snapshot', 'console', 'requests', 'url', 'screenshot'] as const;
+export const BROWSER_READ_ACTIONS = [
+  'snapshot',
+  'console',
+  'requests',
+  'url',
+  'screenshot',
+] as const;
 export type BrowserReadActionName = (typeof BROWSER_READ_ACTIONS)[number];
 
 /**
@@ -540,13 +546,21 @@ export const BROWSER_TOOL: ExtraToolSchema = {
       name: { type: 'string', description: 'The ref accessible name.' },
       text: { type: 'string', description: 'Text for type, or the option for select.' },
       key: { type: 'string', description: 'Key for press, e.g. Enter, Tab, Control+a.' },
+      replace: {
+        type: 'boolean',
+        description: 'For type: false keeps the field existing text; default replaces it.',
+      },
       url: { type: 'string', description: 'Absolute http(s) URL for navigate.' },
       waitFor: {
         type: 'string',
-        description: 'The condition wait blocks on.',
+        description:
+          'The condition wait blocks on. load and idle both wait until loading finishes.',
         enum: ['load', 'idle', 'url', 'title', 'text'],
       },
-      value: { type: 'string', description: 'The url, title or text wait matches.' },
+      value: {
+        type: 'string',
+        description: 'The url, title or text wait matches. Required for those conditions.',
+      },
       timeoutMs: { type: 'integer', description: 'Wait budget in ms. Default 8000, max 10000.' },
     },
     required: ['action'],
@@ -554,7 +568,10 @@ export const BROWSER_TOOL: ExtraToolSchema = {
     oneOf: [
       {
         properties: {
-          action: { type: 'string', enum: ['snapshot', 'console', 'requests', 'url', 'screenshot'] },
+          action: {
+            type: 'string',
+            enum: ['snapshot', 'console', 'requests', 'url', 'screenshot'],
+          },
         },
         required: ['action'],
       },
@@ -573,7 +590,16 @@ export const BROWSER_TOOL: ExtraToolSchema = {
         properties: {
           action: {
             type: 'string',
-            enum: ['click', 'doubleClick', 'rightClick', 'hover', 'type', 'select', 'scroll', 'press'],
+            enum: [
+              'click',
+              'doubleClick',
+              'rightClick',
+              'hover',
+              'type',
+              'select',
+              'scroll',
+              'press',
+            ],
           },
         },
         required: ['action', 'ref', 'role', 'name'],

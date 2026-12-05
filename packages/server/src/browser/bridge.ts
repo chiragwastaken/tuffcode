@@ -54,6 +54,10 @@ export interface BrowserNodeState {
 export interface BrowserSnapshotNode {
   readonly role: string;
   readonly name: string;
+  /** Backend node id, kept for the registry so an action resolves this exact node. */
+  readonly backendId?: number;
+  /** The frame owning the node, when the protocol reported one. */
+  readonly frameId?: string;
   /** The accessibility state, when any state property was present. */
   readonly state?: BrowserNodeState;
   /** The live field content, never present for a password field. */
@@ -143,6 +147,12 @@ export type BrowserCall =
       readonly key?: string;
       readonly replace?: boolean;
       readonly frameId?: string;
+      /** Registry identity and snapshot-time risk flags, injected by the server. */
+      readonly backendId?: number;
+      readonly expectedSubmit?: boolean;
+      readonly expectedPassword?: boolean;
+      readonly expectedForm?: boolean;
+      readonly expectedUnclassified?: boolean;
     }
   | {
       readonly method: 'wait';
@@ -216,6 +226,8 @@ const StateResultSchema = z.object({ method: z.literal('state'), state: BrowserS
 const SnapshotNodeSchema = z.object({
   role: z.string(),
   name: z.string(),
+  backendId: z.number().optional(),
+  frameId: z.string().optional(),
   state: z
     .object({
       disabled: z.boolean().optional(),
@@ -275,9 +287,7 @@ const ReadResultSchema = z.object({
     }),
     z.object({
       action: z.literal('requests'),
-      entries: z
-        .object({ method: z.string(), url: z.string(), status: z.number() })
-        .array(),
+      entries: z.object({ method: z.string(), url: z.string(), status: z.number() }).array(),
       truncated: z.boolean(),
     }),
     z.object({ action: z.literal('url'), url: z.string(), title: z.string() }),
@@ -406,6 +416,9 @@ export function createBrowserBridge(
           submit: unclassified || node.submit === true,
           password: unclassified || node.password === true,
           form: unclassified || node.form === true,
+          ...(node.backendId === undefined ? {} : { backendId: node.backendId }),
+          ...(node.frameId === undefined ? {} : { frameId: node.frameId }),
+          ...(unclassified ? { unclassified: true } : {}),
         })),
       );
     }

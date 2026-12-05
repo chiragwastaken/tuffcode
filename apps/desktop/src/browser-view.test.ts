@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { browserNavigationDecision, createBrowserView } from './browser-view';
+import { browserNavigationDecision, createBrowserView, sendCdp } from './browser-view';
 import type { BrowserPolicyState } from './bridge';
 
 vi.mock('electron', () => ({ WebContentsView: vi.fn() }));
@@ -174,7 +174,10 @@ describe('createBrowserView navigation', () => {
     contentView: { addChildView: () => undefined, removeChildView: () => undefined },
   };
 
-  function build(deniedOrigins: string[]): { view: ReturnType<typeof createBrowserView>; denied: string[] } {
+  function build(deniedOrigins: string[]): {
+    view: ReturnType<typeof createBrowserView>;
+    denied: string[];
+  } {
     const denied: string[] = [];
     const view = createBrowserView({
       window: window as never,
@@ -207,5 +210,42 @@ describe('createBrowserView navigation', () => {
     await view.page().loadURL('https://example.test/docs', { approved: true });
     expect(approvals).toEqual([]);
     expect(electronMock.loads).toEqual(['https://example.test/docs']);
+  });
+});
+
+function fakeCdpTarget(attached: boolean, attachThrows = false) {
+  const detach = vi.fn();
+  const sent: string[] = [];
+  return {
+    detach,
+    sent,
+    target: {
+      isAttached: () => attached,
+      attach: () => {
+        if (attachThrows) throw new Error('DevTools is holding the target');
+      },
+      detach,
+      sendCommand: async (method: string) => {
+        sent.push(method);
+        return { ok: method };
+      },
+    },
+  };
+}
+
+describe('sendCdp', () => {
+  it('sends without attaching when the debugger is already attached', async () => {
+    const fake = fakeCdpTarget(true);
+    await expect(sendCdp(fake.target, 'Page.reload')).resolves.toEqual({ ok: 'Page.reload' });
+    expect(fake.sent).toEqual(['Page.reload']);
+  });
+
+  it('refuses with a close-DevTools reason when attach is held, without detaching', async () => {
+    const fake = fakeCdpTarget(false, true);
+    await expect(sendCdp(fake.target, 'Page.reload')).rejects.toThrow(
+      'close DevTools to let the agent drive this page',
+    );
+    expect(fake.detach).not.toHaveBeenCalled();
+    expect(fake.sent).toEqual([]);
   });
 });

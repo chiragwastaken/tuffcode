@@ -48,7 +48,10 @@ test.afterAll(() => {
  * 4. allowing it submits, and the page reports `__submitted`;
  * 5. a password field asks too, and a denial types nothing;
  * 6. a safe scroll needs no new card;
- * 7. `wait` resolves on the page it was given.
+ * 7. `wait` resolves on the page it was given;
+ * 8. allowing the password card types into the field for real;
+ * 9. controls inside an iframe are not listed in the snapshot, so no ref ever
+ *    names them and nothing inside the frame is acted on.
  */
 test('walks the private-origin card, the submit approval and the page actions', async ({
   session,
@@ -58,8 +61,14 @@ test('walks the private-origin card, the submit approval and the page actions', 
 }) => {
   test.setTimeout(300_000);
   const { page, app } = session;
-  const server = createServer((_request, response) => {
+  const server = createServer((request, response) => {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    if (request.url === '/frame') {
+      response.end(
+        `<!doctype html><html><head><title>Frames</title></head><body><h1>Frames</h1><iframe title="inner" srcdoc="<button onclick='window.__iframeClicked=true'>Pay</button>"></iframe></body></html>`,
+      );
+      return;
+    }
     response.end(
       '<!doctype html><html><head><title>Form</title></head><body><form id="f"><button type="submit">Send</button><input type="password" aria-label="Password"></form><a href="#">More</a><script>document.getElementById("f").addEventListener("submit", function (event) { event.preventDefault(); window.__submitted = true; });</script></body></html>',
     );
@@ -133,9 +142,11 @@ test('walks the private-origin card, the submit approval and the page actions', 
     await expect(allowCard).toBeVisible({ timeout: 30_000 });
     await page.getByTestId('approval-allow').last().click();
     await expectAssistantText(page, 'Submitted again.');
-    await expect.poll(async () => (await formContents())?.submitted ?? false, {
-      timeout: 30_000,
-    }).toBe(true);
+    await expect
+      .poll(async () => (await formContents())?.submitted ?? false, {
+        timeout: 30_000,
+      })
+      .toBe(true);
 
     // Turn 5: a password field asks too, and a denial types nothing.
     await sendMessage(page, 'browser-form-password');
@@ -153,6 +164,31 @@ test('walks the private-origin card, the submit approval and the page actions', 
     // Turn 7: a wait resolves against the page the agent is on.
     await sendMessage(page, 'browser-form-wait');
     await expectAssistantText(page, 'Waited.');
+
+    // Turn 8: allowing the password card lets the type action run for real.
+    await sendMessage(page, 'browser-form-type-allow');
+    await expect(page.getByTestId('approval-card').last()).toBeVisible({ timeout: 30_000 });
+    await page.getByTestId('approval-allow').last().click();
+    await expectAssistantText(page, 'Typed again.');
+    await expect
+      .poll(async () => (await formContents())?.password ?? '', { timeout: 30_000 })
+      .toBe('hunter2');
+
+    // Turn 9: the snapshot lists no ref for the button inside the iframe (the
+    // protocol tree covers the main frame), so the mock reports it unseen and no
+    // click is ever attempted inside the frame.
+    await sendMessage(page, 'browser-form-frame');
+    await expectAssistantText(page, 'Frame unseen.');
+    const frameClicked = await app.evaluate(async ({ webContents }) => {
+      const contents = webContents
+        .getAllWebContents()
+        .find((candidate) => candidate.getURL().includes('/frame'));
+      if (contents === undefined) return null;
+      return (await contents.executeJavaScript(
+        "document.querySelector('iframe')?.contentWindow?.__iframeClicked === true",
+      )) as boolean;
+    });
+    expect(frameClicked).toBe(false);
   } finally {
     delete process.env['TUFFCODE_E2E_FORM_URL'];
     await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -816,6 +816,12 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
                 throw new Error('waitFor must be load, idle, url, title or text');
               }
               const value = typeof args['value'] === 'string' ? args['value'] : undefined;
+              if (
+                (condition === 'url' || condition === 'title' || condition === 'text') &&
+                (value === undefined || value.trim().length === 0)
+              ) {
+                throw new Error(`value is required when waiting for ${condition}`);
+              }
               const timeout = args['timeoutMs'];
               const outcome = await deps.browserWait({
                 for: condition,
@@ -849,7 +855,9 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
               const targetName = typeof args['name'] === 'string' ? args['name'] : '';
               const text = typeof args['text'] === 'string' ? args['text'] : undefined;
               const key = typeof args['key'] === 'string' ? args['key'] : undefined;
-              const frameId = typeof args['frameId'] === 'string' ? args['frameId'] : undefined;
+              const replace = args['replace'];
+              // No frameId is read from the model: the snapshot registry owns frame
+              // identity, and the server injects it when the act call is built.
               const result = await deps.browserAct({
                 action,
                 ref,
@@ -857,7 +865,11 @@ export function createExtraTools(deps: ExtraToolDeps): { run: ExtraToolRunner } 
                 name: targetName,
                 ...(text === undefined ? {} : { text }),
                 ...(key === undefined ? {} : { key }),
-                ...(frameId === undefined ? {} : { frameId }),
+                ...(replace === false
+                  ? { replace: false }
+                  : replace === true
+                    ? { replace: true }
+                    : {}),
               });
               if (!result.outcome.ok) {
                 throw new Error(

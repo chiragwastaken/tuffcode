@@ -20,14 +20,13 @@ import type {
   BrowserViewState,
 } from './bridge';
 
-
 /**
- * The protocol channel for the page. Electron detaches its debugger when DevTools opens,
- * and `attach` throws if a target is already claimed, so an attach failure is treated as
- * "DevTools owns the target": the command is retried once after a detach, and a page
- * whose DevTools stays open reports a clear reason instead of a raw protocol error.
+ * The protocol channel for the page. Electron detaches its debugger when DevTools
+ * opens, and `attach` throws while DevTools holds the target, so the agent refuses
+ * with a reason that names the fix instead of a raw protocol error. DevTools is the
+ * user's session: the agent never detaches or closes it behind them.
  */
-async function sendCdp(
+export async function sendCdp(
   target: {
     isAttached(): boolean;
     attach(version?: string): void;
@@ -41,14 +40,7 @@ async function sendCdp(
     try {
       target.attach('1.3');
     } catch {
-      // DevTools, or a previous session, holds the target. `detach` itself throws when
-      // nothing is attached, so the recovery is guarded and a second failure is named.
-      try {
-        target.detach();
-        target.attach('1.3');
-      } catch {
-        throw new Error('close DevTools to let the agent drive this page');
-      }
+      throw new Error('close DevTools to let the agent drive this page');
     }
   }
   return target.sendCommand(method, params ?? {});
@@ -307,7 +299,11 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
   function apply(): void {
     if (disposed) return;
     const visible =
-      bounds !== null && !obscured && bounds.width > 0 && bounds.height > 0 && !options.window.isDestroyed();
+      bounds !== null &&
+      !obscured &&
+      bounds.width > 0 &&
+      bounds.height > 0 &&
+      !options.window.isDestroyed();
     if (bounds !== null) {
       // The renderer reports CSS pixels, which are DIPs; this is the single conversion.
       view.setBounds({
@@ -333,7 +329,6 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
     canGoBack: () => contents.canGoBack(),
     canGoForward: () => contents.canGoForward(),
     on,
-    evaluate: (script) => contents.executeJavaScript(script, true),
     cdp: () => ({
       sendCommand: (method, params) =>
         sendCdp(contents.debugger, method, params) as Promise<unknown>,
@@ -343,10 +338,11 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
       // the user sees. It never becomes a file and never reaches the log.
       const shot = await sendCdp(contents.debugger, 'Page.captureScreenshot', { format: 'png' });
       const data = readScreenshot(shot);
+      // The size is descriptive only, so a failed layout read must not lose the shot.
       const size = await viewport({
         sendCommand: (method, params) =>
           sendCdp(contents.debugger, method, params) as Promise<unknown>,
-      });
+      }).catch(() => null);
       return {
         data: data ?? '',
         mediaType: 'image/png',

@@ -25,6 +25,8 @@ export interface Cdp {
 /** Bounds keep a pathological page from turning a snapshot into a megabyte of text. */
 export const SNAPSHOT_NODE_LIMIT = 120;
 export const SNAPSHOT_NAME_LIMIT = 120;
+/** Live field values cross to the server, so they are bounded here as strictly as names. */
+export const SNAPSHOT_VALUE_LIMIT = 120;
 const FLATTENED_NODE_LIMIT = 4_000;
 
 /** Roles that describe structure rather than something a model can act on. */
@@ -231,11 +233,13 @@ function domFlags(flattened: readonly FlattenedNode[]): Map<number, DomFlags> {
     if (name === 'FORM') continue;
     const attributes = attributeMap(node);
     const type = (attributes.get('type') ?? '').toLowerCase();
+    const form = inForm(node);
+    // A button with no type attribute defaults to submit only inside a form; outside one
+    // it is a plain button, so grading it submit would ask for approval on a safe click.
     const submit =
-      (name === 'BUTTON' && (type === 'submit' || type === '')) ||
+      (name === 'BUTTON' && (type === 'submit' || (type === '' && form))) ||
       (name === 'INPUT' && (type === 'submit' || type === 'image'));
     const password = name === 'INPUT' && type === 'password';
-    const form = inForm(node);
     if (!submit && !password && !form) continue;
     flags.set(node.backendNodeId, { submit, password, form });
   }
@@ -246,6 +250,9 @@ function domFlags(flattened: readonly FlattenedNode[]): Map<number, DomFlags> {
  * A fresh, consistent view of the page's semantic controls in document order. The
  * accessibility tree supplies role, name, state and the live value; one DOM walk
  * supplies the submit, password and form flags the approval classifier reads.
+ * The protocol tree covers the main frame, so controls inside an iframe are not
+ * listed here at all; the frame guards in resolution remain for any node that
+ * ever arrives carrying a frame id.
  */
 export async function snapshotAccessibility(
   cdp: Cdp,
@@ -259,9 +266,14 @@ export async function snapshotAccessibility(
     // `DOM.enable` is mandatory before `getFlattenedDocument`, which otherwise rejects
     // with "DOM agent hasn't been enabled".
     await cdp.sendCommand('DOM.enable');
-    flattened = readNodes<FlattenedNode>(
+    const all = readNodes<FlattenedNode>(
       await cdp.sendCommand('DOM.getFlattenedDocument', { depth: -1, pierce: true }),
-    ).slice(0, FLATTENED_NODE_LIMIT);
+    );
+    // Truncating the DOM walk drops risk flags for controls past the limit, which would
+    // grade them safe by omission. A truncated walk is unclassified, exactly like a
+    // failed one: the registry then marks every ref risky.
+    if (all.length > FLATTENED_NODE_LIMIT) unclassified = true;
+    flattened = all.slice(0, FLATTENED_NODE_LIMIT);
   } catch {
     // The DOM domain can refuse a document that is being replaced. The AX tree alone
     // still describes the page, but without the risky-element flags, so the whole
@@ -296,7 +308,13 @@ export async function snapshotAccessibility(
         state.invalid = true;
       }
     }
-    const rawValue = VALUE_ROLES[role] === true && !password ? text(node.value?.value) : '';
+    // Values are dropped entirely when the DOM read failed: with no DOM flags the
+    // password detection rests on the AX protected property alone, and a value must
+    // never ride on that single signal. Password values are always redacted.
+    const rawValue =
+      VALUE_ROLES[role] === true && !password && !unclassified
+        ? text(node.value?.value).slice(0, SNAPSHOT_VALUE_LIMIT)
+        : '';
     nodes.push({
       role,
       name,
@@ -318,7 +336,6 @@ export async function snapshotAccessibility(
     ...(mainFrameId === undefined ? {} : { mainFrameId }),
   };
 }
-
 
 /**
  * The page's own frame id. A node whose `frameId` is anything else lives in a child frame,
@@ -343,7 +360,19 @@ async function mainFrameIdOf(cdp: Cdp): Promise<string | undefined> {
 /** The node a `@eN` ref names, re-resolved against the page as it is now. */
 export async function resolveRef(
   cdp: Cdp,
-  request: Pick<BrowserActRequest, 'ref' | 'role' | 'name' | 'frameId' | 'action'>,
+  request: Pick<
+    BrowserActRequest,
+    | 'ref'
+    | 'role'
+    | 'name'
+    | 'frameId'
+    | 'action'
+    | 'backendId'
+    | 'expectedSubmit'
+    | 'expectedPassword'
+    | 'expectedForm'
+    | 'expectedUnclassified'
+  >,
 ): Promise<{ node: BrowserSnapshotNode; backendId: number } | { error: string }> {
   const snapshot = await snapshotAccessibility(cdp);
   const index = request.ref - 1;
@@ -374,6 +403,47 @@ export async function resolveRef(
   if (backendId === 0) {
     return { error: `ref @e${request.ref} has no node the browser can act on` };
   }
+  // Exact identity: when the server supplied the backend id from the snapshot
+  // registry, the live node at this index must be that same node. Role and name
+  // alone cannot tell two identical controls apart, so a different backend id
+  // (a duplicate inserted, or the slot reused) is stale even if the label matches.
+  if (
+    request.backendId !== undefined &&
+    request.backendId !== 0 &&
+    node.backendId !== request.backendId
+  ) {
+    return { error: `ref @e${request.ref} is stale; take a new snapshot` };
+  }
+  // Risk drift: the classifier graded the snapshot-time flags. If the live node's
+  // submit, password or form membership changed since (a page mutating after the
+  // snapshot), the approval the user gave no longer describes this action, so the
+  // ref is refused instead of riding the old grading. A change in classified
+  // state in either direction also refuses: grading must be re-done from a fresh
+  // snapshot rather than inferred across the boundary.
+  const graded =
+    request.expectedSubmit !== undefined ||
+    request.expectedPassword !== undefined ||
+    request.expectedForm !== undefined ||
+    request.expectedUnclassified !== undefined;
+  if (graded) {
+    const expectedUnclassified = request.expectedUnclassified === true;
+    if (snapshot.unclassified !== expectedUnclassified) {
+      return {
+        error: `ref @e${request.ref} risk flags changed; take a new snapshot`,
+      };
+    }
+    if (!expectedUnclassified) {
+      const drifted =
+        (node.submit === true) !== (request.expectedSubmit === true) ||
+        (node.password === true) !== (request.expectedPassword === true) ||
+        (node.form === true) !== (request.expectedForm === true);
+      if (drifted) {
+        return {
+          error: `ref @e${request.ref} risk flags changed; take a new snapshot`,
+        };
+      }
+    }
+  }
   // Scrolling to a disabled control is harmless; every other action would be swallowed
   // by it, so it is refused before any input is dispatched.
   if (node.state?.['disabled'] === true && request.action !== 'scroll') {
@@ -397,6 +467,75 @@ async function centerOf(cdp: Cdp, backendId: number): Promise<{ x: number; y: nu
   return { x, y };
 }
 
+/**
+ * True when the protocol names a frame owner for the node. `DOM.getFrameOwner` answers
+ * for nodes inside a child frame and errors for top-level nodes, so it does not depend
+ * on the AX tree carrying a frame id for the node at all.
+ */
+async function isInFrame(cdp: Cdp, backendId: number): Promise<boolean> {
+  try {
+    const owner = await cdp.sendCommand('DOM.getFrameOwner', { backendNodeId: backendId });
+    if (typeof owner !== 'object' || owner === null || !('frameOwner' in owner)) return false;
+    const frameOwner: unknown = owner.frameOwner;
+    return (
+      typeof frameOwner === 'object' &&
+      frameOwner !== null &&
+      'backendNodeId' in frameOwner &&
+      typeof frameOwner.backendNodeId === 'number' &&
+      frameOwner.backendNodeId > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The runtime object id for a backend node, for the hit-target check below. */
+async function resolveObjectId(cdp: Cdp, backendId: number): Promise<string | null> {
+  const resolved: unknown = await cdp.sendCommand('DOM.resolveNode', { backendNodeId: backendId });
+  if (typeof resolved !== 'object' || resolved === null || !('object' in resolved)) return null;
+  const object: unknown = resolved.object;
+  if (typeof object !== 'object' || object === null || !('objectId' in object)) return null;
+  return typeof object.objectId === 'string' ? object.objectId : null;
+}
+
+/**
+ * True when another element covers the node's centre. The check is the target itself or
+ * a descendant of it (a label span inside a button is the normal hit), so an unrelated
+ * overlay at the centre refuses the click instead of receiving it. An unreadable probe
+ * reports not blocked: the snapshot and box reads already pinned the node, and a probe
+ * failure must not make every action on a real page fail.
+ */
+async function hitBlocked(
+  cdp: Cdp,
+  backendId: number,
+  point: { x: number; y: number },
+): Promise<boolean> {
+  try {
+    const objectId = await resolveObjectId(cdp, backendId);
+    if (objectId === null) return false;
+    const hit = readResultValue(
+      await cdp.sendCommand('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration:
+          'function (x, y) { const el = document.elementFromPoint(x, y);' +
+          ' return el === this || (el !== null && this.contains(el)); }',
+        arguments: [{ value: Math.round(point.x) }, { value: Math.round(point.y) }],
+        returnByValue: true,
+      }),
+    );
+    return hit === false;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a viewport point is inside the layout viewport, when that size is readable. */
+async function pointOutsideViewport(cdp: Cdp, point: { x: number; y: number }): Promise<boolean> {
+  const size = await viewport(cdp).catch(() => null);
+  if (size === null || size.width <= 0 || size.height <= 0) return false;
+  return point.x < 0 || point.y < 0 || point.x > size.width || point.y > size.height;
+}
+
 /** Keys the browser understands as real input, with the virtual key code it expects. */
 const KEY_CODES: Record<string, { code: string; keyCode: number; text?: string }> = {
   Enter: { code: 'Enter', keyCode: 13, text: '\r' },
@@ -418,18 +557,50 @@ const KEY_CODES: Record<string, { code: string; keyCode: number; text?: string }
 /** Modifier bits as the protocol defines them. */
 const MODIFIERS: Record<string, number> = { Alt: 1, Control: 2, Meta: 4, Shift: 8 };
 
-function parseKey(raw: string): { key: string; modifiers: number } {
+interface ParsedKey {
+  key: string;
+  modifiers: number;
+  /** Modifier tokens the browser does not know; the press is refused rather than degraded. */
+  unknownModifiers: string[];
+}
+
+function parseKey(raw: string): ParsedKey {
   const parts = raw
     .split('+')
     .map((part) => part.trim())
     .filter((part) => part.length > 0);
   const key = parts.pop() ?? 'Enter';
   let modifiers = 0;
+  const unknownModifiers: string[] = [];
   for (const part of parts) {
-    const bit = MODIFIERS[part] ?? MODIFIERS[part.charAt(0).toUpperCase() + part.slice(1)];
-    if (bit !== undefined) modifiers |= bit;
+    const normalized = part.charAt(0).toUpperCase() + part.slice(1).toLowerCase();
+    const bit = MODIFIERS[normalized];
+    if (bit === undefined) unknownModifiers.push(part);
+    else modifiers |= bit;
   }
-  return { key, modifiers };
+  return { key, modifiers, unknownModifiers };
+}
+
+/**
+ * The protocol mapping for one key. Named keys come from the table; a single printable
+ * character (the `a` in `Control+a`) maps to its virtual key code, with a char event
+ * only when no editing modifier is held, so Control+a selects instead of typing.
+ */
+function keyMapping(
+  key: string,
+  modifiers: number,
+): { code: string; keyCode: number; text?: string } | undefined {
+  const named = KEY_CODES[key];
+  if (named !== undefined) return named;
+  if (!/^[a-zA-Z0-9]$/.test(key)) return undefined;
+  const upper = key.toUpperCase();
+  const editingModifier =
+    (modifiers & (MODIFIERS['Control']! | MODIFIERS['Meta']! | MODIFIERS['Alt']!)) !== 0;
+  return {
+    code: /[0-9]/.test(key) ? `Digit${key}` : `Key${upper}`,
+    keyCode: upper.charCodeAt(0),
+    ...(editingModifier ? {} : { text: key }),
+  };
 }
 
 /**
@@ -472,41 +643,73 @@ export async function performAction(
     ...(node.frameId === undefined ? {} : { frameId: node.frameId }),
   };
   try {
+    // Frame ownership is checked against the live node, not only the AX frame id:
+    // a node inside a child frame reports frame-local box coordinates, and a
+    // top-level mouse event at those coordinates would land on the wrong element.
+    if (await isInFrame(cdp, backendId)) {
+      return {
+        ok: false,
+        reason: `ref @e${request.ref} is inside an iframe; acting inside a frame is not supported yet`,
+      };
+    }
+    // Coordinate actions must land on the resolved node itself: the point has to be
+    // inside the viewport and the topmost element there has to be the target (or a
+    // descendant of it), never whatever happens to cover its centre.
+    const pointForTarget = async (): Promise<
+      { point: { x: number; y: number } } | { error: string }
+    > => {
+      const point = await centerOf(cdp, backendId);
+      if (point === null) return { error: 'the target has no box on screen' };
+      if (await pointOutsideViewport(cdp, point)) {
+        return { error: 'the target is outside the viewport' };
+      }
+      if (await hitBlocked(cdp, backendId, point)) {
+        return { error: `another element covers ref @e${request.ref} at its centre` };
+      }
+      return { point };
+    };
     switch (request.action) {
       case 'scroll': {
         await cdp.sendCommand('DOM.scrollIntoViewIfNeeded', { backendNodeId: backendId });
         return outcome;
       }
       case 'hover': {
-        const point = await centerOf(cdp, backendId);
-        if (point === null) return { ok: false, reason: 'the target has no box on screen' };
+        const target = await pointForTarget();
+        if ('error' in target) return { ok: false, reason: target.error };
         await cdp.sendCommand('Input.dispatchMouseEvent', {
           type: 'mouseMoved',
-          x: point.x,
-          y: point.y,
+          x: target.point.x,
+          y: target.point.y,
         });
         return outcome;
       }
       case 'click':
       case 'doubleClick':
       case 'rightClick': {
-        const point = await centerOf(cdp, backendId);
-        if (point === null) return { ok: false, reason: 'the target has no box on screen' };
-        if (request.action === 'doubleClick') await clickAt(cdp, point, 'left', 2);
-        else await clickAt(cdp, point, request.action === 'rightClick' ? 'right' : 'left');
+        const target = await pointForTarget();
+        if ('error' in target) return { ok: false, reason: target.error };
+        if (request.action === 'doubleClick') await clickAt(cdp, target.point, 'left', 2);
+        else await clickAt(cdp, target.point, request.action === 'rightClick' ? 'right' : 'left');
         return outcome;
       }
       case 'type': {
+        // Typing into a non-field would report success while insertText goes nowhere
+        // (or selects page text), so the target has to be a text-entry role first.
+        if (node.role !== 'textbox' && node.role !== 'searchbox' && node.role !== 'spinbutton') {
+          return { ok: false, reason: `ref @e${request.ref} (${node.role}) cannot be typed into` };
+        }
         await cdp.sendCommand('DOM.focus', { backendNodeId: backendId });
         if (request.replace !== false) {
           // Select the field's content so typing replaces it, through the browser's own
           // selection model rather than a synthetic value assignment.
-          const modifier = process.platform === 'darwin' ? MODIFIERS['Meta']! : MODIFIERS['Control']!;
+          const modifier =
+            process.platform === 'darwin' ? MODIFIERS['Meta']! : MODIFIERS['Control']!;
           await cdp.sendCommand('Input.dispatchKeyEvent', {
             type: 'rawKeyDown',
             key: 'a',
             code: 'KeyA',
             windowsVirtualKeyCode: 65,
+            nativeVirtualKeyCode: 65,
             modifiers: modifier,
           });
           await cdp.sendCommand('Input.dispatchKeyEvent', {
@@ -514,6 +717,7 @@ export async function performAction(
             key: 'a',
             code: 'KeyA',
             windowsVirtualKeyCode: 65,
+            nativeVirtualKeyCode: 65,
             modifiers: modifier,
           });
         }
@@ -521,10 +725,15 @@ export async function performAction(
         return outcome;
       }
       case 'press': {
-        await cdp.sendCommand('DOM.focus', { backendNodeId: backendId });
-        const { key, modifiers } = parseKey(request.key ?? 'Enter');
-        const mapping = KEY_CODES[key];
+        // Validate the key before focusing anything, so a refused press has no
+        // side effect on the page at all.
+        const { key, modifiers, unknownModifiers } = parseKey(request.key ?? 'Enter');
+        if (unknownModifiers.length > 0) {
+          return { ok: false, reason: `unsupported modifier: ${unknownModifiers.join(', ')}` };
+        }
+        const mapping = keyMapping(key, modifiers);
         if (mapping === undefined) return { ok: false, reason: `unsupported key: ${key}` };
+        await cdp.sendCommand('DOM.focus', { backendNodeId: backendId });
         const base = {
           key,
           code: mapping.code,
@@ -545,22 +754,8 @@ export async function performAction(
       }
       case 'select': {
         const value = request.text ?? '';
-        const resolvedNode = await cdp.sendCommand('DOM.resolveNode', { backendNodeId: backendId });
-        if (
-          typeof resolvedNode !== 'object' ||
-          resolvedNode === null ||
-          !('object' in resolvedNode)
-        ) {
-          return { ok: false, reason: 'the target cannot be resolved' };
-        }
-        const object: unknown = resolvedNode.object;
-        if (typeof object !== 'object' || object === null || !('objectId' in object)) {
-          return { ok: false, reason: 'the target cannot be resolved' };
-        }
-        const objectId: unknown = object.objectId;
-        if (typeof objectId !== 'string') {
-          return { ok: false, reason: 'the target cannot be resolved' };
-        }
+        const objectId = await resolveObjectId(cdp, backendId);
+        if (objectId === null) return { ok: false, reason: 'the target cannot be resolved' };
         const applied = readResultValue(
           await cdp.sendCommand('Runtime.callFunctionOn', {
             objectId,
@@ -610,6 +805,18 @@ export async function waitFor(
   const timeoutMs = Math.min(Math.max(request.timeoutMs ?? 8_000, 100), 10_000);
   const deadline = Date.now() + timeoutMs;
   const value = request.value ?? '';
+  // An empty match value would succeed vacuously on the first poll (every string
+  // includes the empty string), reporting a wait that never waited.
+  if (
+    (request.for === 'url' || request.for === 'title' || request.for === 'text') &&
+    value.trim().length === 0
+  ) {
+    return {
+      ok: false,
+      state: state(),
+      reason: `value is required when waiting for ${request.for}`,
+    };
+  }
   for (;;) {
     const current = state();
     let matched = false;
@@ -627,10 +834,6 @@ export async function waitFor(
         break;
       case 'text': {
         const wanted = value.trim();
-        if (wanted.length === 0) {
-          matched = true;
-          break;
-        }
         // A navigation destroys the execution context mid-poll, so an evaluate failure is
         // "not yet", not a failed wait: the next poll runs against the new document.
         try {
@@ -649,15 +852,18 @@ export async function waitFor(
         break;
       }
       default:
-        // A page that is not loading has reached whatever state it will reach.
+        // `load` and `idle` heard the same way: a page that is not loading has
+        // reached whatever state it will reach.
         matched = !current.loading;
         break;
     }
-    if (matched) return { ok: true, state: current };
+    // Re-read state on the way out: a text poll awaits the protocol, and the page
+    // may have moved, so the first snapshot of this iteration can be stale.
+    if (matched) return { ok: true, state: state() };
     if (Date.now() >= deadline) {
       return {
         ok: false,
-        state: current,
+        state: state(),
         reason: `timed out after ${timeoutMs}ms waiting for ${request.for}`,
       };
     }
@@ -668,7 +874,8 @@ export async function waitFor(
 /** The page's own viewport, so a screenshot can be described honestly. */
 export async function viewport(cdp: Cdp): Promise<{ width: number; height: number } | null> {
   const layout = await cdp.sendCommand('Page.getLayoutMetrics');
-  if (typeof layout !== 'object' || layout === null || !('cssLayoutViewport' in layout)) return null;
+  if (typeof layout !== 'object' || layout === null || !('cssLayoutViewport' in layout))
+    return null;
   const box: unknown = layout.cssLayoutViewport;
   if (typeof box !== 'object' || box === null) return null;
   const width: unknown = 'clientWidth' in box ? box.clientWidth : undefined;
