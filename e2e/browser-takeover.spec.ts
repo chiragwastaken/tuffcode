@@ -78,6 +78,7 @@ test('refuses agent clicks while the user owns the page and restores them on rel
         async () =>
           page.evaluate(async () => {
             // The preload surface is typed in the renderer, not in the e2e project.
+            // SAFETY: test-only bridge to the page's exposed takeover holder.
             const holder = window as unknown as {
               tuffcode?: { browserView?: { getState(): Promise<{ pageUrl: string } | null> } };
             };

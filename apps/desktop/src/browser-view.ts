@@ -142,6 +142,8 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
   const consoleEntries: BrowserConsoleEntry[] = [];
   const requestEntries: BrowserRequestEntry[] = [];
   // Console levels arrive as an index in older Electron and as a details object in newer.
+  // SAFETY: Electron's WebContents typings lack this overload; handler args stay unknown
+  // and are narrowed by the console-message handler below before use.
   (contents as unknown as { on(name: string, handler: (...args: unknown[]) => void): void }).on(
     'console-message',
     (...args: unknown[]) => {
@@ -336,6 +338,7 @@ export function createBrowserView(options: BrowserViewHostOptions): BrowserViewH
   }
 
   function on(event: BrowserPageEvent, listener: () => void): void {
+    // SAFETY: same Electron overload gap as above; listener takes no arguments.
     const events = contents as unknown as { on(name: string, handler: () => void): void };
     events.on(event, listener);
   }

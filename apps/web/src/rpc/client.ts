@@ -139,11 +139,14 @@ interface PendingRequest {
 }
 
 const defaultSocketFactory: RpcSocketFactory = (url, protocols) =>
+  // SAFETY: DOM WebSocket lacks the RpcSocket surface; only declared members are called.
   new WebSocket(url, protocols) as unknown as RpcSocket;
 
 let nextRequestId = 1;
 
 function createRequestId(): string {
+  // SAFETY: module-local monotonic counter, single-threaded JS; the timestamp
+  // suffix keeps ids unique across reconnects, the counter within a session.
   nextRequestId += 1;
   return `req-${Date.now().toString(36)}-${nextRequestId.toString(36)}`;
 }

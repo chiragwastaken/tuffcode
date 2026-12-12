@@ -266,10 +266,21 @@ function positiveInteger(value: unknown, key: string): number {
   return parsed;
 }
 
-function jsonValue(value: unknown, key: string): unknown {
-  if (typeof value !== 'string') return value;
+/** A JSON value decoded from a tool argument; every caller validates it against a Zod schema. */
+type ToolJsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | ToolJsonValue[]
+  | { [key: string]: ToolJsonValue };
+
+function jsonValue(value: unknown, key: string): ToolJsonValue {
+  // SAFETY: tool arguments are JSON-decoded upstream, so a non-string value is
+  // already JSON-shaped; callers still validate the result against their schema.
+  if (typeof value !== 'string') return value as ToolJsonValue;
   try {
-    return JSON.parse(value) as unknown;
+    return JSON.parse(value) as ToolJsonValue;
   } catch {
     throw new Error(`${key} must be valid JSON`);
   }
@@ -314,10 +325,11 @@ function clampImportance(value: unknown): number {
   return Math.min(1, Math.max(0, parsed));
 }
 
-function parseSettingValue(value: unknown): unknown {
-  if (typeof value !== 'string') return value;
+function parseSettingValue(value: unknown): ToolJsonValue {
+  // SAFETY: same JSON-decoded tool-argument boundary as jsonValue above.
+  if (typeof value !== 'string') return value as ToolJsonValue;
   try {
-    return JSON.parse(value) as unknown;
+    return JSON.parse(value) as ToolJsonValue;
   } catch {
     return value;
   }
